@@ -129,7 +129,7 @@
       `test.runner` and coverlet.collector to coverlet.MTP in one go.
     -->
     <PackageVersion Include="xunit.v3.mtp-off" Version="4.0.3" />
-    <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.1" />
+    <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.2" />
   </ItemGroup>
 
   <!-- Benchmark infrastructure (tests/benchmarks/ only) -->
