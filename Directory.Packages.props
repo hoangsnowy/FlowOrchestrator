@@ -128,7 +128,7 @@
       Microsoft.NET.Test.Sdk as the VSTest adapter. Moving to MTP means switching global.json's
       `test.runner` and coverlet.collector to coverlet.MTP in one go.
     -->
-    <PackageVersion Include="xunit.v3.mtp-off" Version="4.0.3" />
+    <PackageVersion Include="xunit.v3.mtp-off" Version="4.0.4" />
     <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.1" />
   </ItemGroup>
 
