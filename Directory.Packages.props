@@ -22,7 +22,7 @@
     Bump both values together on every Patch Tuesday.
   -->
   <PropertyGroup>
-    <AspNetCorePackageVersion>11.0.0</AspNetCorePackageVersion>
+    <AspNetCorePackageVersion>11.0.1</AspNetCorePackageVersion>
     <AspNetCorePackageVersion Condition="'$(TargetFramework)' == 'net10.0'">10.0.15</AspNetCorePackageVersion>
   </PropertyGroup>
 
