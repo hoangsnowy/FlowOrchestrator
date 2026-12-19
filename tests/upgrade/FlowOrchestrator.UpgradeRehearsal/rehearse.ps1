@@ -35,7 +35,7 @@ param(
     # Combinations on which the Rollback section (2.0 -> 1.34) is rehearsed after the upgrade.
     [string[]] $RollbackOn = @('hangfire-sqlserver', 'servicebus-sqlserver'),
 
-    [string] $FromVersion = '1.34.8',
+    [string] $FromVersion = '1.34.9',
 
     [string] $WorkDir = (Join-Path ([IO.Path]::GetTempPath()) 'fo-upgrade-rehearsal'),
 
@@ -161,8 +161,8 @@ function Build-CustomerApp([string] $Version) {
         try { Invoke-Native git @('apply', '-p1', '--whitespace=nowarn', (Join-Path $Here 'upgrade-to-2.0.patch')) | Out-Null }
         finally { Pop-Location }
     }
-    elseif ($FromVersion -ne '1.34.8') {
-        (Get-Content (Join-Path $dir 'CustomerApp.csproj') -Raw).Replace('<FlowOrchestratorVersion>1.34.8<', "<FlowOrchestratorVersion>$FromVersion<") |
+    elseif ($FromVersion -ne '1.34.9') {
+        (Get-Content (Join-Path $dir 'CustomerApp.csproj') -Raw).Replace('<FlowOrchestratorVersion>1.34.9<', "<FlowOrchestratorVersion>$FromVersion<") |
             Set-Content (Join-Path $dir 'CustomerApp.csproj') -NoNewline
     }
     $out = Join-Path $C.Root "out-$Version"

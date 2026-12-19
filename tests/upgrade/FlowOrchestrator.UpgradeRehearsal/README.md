@@ -24,7 +24,7 @@ Bus emulator for `servicebus-sqlserver`, which shares that SQL Server), the .NET
 
 | Path | What |
 |---|---|
-| `app/` | "OrderHub", the customer app, **as written for 1.34.8** (`net8.0`, `PackageReference`s to nuget.org). One source tree, several customers: `-p:CustomerRuntime=hangfire\|servicebus`, `-p:CustomerStorage=sqlserver\|postgresql` (the script pins them per work copy with a `Directory.Build.props`). |
+| `app/` | "OrderHub", the customer app, **as written for 1.34.9** (`net8.0`, `PackageReference`s to nuget.org). One source tree, several customers: `-p:CustomerRuntime=hangfire\|servicebus`, `-p:CustomerStorage=sqlserver\|postgresql` (the script pins them per work copy with a `Directory.Build.props`). |
 | `upgrade-to-2.0.patch` | The diff a customer makes by following the guide: Step 1 (retarget to `net10.0`), Step 2 (package references: add `FlowOrchestrator.Core`, keep `FlowOrchestrator.Hangfire` only on Hangfire hosts), Step 3 (`using FlowOrchestrator.Hangfire` only where `UseHangfire()` is called) and Step 6 (delete `EnableEventPersistence`). Nothing else: if the guide misses a required change, the v2 build or a check fails. |
 | `rehearse.ps1` | The driver. |
 | `NuGet.config.template`, `servicebus/Config.template.json` | Feed and emulator configuration written into the work directory. |
