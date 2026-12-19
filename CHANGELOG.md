@@ -61,6 +61,16 @@ failure (SqlClient, which does not set `IsTransient`). Webhook providers treat 5
 and the replay and idempotency ledgers already make that redelivery safe. A non-transient database error — a
 constraint violation, a syntax error — is a bug and still propagates unchanged.
 
+### Fixed — SQL Server: a host starting beside another host's online index build no longer fails its start
+
+The SQL Server migrator probes the catalog for missing indexes on every start. When another host was
+building `IX_FlowRuns_*` or `IX_FlowSteps_RunId_Open` online at that moment, SQL Server could choose the
+probe, or a schema batch, as a deadlock victim (error 1205). `StartAsync` then threw and the host failed to
+start. Two hosts starting together on a new or freshly upgraded database could hit this; it was found by
+the 2.0.1 release gate. Every migration statement is idempotent, so a pass chosen as a deadlock victim is now
+re-run, up to 5 times with growing back-off, and each retry is logged at **Warning, EventId 7210**. Any
+other error still fails the start as before.
+
 ## [2.0.0] - 2026-11-28
 
 Major release (.NET 10 / 11). Durable execution on every runtime: a worker killed mid-step no longer

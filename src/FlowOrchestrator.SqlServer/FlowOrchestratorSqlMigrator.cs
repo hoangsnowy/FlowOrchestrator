@@ -88,28 +88,23 @@ public sealed partial class FlowOrchestratorSqlMigrator : IHostedService, IDispo
 
     /// <summary>Applies the schema; starts the background index build where supported.</summary>
     /// <param name="cancellationToken">Host start-up cancellation.</param>
+    /// <remarks>
+    /// A host that starts while another host builds an index online can be chosen as a deadlock victim
+    /// (error 1205) on the catalog probe or on a schema batch. Every statement here is idempotent
+    /// (<c>IF NOT EXISTS</c> / <c>COL_LENGTH</c> guards), so the whole pass is re-run, up to
+    /// <see cref="MigrationDeadlockAttempts"/> times, instead of failing the host's start.
+    /// </remarks>
     public async Task StartAsync(CancellationToken cancellationToken)
     {
         LogMigrationsStarting();
         try
         {
-            await using var conn = new SqlConnection(_connectionString);
-            await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
-
-            await using (var cmd = conn.CreateCommand())
-            {
-                cmd.CommandText = MigrationSql;
-                await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            // Separate batch: the computed columns reference FlowRuns columns, which must exist when it compiles.
-            await using (var cmd = conn.CreateCommand())
-            {
-                cmd.CommandText = RunSearchColumnsSql + (_runSearchIndexEnabled ? RunSearchTokenTablesSql : string.Empty);
-                await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            await EnsureIndexesAsync(conn, cancellationToken).ConfigureAwait(false);
+            await RunWithDeadlockRetryAsync(
+                MigrateOnceAsync,
+                attempt => LogMigrationDeadlockRetry(attempt, MigrationDeadlockAttempts),
+                MigrationDeadlockAttempts,
+                MigrationDeadlockBackoff,
+                cancellationToken).ConfigureAwait(false);
             LogMigrationsCompleted();
         }
         catch (Exception ex)
@@ -117,6 +112,68 @@ public sealed partial class FlowOrchestratorSqlMigrator : IHostedService, IDispo
             LogMigrationsFailed(ex);
             throw;
         }
+    }
+
+    /// <summary>How many times a migration pass chosen as a deadlock victim is attempted before start-up fails.</summary>
+    internal const int MigrationDeadlockAttempts = 5;
+
+    /// <summary>Base delay between deadlock retries; attempt <c>n</c> waits <c>n</c> times this.</summary>
+    internal static readonly TimeSpan MigrationDeadlockBackoff = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>SQL Server's "chosen as the deadlock victim" error number.</summary>
+    private const int DeadlockVictimErrorNumber = 1205;
+
+    /// <summary>
+    /// Runs <paramref name="body"/>, re-running it when SQL Server chooses it as a deadlock victim (error 1205),
+    /// at most <paramref name="attempts"/> times in all. Every other exception, and the last deadlock, propagates.
+    /// </summary>
+    /// <param name="body">An idempotent unit of work.</param>
+    /// <param name="onRetry">Called with the failed attempt's number before each retry.</param>
+    /// <param name="attempts">Total attempts, at least 1.</param>
+    /// <param name="backoff">Base delay; attempt <c>n</c> waits <c>n × backoff</c> before the next one.</param>
+    /// <param name="cancellationToken">Cancels the waits and the body.</param>
+    internal static async Task RunWithDeadlockRetryAsync(
+        Func<CancellationToken, Task> body,
+        Action<int> onRetry,
+        int attempts,
+        TimeSpan backoff,
+        CancellationToken cancellationToken)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await body(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (SqlException ex) when (ex.Number == DeadlockVictimErrorNumber && attempt < attempts)
+            {
+                onRetry(attempt);
+                await Task.Delay(backoff * attempt, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>One idempotent migration pass: the schema batches, then the index probe and build.</summary>
+    private async Task MigrateOnceAsync(CancellationToken cancellationToken)
+    {
+        await using var conn = new SqlConnection(_connectionString);
+        await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = MigrationSql;
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        // Separate batch: the computed columns reference FlowRuns columns, which must exist when it compiles.
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = RunSearchColumnsSql + (_runSearchIndexEnabled ? RunSearchTokenTablesSql : string.Empty);
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        await EnsureIndexesAsync(conn, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Cancels a background index build that is still running (SQL Server rolls it back; the next start retries).</summary>
@@ -438,6 +495,9 @@ public sealed partial class FlowOrchestratorSqlMigrator : IHostedService, IDispo
 
     [LoggerMessage(EventId = 7203, Level = LogLevel.Error, Message = "FlowOrchestrator SQL migration failed.")]
     private partial void LogMigrationsFailed(Exception exception);
+
+    [LoggerMessage(EventId = 7210, Level = LogLevel.Warning, Message = "FlowOrchestrator SQL migration pass {Attempt} of {MaxAttempts} was chosen as a deadlock victim (another host is migrating or building an index); retrying.")]
+    private partial void LogMigrationDeadlockRetry(int attempt, int maxAttempts);
 
     [LoggerMessage(EventId = 7204, Level = LogLevel.Information, Message = "Building the run-search indexes online in the background ({Rows} runs); search uses fallback query shapes until they exist.")]
     private partial void LogBuildingIndexesOnline(long rows);

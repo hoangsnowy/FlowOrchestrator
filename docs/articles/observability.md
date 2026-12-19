@@ -215,6 +215,8 @@ LogEvents.StepLeasePinFailed                 = 3032   // a loop step parked on i
 // 7216–7220 = background build of the open-step index (IX_FlowSteps_RunId_Open / ix_flow_steps_run_id_open, 2.0):
 //        building, built, failed (the completion gate stays correct, only slower), left to another host, and
 //        7220 (SQL Server, warning) a large FlowSteps table on an edition without online builds — build it by hand.
+// 7210 = SQL Server migration pass chosen as a deadlock victim (another host migrating or building an index
+//        online); the idempotent pass is retried, up to 5 times (2.0.1) — warning.
 //        These are emitted by internal source-generated loggers; filter on EventId.Id.
 
 // Webhook hardening pipeline EventIds (4000–4099 reserved, v1.25+). These are emitted by the internal
