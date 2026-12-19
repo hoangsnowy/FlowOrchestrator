@@ -767,9 +767,9 @@ internal sealed class InMemoryFlowRunStore :
             return;
         }
 
-        foreach (var pair in loops)
+        // Values snapshots the loops of one run; only a step retry or cascade reset gets here, never a hot path.
+        foreach (var progress in loops.Values)
         {
-            var progress = pair.Value;
             lock (progress)
             {
                 progress.SettledPrefix = 0;
@@ -989,11 +989,12 @@ internal sealed class InMemoryFlowRunStore :
             var prefix = LoopSettlementWalk.IterationPrefix(loopStepKey, walk.Next);
             var started = false;
             var settled = true;
-            // foreach on purpose (CLAUDE.md hot-path rule): per iteration settle, no closure.
+            // foreach on purpose (CLAUDE.md hot-path rule): per iteration settle, no closure. The key is composed
+            // inside the lookup; only a child with no row (the unstarted frontier) composes it a second time, for
+            // the ledger probe, and only while the iteration has not yet shown it started.
             foreach (var child in body)
             {
-                var key = (runId, string.Concat(prefix, child));
-                if (_steps.TryGetValue(key, out var record))
+                if (_steps.TryGetValue((runId, string.Concat(prefix, child)), out var record))
                 {
                     started = true;
                     settled &= !LoopSettlementWalk.IsOpenStatus(record.Status);
@@ -1001,7 +1002,7 @@ internal sealed class InMemoryFlowRunStore :
                 else
                 {
                     settled = false;
-                    started |= _stepDispatches.ContainsKey(key);
+                    started = started || _stepDispatches.ContainsKey((runId, string.Concat(prefix, child)));
                 }
             }
 
