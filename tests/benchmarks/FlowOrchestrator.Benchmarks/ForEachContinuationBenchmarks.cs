@@ -28,7 +28,7 @@ namespace FlowOrchestrator.Benchmarks;
 public class ForEachContinuationBenchmarks
 {
     /// <summary>Iterations of the ForEach — the n the per-iteration cost must not grow with.</summary>
-    [Params(100, 1000)]
+    [Params(100, 500, 2000)]
     public int Items { get; set; }
 
     /// <summary>The loop's concurrency limit: 1 is the sequential default, 16 the harness's parallel case.</summary>
@@ -56,7 +56,7 @@ public static class StoreReadReport
         await output.WriteLineAsync("|---:|---:|---:|---:|---:|---:|---:|---:|").ConfigureAwait(false);
         foreach (var limit in new[] { 1, 16 })
         {
-            foreach (var items in new[] { 100, 250, 500, 1000 })
+            foreach (var items in new[] { 100, 250, 500, 1000, 2000 })
             {
                 var counts = await new ForEachRunDriver(items, limit).RunAsync().ConfigureAwait(false);
                 await output.WriteLineAsync(
