@@ -6,6 +6,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Security
+
+- **System.Text.Json 10.0.16 on .NET 8 / 9 (CVE-2026-128145, CVE-2026-136570).** On `net8.0` and `net9.0`
+  the FlowOrchestrator packages declare `System.Text.Json` as a NuGet dependency, and 1.34.8 declared
+  10.0.15, which NuGet resolves to unless the application references a newer version itself. 10.0.0–10.0.15
+  carry two high-severity .NET denial-of-service advisories ([GHSA-jhxf-6qff-p2jg](https://github.com/advisories/GHSA-jhxf-6qff-p2jg),
+  [GHSA-mr7c-36pq-2g89](https://github.com/advisories/GHSA-mr7c-36pq-2g89)); the packages now declare 10.0.16.
+  `net10.0` hosts use the framework's own System.Text.Json: for them the fix is the .NET 10 runtime
+  10.0.16 or later, not this package. The `Microsoft.Extensions.*` dependencies move to 10.0.16 with it (same
+  servicing release), and the OpenID Connect handler to 8.0.34 / 9.0.23 / 10.0.16. No API or behaviour change.
+
+  If you cannot upgrade yet, add `<PackageReference Include="System.Text.Json" Version="10.0.16" />` to the
+  application project instead.
+
 ## [1.34.8] - 2026-11-27
 
 Bug-fix release for the 1.34 line (.NET 8 / 9 / 10). PostgreSQL hosts that restart or roll beside running
