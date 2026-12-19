@@ -5,7 +5,7 @@
     <RepositoryUrl>https://github.com/hoangsnowy/FlowOrchestrator</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageProjectUrl>https://github.com/hoangsnowy/FlowOrchestrator</PackageProjectUrl>
-    <VersionPrefix>2.0.1</VersionPrefix>
+    <VersionPrefix>2.0.2</VersionPrefix>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageIcon>icon.png</PackageIcon>
   </PropertyGroup>
@@ -47,7 +47,7 @@
        PDBs point at the exact GitHub commit. ContinuousIntegrationBuild normalises paths on CI so
        the build is reproducible (Deterministic is the SDK default). Package validation checks every
        package's TFM assets against each other; from 2.0.x on, PackageValidationBaselineVersion pins
-       the shipped 2.0.0 API so a minor can no longer break callers. GenerateSBOM embeds an SPDX 2.2
+       the last shipped 2.0.x API so a release can no longer break callers. GenerateSBOM embeds an SPDX 2.2
        SBOM (Microsoft.Sbom.Targets) in each package under _manifest/. Properties are harmless on the
        non-packable projects; they only act during `dotnet pack`. -->
   <PropertyGroup>
@@ -57,7 +57,7 @@
     <EmbedUntrackedSources>true</EmbedUntrackedSources>
     <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
     <EnablePackageValidation>true</EnablePackageValidation>
-    <PackageValidationBaselineVersion>2.0.0</PackageValidationBaselineVersion>
+    <PackageValidationBaselineVersion>2.0.1</PackageValidationBaselineVersion>
     <GenerateSBOM>true</GenerateSBOM>
   </PropertyGroup>
 
