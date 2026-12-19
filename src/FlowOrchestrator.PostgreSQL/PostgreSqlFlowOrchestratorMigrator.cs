@@ -512,6 +512,18 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
         -- holds only in-flight or stranded dispatches and stays tiny however large the ledger grows.
         {EnsureIndex("flow_step_dispatches", "ix_flow_step_dispatches_unsent", "(dispatched_at) WHERE dispatch_job_id IS NULL")}
 
+        -- ForEach low-water mark (#302): every iteration below settled_prefix is settled. A cache of a fact the
+        -- step rows already hold, guarded by epoch (bumped by step retry / cascade reset) and body_signature;
+        -- no foreign key, so retention deletes it explicitly like the other run-keyed tables.
+        CREATE TABLE IF NOT EXISTS flow_loop_progress (
+            run_id         UUID         NOT NULL,
+            loop_step_key  VARCHAR(256) NOT NULL,
+            settled_prefix INT          NOT NULL DEFAULT 0,
+            epoch          INT          NOT NULL DEFAULT 0,
+            body_signature INT          NOT NULL DEFAULT 0,
+            PRIMARY KEY (run_id, loop_step_key)
+        );
+
         CREATE TABLE IF NOT EXISTS flow_signal_waiters (
             run_id        UUID         NOT NULL,
             step_key      VARCHAR(256) NOT NULL,

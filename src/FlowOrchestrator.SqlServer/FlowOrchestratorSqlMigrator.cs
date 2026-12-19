@@ -659,6 +659,21 @@ public sealed partial class FlowOrchestratorSqlMigrator : IHostedService, IDispo
         IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_FlowStepDispatches_Unsent' AND object_id = OBJECT_ID(N'[FlowStepDispatches]'))
             CREATE INDEX IX_FlowStepDispatches_Unsent ON [FlowStepDispatches]([DispatchedAt]) WHERE [DispatchJobId] IS NULL;
 
+        -- ForEach low-water mark (#302): every iteration below SettledPrefix is settled. A cache of a fact the
+        -- step rows already hold, guarded by Epoch (bumped by step retry / cascade reset) and by BodySignature;
+        -- no foreign key, so retention deletes it explicitly like the other run-keyed tables.
+        IF NOT EXISTS (SELECT * FROM sys.tables WHERE name = 'FlowLoopProgress')
+        BEGIN
+            CREATE TABLE [FlowLoopProgress] (
+                [RunId]         UNIQUEIDENTIFIER NOT NULL,
+                [LoopStepKey]   NVARCHAR(256)    NOT NULL,
+                [SettledPrefix] INT              NOT NULL DEFAULT 0,
+                [Epoch]         INT              NOT NULL DEFAULT 0,
+                [BodySignature] INT              NOT NULL DEFAULT 0,
+                CONSTRAINT PK_FlowLoopProgress PRIMARY KEY ([RunId], [LoopStepKey])
+            );
+        END
+
         IF NOT EXISTS (SELECT * FROM sys.tables WHERE name = 'FlowSignalWaiters')
         BEGIN
             CREATE TABLE [FlowSignalWaiters] (

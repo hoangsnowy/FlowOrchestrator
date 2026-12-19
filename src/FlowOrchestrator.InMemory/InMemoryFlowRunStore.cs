@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Storage;
+using FlowOrchestrator.Storage.Internal;
 
 namespace FlowOrchestrator.InMemory;
 
@@ -90,6 +91,16 @@ internal sealed class InMemoryFlowRunStore :
 
     private static readonly Func<Guid, ConcurrentDictionary<string, byte>> _newRunStringSet =
         static _ => new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+
+    // Per-run, per-loop low-water mark behind CountSettledIterationsAsync (#302): every iteration below
+    // SettledPrefix is settled. Keyed by run first so RetryStepAsync / ResetCascadeSkippedDependentsAsync can
+    // invalidate one run's loops, and CleanupAsync drop them, without scanning other runs.
+    private readonly ConcurrentDictionary<Guid, ConcurrentDictionary<string, LoopProgress>> _loopProgressByRun = new();
+
+    private static readonly Func<Guid, ConcurrentDictionary<string, LoopProgress>> _newRunLoopProgress =
+        static _ => new ConcurrentDictionary<string, LoopProgress>(StringComparer.Ordinal);
+
+    private static readonly Func<string, LoopProgress> _newLoopProgress = static _ => new LoopProgress();
 
     public Task<FlowRunRecord> StartRunAsync(Guid flowId, string flowName, Guid runId, string triggerKey, string? triggerData, string? jobId, Guid? sourceRunId = null)
     {
@@ -672,6 +683,8 @@ internal sealed class InMemoryFlowRunStore :
                 dset.TryRemove(stepKey, out _);
             }
 
+            // After the row is reopened, never before: see InvalidateLoopProgress.
+            InvalidateLoopProgress(runId);
             return TrueTask;
         }
     }
@@ -683,6 +696,7 @@ internal sealed class InMemoryFlowRunStore :
             return Task.CompletedTask;
         }
 
+        var reset = false;
         foreach (var stepKey in stepKeys)
         {
             // Only clear rows that were skipped specifically because an upstream final
@@ -702,6 +716,7 @@ internal sealed class InMemoryFlowRunStore :
             }
 
             _steps.TryRemove((runId, stepKey), out _);
+            reset = true;
             if (_stepKeysByRun.TryGetValue(runId, out var keySet))
             {
                 keySet.TryRemove(stepKey, out _);
@@ -724,7 +739,43 @@ internal sealed class InMemoryFlowRunStore :
             // is cleared so the planner re-evaluates.
         }
 
+        if (reset)
+        {
+            // After the rows are gone, never before: see InvalidateLoopProgress.
+            InvalidateLoopProgress(runId);
+        }
+
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Resets every loop low-water mark of <paramref name="runId"/> and bumps its epoch, after a write that turned
+    /// a settled iteration back into an open one (#302).
+    /// </summary>
+    /// <remarks>
+    /// Runs after the reopening write. A walk that read its epoch before this bump and its rows before the
+    /// reopening holds a stale view; its epoch no longer matches, so it cannot store the stale mark. Bumping first
+    /// would let a walk read the new epoch, then the not-yet-reopened rows, and store a mark that is already wrong.
+    /// RecordStepStartAsync / RecordStepCompleteAsync do not invalidate: the claim guard never lets a terminal row
+    /// be reopened through them, and a stale mark could only over-admit, never settle the loop early, because the
+    /// settle is always verified by the exact count.
+    /// </remarks>
+    private void InvalidateLoopProgress(Guid runId)
+    {
+        if (!_loopProgressByRun.TryGetValue(runId, out var loops))
+        {
+            return;
+        }
+
+        foreach (var pair in loops)
+        {
+            var progress = pair.Value;
+            lock (progress)
+            {
+                progress.SettledPrefix = 0;
+                progress.Epoch++;
+            }
+        }
     }
 
     public Task<bool> TryRecordDispatchAsync(Guid runId, string stepKey, CancellationToken ct = default)
@@ -892,16 +943,102 @@ internal sealed class InMemoryFlowRunStore :
 
     /// <inheritdoc/>
     /// <remarks>
-    /// One pass over the run's step keys through the per-run index, parsed as spans, tallying terminal body
-    /// rows per iteration in a pooled array — no allocation proportional to the run. The in-memory counterpart
-    /// of the SQL backends' range read over the loop's rows, and like it O(rows of the run) in CPU: the
-    /// remaining linear term of the loop barrier until the store keeps per-loop counters (RFC 2.0 §4.7).
+    /// <para>
+    /// The low-water-mark walk (#302, <c>LoopSettlementWalk</c>): from the loop's stored settled prefix <c>W</c>,
+    /// point lookups of each iteration's body rows (and its dispatch-ledger rows, for an iteration that is
+    /// dispatched but has no row yet) until the first iteration that has not started.
+    /// <b>Complexity per call:</b> O(|body| · (A − W)), about O(limit · |body|) in steady state, independent of
+    /// the run's length. Past the walk's key budget, and whenever the walk would report every iteration settled,
+    /// the count is taken by the exact pass over the run's step keys instead, so the loop never settles on the
+    /// cached mark alone.
+    /// </para>
+    /// <para>
+    /// The mark is guarded by an epoch: <see cref="RetryStepAsync"/> and <see cref="ResetCascadeSkippedDependentsAsync"/>
+    /// reset it and bump the epoch <i>after</i> reopening a row, and a walk only stores a new mark if the epoch it
+    /// read before its lookups is still current. The progress entry is created before the lookups for the same
+    /// reason: a reset that runs between a walk's lookups and its write must find an entry to bump.
+    /// </para>
     /// </remarks>
     public Task<int> CountSettledIterationsAsync(Guid runId, string loopStepKey, int iterations, IReadOnlyCollection<string> bodyStepKeys)
     {
-        if (iterations <= 0 || bodyStepKeys.Count == 0 || !_stepKeysByRun.TryGetValue(runId, out var stepKeys))
+        if (iterations <= 0 || bodyStepKeys.Count == 0 || !_stepKeysByRun.ContainsKey(runId))
         {
             return Task.FromResult(0);
+        }
+
+        var body = bodyStepKeys.Distinct(StringComparer.Ordinal).ToArray();
+        var signature = LoopSettlementWalk.BodySignature(body);
+        var progress = _loopProgressByRun.GetOrAdd(runId, _newRunLoopProgress).GetOrAdd(loopStepKey, _newLoopProgress);
+        int settledPrefix, epoch;
+        lock (progress)
+        {
+            if (progress.BodySignature != signature)
+            {
+                progress.BodySignature = signature;
+                progress.SettledPrefix = 0;
+                progress.Epoch++;
+            }
+
+            settledPrefix = progress.SettledPrefix;
+            epoch = progress.Epoch;
+        }
+
+        var walk = new LoopSettlementWalk(settledPrefix, iterations, body.Length);
+        while (walk.CanVisit)
+        {
+            var prefix = LoopSettlementWalk.IterationPrefix(loopStepKey, walk.Next);
+            var started = false;
+            var settled = true;
+            // foreach on purpose (CLAUDE.md hot-path rule): per iteration settle, no closure.
+            foreach (var child in body)
+            {
+                var key = (runId, string.Concat(prefix, child));
+                if (_steps.TryGetValue(key, out var record))
+                {
+                    started = true;
+                    settled &= !LoopSettlementWalk.IsOpenStatus(record.Status);
+                }
+                else
+                {
+                    settled = false;
+                    started |= _stepDispatches.ContainsKey(key);
+                }
+            }
+
+            walk.Visit(started, settled);
+        }
+
+        if (walk.SettledPrefix > settledPrefix)
+        {
+            lock (progress)
+            {
+                if (progress.Epoch == epoch && progress.SettledPrefix < walk.SettledPrefix)
+                {
+                    progress.SettledPrefix = walk.SettledPrefix;
+                }
+            }
+        }
+
+        return Task.FromResult(walk.IsConclusive && walk.Settled < iterations
+            ? walk.Settled
+            : CountSettledIterationsExact(runId, loopStepKey, iterations, body));
+    }
+
+    /// <summary>
+    /// Counts settled iterations exactly: one pass over the run's step keys through the per-run index, parsed as
+    /// spans, tallying terminal body rows per iteration in a pooled array. O(rows of the run) — the fallback of
+    /// <see cref="CountSettledIterationsAsync"/> and the verification before it reports a loop settled.
+    /// </summary>
+    /// <param name="runId">The run owning the loop.</param>
+    /// <param name="loopStepKey">Runtime key of the loop step.</param>
+    /// <param name="iterations">The loop's iteration count.</param>
+    /// <param name="bodyStepKeys">The loop body's direct child keys.</param>
+    /// <returns>The number of settled iterations.</returns>
+    private int CountSettledIterationsExact(Guid runId, string loopStepKey, int iterations, IReadOnlyCollection<string> bodyStepKeys)
+    {
+        if (iterations <= 0 || bodyStepKeys.Count == 0 || !_stepKeysByRun.TryGetValue(runId, out var stepKeys))
+        {
+            return 0;
         }
 
         var body = new HashSet<string>(bodyStepKeys, StringComparer.Ordinal);
@@ -947,7 +1084,7 @@ internal sealed class InMemoryFlowRunStore :
                 }
             }
 
-            return Task.FromResult(settled);
+            return settled;
         }
         finally
         {
@@ -1155,6 +1292,19 @@ internal sealed class InMemoryFlowRunStore :
            && !string.Equals(status, nameof(StepStatus.Pending), StringComparison.Ordinal);
 
     /// <summary>One step's execution lease; mutated only under <c>_leaseGate</c>.</summary>
+    /// <summary>One loop's low-water mark (#302); every field is read and written under the instance lock.</summary>
+    private sealed class LoopProgress
+    {
+        /// <summary>Every iteration below this index is settled.</summary>
+        public int SettledPrefix;
+
+        /// <summary>Bumped by every invalidation; a walk stores its mark only if the epoch it read is still current.</summary>
+        public int Epoch;
+
+        /// <summary>Signature of the body the mark was computed for; a different body starts the mark over.</summary>
+        public int BodySignature;
+    }
+
     private sealed class LeaseState
     {
         public long Fence;
@@ -1491,6 +1641,7 @@ internal sealed class InMemoryFlowRunStore :
             _claimsByRun.TryRemove(runId, out _);
             _dispatchesByRun.TryRemove(runId, out _);
             _openStepsByRun.TryRemove(runId, out _);
+            _loopProgressByRun.TryRemove(runId, out _);
         }
 
         foreach (var key in _steps.Keys.Where(k => obsolete.Contains(k.RunId)).ToArray())

@@ -88,9 +88,13 @@ public interface IFlowRunRuntimeStore
     /// (<c>{loop}.{i}.{child}.{j}.{grandchild}</c>) do not.
     /// </para>
     /// <para>
-    /// The answer travels as one row. Server-side it is a range read over the loop's own rows, so implement it
-    /// against the <c>(RunId, StepKey)</c> key with a prefix predicate. The same visibility contract as
-    /// <see cref="GetStepStatusesAsync(Guid, IReadOnlyCollection{string})"/> applies; it is what makes two
+    /// The engine asks once per iteration settle, so an answer that costs O(rows of the loop) per call makes a
+    /// bounded loop quadratic (#302). The built-in stores keep a per-loop low-water mark —
+    /// every iteration below it is settled — and point-read only the iterations from it to the first one that
+    /// has not started, falling back to an exact range read over the loop's own rows (the <c>(RunId, StepKey)</c>
+    /// key with a prefix predicate) past a key budget and before reporting every iteration settled. A custom
+    /// store may answer with that range read alone; it is correct, only slower on long loops. The same
+    /// visibility contract as <see cref="GetStepStatusesAsync(Guid, IReadOnlyCollection{string})"/> applies; it is what makes two
     /// iterations that settle concurrently admit both replacements.
     /// </para>
     /// </remarks>

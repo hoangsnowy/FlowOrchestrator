@@ -1,6 +1,8 @@
+using System.Text.Json;
 using Dapper;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Storage;
+using FlowOrchestrator.Storage.Internal;
 using Microsoft.Data.SqlClient;
 
 namespace FlowOrchestrator.SqlServer;
@@ -592,6 +594,9 @@ internal sealed class SqlFlowRunStore :
                 DELETE FROM FlowStepClaims WHERE RunId = @RunId AND StepKey = @StepKey;
                 UPDATE FlowStepLeases SET ExpiresAt = NULL WHERE RunId = @RunId AND StepKey = @StepKey;
                 DELETE FROM FlowStepDispatches WHERE RunId = @RunId AND StepKey = @StepKey;
+                -- ForEach low-water marks (#302): after the row is reopened, in the same transaction, so a walk
+                -- that read the old epoch cannot store a mark the reopening made stale.
+                UPDATE FlowLoopProgress SET SettledPrefix = 0, Epoch = Epoch + 1 WHERE RunId = @RunId;
             END
 
             COMMIT TRANSACTION;
@@ -648,6 +653,10 @@ internal sealed class SqlFlowRunStore :
             FROM FlowStepDispatches AS fsd
             INNER JOIN @Reset AS r ON r.StepKey = fsd.StepKey
             WHERE fsd.RunId = @RunId;
+
+            -- ForEach low-water marks (#302): after the rows are gone, in the same transaction.
+            IF EXISTS (SELECT 1 FROM @Reset)
+                UPDATE FlowLoopProgress SET SettledPrefix = 0, Epoch = Epoch + 1 WHERE RunId = @RunId;
 
             COMMIT TRANSACTION;
             """,
@@ -834,16 +843,21 @@ internal sealed class SqlFlowRunStore :
 
     /// <inheritdoc/>
     /// <remarks>
-    /// A clustered-key range seek on <c>(RunId, StepKey LIKE '{loop}.%')</c> — the loop's own rows — grouped by
-    /// the iteration segment on the server, so one row travels back. The segment is cut once per row (a
-    /// <c>CASE</c> guards every length, because SQL Server may evaluate an expression before the predicate that
-    /// would have filtered its row out) and the child compared under a binary collation; the canonical-index
-    /// checks (no leading zero, at most nine digits, below the iteration count) run on the groups, not the
-    /// rows. Measured at 3.3 ms over 2 000 loop rows and 16 ms over 10 000 (SQL Server 2022 in Docker), about
-    /// 1.5–2× one full status read of the same run — paid once per iteration settle, where the former engine
-    /// paid about four full reads per iteration. "Terminal" is every
-    /// status but Running and Pending — the same verdict <c>ParseStepStatus</c> reaches, which reads an
-    /// unrecognised status as Failed — so this count and the status map can never disagree.
+    /// <para>
+    /// The low-water-mark walk (#302): one batch reads (creating it if absent) the loop's <c>FlowLoopProgress</c>
+    /// row, then point reads of the body rows and ledger rows of the iterations from its settled prefix <c>W</c>,
+    /// sent as one JSON parameter and joined on the <c>(RunId, StepKey)</c> keys, in rounds of 32, 128 and then
+    /// up to the walk's key budget iterations until an iteration that has not started is met. A new prefix is
+    /// stored with a conditional update on the epoch read before the point reads. <b>Complexity per call:</b>
+    /// O(|body| · (A − W)) key seeks — O(limit · |body|) in steady state — and two to three round trips, where
+    /// the range read cost O(rows of the loop) (3.3 ms at 2 000 rows, 16 ms at 10 000).
+    /// </para>
+    /// <para>
+    /// Past the key budget, and before reporting every iteration settled, the exact range read of
+    /// <see cref="CountSettledIterationsExactAsync"/> answers instead, so the loop never settles on the cached mark.
+    /// Row creation runs before the point reads, so a retry or cascade reset committed between those reads and
+    /// the prefix write always finds a row to bump.
+    /// </para>
     /// </remarks>
     public async Task<int> CountSettledIterationsAsync(Guid runId, string loopStepKey, int iterations, IReadOnlyCollection<string> bodyStepKeys)
     {
@@ -853,6 +867,146 @@ internal sealed class SqlFlowRunStore :
         }
 
         var body = bodyStepKeys.Distinct(StringComparer.Ordinal).ToArray();
+        var signature = LoopSettlementWalk.BodySignature(body);
+        await using var conn = new SqlConnection(_connectionString);
+        await conn.OpenAsync().ConfigureAwait(false);
+
+        var (settledPrefix, epoch) = await ReadLoopProgressAsync(conn, runId, loopStepKey, signature).ConfigureAwait(false);
+        var walk = new LoopSettlementWalk(settledPrefix, iterations, body.Length);
+        var roundIterations = 32;
+        var keys = new List<string>();
+        var statuses = new Dictionary<string, string>(StringComparer.Ordinal);
+        var dispatched = new HashSet<string>(StringComparer.Ordinal);
+        while (walk.CanVisit)
+        {
+            var from = walk.Next;
+            var width = Math.Min(roundIterations, walk.RemainingIterations);
+            roundIterations *= 4;
+            keys.Clear();
+            statuses.Clear();
+            dispatched.Clear();
+            for (var index = from; index < from + width; index++)
+            {
+                var prefix = LoopSettlementWalk.IterationPrefix(loopStepKey, index);
+                foreach (var child in body)
+                {
+                    keys.Add(string.Concat(prefix, child));
+                }
+            }
+
+            using (var grid = await conn.QueryMultipleAsync(LoopProbeSql, new { RunId = runId, Keys = JsonSerializer.Serialize(keys) }).ConfigureAwait(false))
+            {
+                foreach (var row in await grid.ReadAsync<(string StepKey, string Status)>().ConfigureAwait(false))
+                {
+                    statuses[row.StepKey] = row.Status;
+                }
+
+                foreach (var key in await grid.ReadAsync<string>().ConfigureAwait(false))
+                {
+                    dispatched.Add(key);
+                }
+            }
+
+            var k = 0;
+            for (var index = from; index < from + width && walk.CanVisit; index++)
+            {
+                var started = false;
+                var settled = true;
+                for (var c = 0; c < body.Length; c++, k++)
+                {
+                    if (statuses.TryGetValue(keys[k], out var status))
+                    {
+                        started = true;
+                        settled &= !LoopSettlementWalk.IsOpenStatus(status);
+                    }
+                    else
+                    {
+                        settled = false;
+                        started |= dispatched.Contains(keys[k]);
+                    }
+                }
+
+                walk.Visit(started, settled);
+            }
+        }
+
+        if (walk.SettledPrefix > settledPrefix)
+        {
+            await conn.ExecuteAsync(
+                """
+                UPDATE FlowLoopProgress SET SettledPrefix = @SettledPrefix
+                WHERE RunId = @RunId AND LoopStepKey = @LoopStepKey AND Epoch = @Epoch AND SettledPrefix < @SettledPrefix;
+                """,
+                new { RunId = runId, LoopStepKey = loopStepKey, Epoch = epoch, walk.SettledPrefix }).ConfigureAwait(false);
+        }
+
+        return walk.IsConclusive && walk.Settled < iterations
+            ? walk.Settled
+            : await CountSettledIterationsExactAsync(runId, loopStepKey, iterations, body).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Reads the loop's low-water mark and epoch, creating the row first if it is absent and starting it over if it
+    /// was computed for another body (a manifest changed mid-run).
+    /// </summary>
+    /// <param name="conn">An open connection.</param>
+    /// <param name="runId">The run owning the loop.</param>
+    /// <param name="loopStepKey">Runtime key of the loop step.</param>
+    /// <param name="signature">The current body's signature.</param>
+    /// <returns>The stored settled prefix and epoch.</returns>
+    /// <remarks>
+    /// <c>UPDLOCK, HOLDLOCK</c> on the existence probe serialises two first readers of one loop; the catch covers a
+    /// duplicate that still races through, since losing that insert only means the row now exists.
+    /// </remarks>
+    private static async Task<(int SettledPrefix, int Epoch)> ReadLoopProgressAsync(SqlConnection conn, Guid runId, string loopStepKey, int signature)
+    {
+        const string sql = """
+            INSERT INTO FlowLoopProgress (RunId, LoopStepKey, SettledPrefix, Epoch, BodySignature)
+            SELECT @RunId, @LoopStepKey, 0, 0, @Signature
+            WHERE NOT EXISTS (SELECT 1 FROM FlowLoopProgress WITH (UPDLOCK, HOLDLOCK) WHERE RunId = @RunId AND LoopStepKey = @LoopStepKey);
+
+            UPDATE FlowLoopProgress SET SettledPrefix = 0, Epoch = Epoch + 1, BodySignature = @Signature
+            WHERE RunId = @RunId AND LoopStepKey = @LoopStepKey AND BodySignature <> @Signature;
+
+            SELECT SettledPrefix, Epoch FROM FlowLoopProgress WHERE RunId = @RunId AND LoopStepKey = @LoopStepKey;
+            """;
+        var args = new { RunId = runId, LoopStepKey = loopStepKey, Signature = signature };
+        try
+        {
+            return await conn.QuerySingleAsync<(int, int)>(sql, args).ConfigureAwait(false);
+        }
+        catch (SqlException ex) when (SqlUniqueViolation.Matches(ex))
+        {
+            return await conn.QuerySingleAsync<(int, int)>(sql, args).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The point reads of one walk round: body rows, then dispatch-ledger rows, of the keys in <c>@Keys</c> (a JSON array).</summary>
+    private const string LoopProbeSql = """
+        SELECT s.StepKey, s.[Status]
+        FROM OPENJSON(@Keys) WITH (k NVARCHAR(256) '$') AS j
+        INNER JOIN FlowSteps AS s ON s.RunId = @RunId AND s.StepKey = j.k;
+
+        SELECT d.StepKey
+        FROM OPENJSON(@Keys) WITH (k NVARCHAR(256) '$') AS j
+        INNER JOIN FlowStepDispatches AS d ON d.RunId = @RunId AND d.StepKey = j.k;
+        """;
+
+    /// <summary>Counts settled iterations exactly, with one range read of the loop's rows: the fallback of <see cref="CountSettledIterationsAsync"/> and its verification before a loop is reported settled.</summary>
+    /// <remarks>
+    /// A clustered-key range seek on <c>(RunId, StepKey LIKE '{loop}.%')</c> — the loop's own rows — grouped by
+    /// the iteration segment on the server, so one row travels back. The segment is cut once per row (a
+    /// <c>CASE</c> guards every length, because SQL Server may evaluate an expression before the predicate that
+    /// would have filtered its row out) and the child compared under a binary collation; the canonical-index
+    /// checks (no leading zero, at most nine digits, below the iteration count) run on the groups, not the
+    /// rows. Measured at 3.3 ms over 2 000 loop rows and 16 ms over 10 000 (SQL Server 2022 in Docker), about
+    /// 1.5–2× one full status read of the same run — since #302 paid only past the walk's key budget and once
+    /// when a loop is about to settle, no longer once per iteration settle. "Terminal" is every
+    /// status but Running and Pending — the same verdict <c>ParseStepStatus</c> reaches, which reads an
+    /// unrecognised status as Failed — so this count and the status map can never disagree.
+    /// </remarks>
+    private async Task<int> CountSettledIterationsExactAsync(Guid runId, string loopStepKey, int iterations, string[] body)
+    {
         await using var conn = new SqlConnection(_connectionString);
         return await conn.ExecuteScalarAsync<int>(
             """
@@ -1740,6 +1894,12 @@ internal sealed class SqlFlowRunStore :
             DELETE fsw
             FROM FlowSignalWaiters fsw
             INNER JOIN FlowRuns fr ON fr.Id = fsw.RunId
+            WHERE fr.CompletedAt IS NOT NULL
+              AND fr.CompletedAt < @CutoffUtc;
+
+            DELETE flp
+            FROM FlowLoopProgress flp
+            INNER JOIN FlowRuns fr ON fr.Id = flp.RunId
             WHERE fr.CompletedAt IS NOT NULL
               AND fr.CompletedAt < @CutoffUtc;
 
