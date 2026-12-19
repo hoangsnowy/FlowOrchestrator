@@ -19,8 +19,9 @@ namespace FlowOrchestrator.Benchmarks.Support;
 /// <param name="StatusRows">Rows those calls returned in total.</param>
 /// <param name="KeySetRows">Rows the full-set claim and dispatch-ledger reads returned in total.</param>
 /// <param name="SettledCountMilliseconds">
-/// Time spent inside <c>CountSettledIterationsAsync</c> over the run — the in-memory store's linear scan,
-/// the one store call whose cost still grows with the loop (see docs/benchmarks).
+/// Time spent inside <c>CountSettledIterationsAsync</c> over the run — until #302 the in-memory store's linear
+/// scan, the one store call whose cost grew with the loop; since then a walk from the loop's low-water mark
+/// (see docs/benchmarks).
 /// </param>
 public readonly record struct ForEachRunCounts(
     int Items,

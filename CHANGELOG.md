@@ -6,6 +6,44 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed — a bounded `ForEach` no longer costs O(n²) in its settled-iteration count (#302)
+
+On every iteration settle of a loop with a concurrency limit, the engine asks the store how many iterations
+have settled (`IFlowRunRuntimeStore.CountSettledIterationsAsync`), and every built-in store answered by
+walking all of the loop's rows — O(n) per settle, O(n²) per loop. The stress harness's `foreach-scaling`
+measured per-iteration cost rising 1.7–2.3× from 100 to 2 000 iterations on InMemory (exponent ≈ 1.25); a CPU
+profile put the count at 37 % of active CPU at 1 000 iterations and 61 % at 4 000.
+
+The stores now keep a per-loop **low-water mark** (every iteration below it is settled) and point-read only
+the iterations from it to the first one that has not started — O(limit · |body|) per settle in steady state,
+independent of the loop's length. A whole in-memory run of 2 000 iterations: **278 ms → 39 ms** at limit 1,
+**267 ms → 51 ms** at limit 16; per-iteration cost from 100 to 2 000 items **6.6× → 1.20×**
+(`docs/benchmarks/issue-302-foreach-low-water-mark-2026-12-19.md`):
+
+- **SQL Server / PostgreSQL:** a new `FlowLoopProgress` / `flow_loop_progress` table, created by the
+  migrators on startup (additive; no data migration). Retention deletes its rows with the run.
+- **Correctness.** The mark is a cache of what the step rows already say. Step retry and cascade reset
+  reset it and bump an epoch in the same transaction, a walk stores a new mark only if its epoch is still
+  current, and a mark computed for a different loop body (a manifest changed mid-run) is discarded. The loop
+  is never settled on the mark alone: before reporting every iteration settled, and whenever the walk would
+  read more than 512 keys (a straggler far behind the window, or an unbounded loop counted at its end), the
+  store falls back to the exact range count.
+- No public API change; a custom store's range-read implementation stays correct.
+
+### Fixed — a storage outage is answered 503, not thrown as an unhandled exception, by the dashboard API (#304)
+
+While the backing database was unreachable, every dashboard API call that touched it (trigger, signal, retry,
+webhook receive, the reads behind the SPA) let the driver exception escape: ASP.NET Core logged it at Error as
+"An unhandled exception was thrown by the application" and the caller got a bare 500. In a stress run with
+PostgreSQL unreachable for about 8 minutes that was 5 876 Error lines from three replicas.
+
+A transient storage failure is now answered **503 Service Unavailable** with `Retry-After: 5` and a short JSON
+error, and logged once per request at **Warning, EventId 4200** (exception attached). "Transient" means a
+`DbException` that reports `IsTransient` (Npgsql) or was caused by a timeout, socket, I/O or Win32 transport
+failure (SqlClient, which does not set `IsTransient`). Webhook providers treat 5xx as "deliver again later",
+and the replay and idempotency ledgers already make that redelivery safe. A non-transient database error — a
+constraint violation, a syntax error — is a bug and still propagates unchanged.
+
 ## [2.0.0] - 2026-11-28
 
 Major release (.NET 10 / 11). Durable execution on every runtime: a worker killed mid-step no longer

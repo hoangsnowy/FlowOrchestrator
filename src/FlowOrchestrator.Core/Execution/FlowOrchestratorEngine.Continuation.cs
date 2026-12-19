@@ -481,8 +481,9 @@ internal sealed partial class FlowOrchestratorEngine
     /// <b>Complexity per step completion:</b> one output read and one keyed read of O(|body|) rows (the loop
     /// row, the touched iterations, the last iteration). It stops there unless a touched iteration just
     /// settled — a change that frees no slot can neither admit nor settle. A settle costs one
-    /// <see cref="IFlowRunRuntimeStore.CountSettledIterationsAsync"/> (one row back; server-side a range read
-    /// of the loop's rows, the remaining O(n) term, see the RFC's loop-row counters) and, before the last
+    /// <see cref="IFlowRunRuntimeStore.CountSettledIterationsAsync"/> — in the built-in stores a walk from the
+    /// loop's low-water mark, O(limit · |body|) point reads in steady state (#302), with one exact O(n) range
+    /// read when the loop is about to settle — and, before the last
     /// iteration has started, one keyed read of O(limit · |entries|) rows. An unbounded loop dispatched every
     /// iteration at fan-out, so it is counted only once its last iteration settled.
     /// </para>

@@ -21,6 +21,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Compiled into each store (internal per assembly, never a cross-package contract): the #302 loop walk. -->
+    <Compile Include="..\Shared\LoopSettlementWalk.cs" Link="Shared\LoopSettlementWalk.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="FlowOrchestrator.SqlServer.UnitTests" />
     <InternalsVisibleTo Include="FlowOrchestrator.SqlServer.IntegrationTests" />
     <!-- The run-search harness drives the migrator's background index build and the token back-fill. -->

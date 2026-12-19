@@ -1,6 +1,7 @@
 using Dapper;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Storage;
+using FlowOrchestrator.Storage.Internal;
 using Npgsql;
 
 namespace FlowOrchestrator.PostgreSQL;
@@ -524,6 +525,12 @@ internal sealed class PostgreSqlFlowRunStore :
             ledger_cleared AS (
                 DELETE FROM flow_step_dispatches
                 WHERE run_id = @RunId AND step_key = @StepKey AND EXISTS (SELECT 1 FROM won)
+            ),
+            -- ForEach low-water marks (#302): committed atomically with the reopened row (one statement), so a
+            -- walk that read the old epoch cannot store a mark the reopening made stale.
+            loops_invalidated AS (
+                UPDATE flow_loop_progress SET settled_prefix = 0, epoch = epoch + 1
+                WHERE run_id = @RunId AND EXISTS (SELECT 1 FROM won)
             )
             SELECT COUNT(*) FROM won
             """,
@@ -571,6 +578,11 @@ internal sealed class PostgreSqlFlowRunStore :
                 UPDATE flow_step_leases fsl SET expires_at = NULL
                 FROM reset r
                 WHERE fsl.run_id = @RunId AND fsl.step_key = r.step_key
+            ),
+            -- ForEach low-water marks (#302): committed atomically with the deleted rows (one statement).
+            loops_invalidated AS (
+                UPDATE flow_loop_progress SET settled_prefix = 0, epoch = epoch + 1
+                WHERE run_id = @RunId AND EXISTS (SELECT 1 FROM reset)
             )
             DELETE FROM flow_step_dispatches fsd
             USING reset r
@@ -760,15 +772,22 @@ internal sealed class PostgreSqlFlowRunStore :
 
     /// <inheritdoc/>
     /// <remarks>
-    /// A primary-key range read of the run's rows filtered to the loop's prefix, grouped by iteration on the
-    /// server, so one row travels back. The key shape is checked with an anchored regular expression before
-    /// the iteration segment is cast (inside a <c>CASE</c>, because PostgreSQL does not promise to evaluate
-    /// the regex first). Only canonical indices count — no leading zero, at most nine digits — which is the
-    /// form the engine writes. "Terminal" is every status but Running and Pending, compared case-insensitively:
-    /// the verdict <c>ParseStepStatus</c> reaches, which reads an unrecognised status as Failed. Measured at
-    /// about 5 ms over 2 000 loop rows and 20 ms over 10 000 (PostgreSQL 18 in Docker) — the text functions
-    /// cost roughly four times a plain index scan per row — paid once per iteration settle; the per-loop
-    /// counters of RFC 2.0 §4.7 replace it with a single-row read.
+    /// <para>
+    /// The low-water-mark walk (#302): one batch reads (creating it if absent) the loop's
+    /// <c>flow_loop_progress</c> row, then primary-key point reads of the body rows and ledger rows of the
+    /// iterations from its settled prefix <c>W</c> (<c>= ANY(@Keys)</c>, one array parameter), in rounds of 32,
+    /// 128 and then up to the walk's key budget iterations until an iteration that has not started is met. A new
+    /// prefix is stored with a conditional update on the epoch read before the point reads.
+    /// <b>Complexity per call:</b> O(|body| · (A − W)) index probes — O(limit · |body|) in steady state — and
+    /// two to three round trips, where the range read cost O(rows of the loop) (about 5 ms at 2 000 rows,
+    /// 20 ms at 10 000).
+    /// </para>
+    /// <para>
+    /// Past the key budget, and before reporting every iteration settled, the exact range read of
+    /// <see cref="CountSettledIterationsExactAsync"/> answers instead, so the loop never settles on the cached
+    /// mark. Row creation runs before the point reads, so a retry or cascade reset committed between those reads
+    /// and the prefix write always finds a row to bump.
+    /// </para>
     /// </remarks>
     public async Task<int> CountSettledIterationsAsync(Guid runId, string loopStepKey, int iterations, IReadOnlyCollection<string> bodyStepKeys)
     {
@@ -778,6 +797,115 @@ internal sealed class PostgreSqlFlowRunStore :
         }
 
         var body = bodyStepKeys.Distinct(StringComparer.Ordinal).ToArray();
+        var signature = LoopSettlementWalk.BodySignature(body);
+        await using var conn = new NpgsqlConnection(_connectionString);
+        await conn.OpenAsync().ConfigureAwait(false);
+
+        var (settledPrefix, epoch) = await conn.QuerySingleAsync<(int, int)>(
+            """
+            INSERT INTO flow_loop_progress (run_id, loop_step_key, settled_prefix, epoch, body_signature)
+            VALUES (@RunId, @LoopStepKey, 0, 0, @Signature)
+            ON CONFLICT (run_id, loop_step_key) DO NOTHING;
+
+            UPDATE flow_loop_progress SET settled_prefix = 0, epoch = epoch + 1, body_signature = @Signature
+            WHERE run_id = @RunId AND loop_step_key = @LoopStepKey AND body_signature <> @Signature;
+
+            SELECT settled_prefix, epoch FROM flow_loop_progress WHERE run_id = @RunId AND loop_step_key = @LoopStepKey;
+            """,
+            new { RunId = runId, LoopStepKey = loopStepKey, Signature = signature }).ConfigureAwait(false);
+
+        var walk = new LoopSettlementWalk(settledPrefix, iterations, body.Length);
+        var roundIterations = 32;
+        var keys = new List<string>();
+        var statuses = new Dictionary<string, string>(StringComparer.Ordinal);
+        var dispatched = new HashSet<string>(StringComparer.Ordinal);
+        while (walk.CanVisit)
+        {
+            var from = walk.Next;
+            var width = Math.Min(roundIterations, walk.RemainingIterations);
+            roundIterations *= 4;
+            keys.Clear();
+            statuses.Clear();
+            dispatched.Clear();
+            for (var index = from; index < from + width; index++)
+            {
+                var prefix = LoopSettlementWalk.IterationPrefix(loopStepKey, index);
+                foreach (var child in body)
+                {
+                    keys.Add(string.Concat(prefix, child));
+                }
+            }
+
+            using (var grid = await conn.QueryMultipleAsync(
+                """
+                SELECT step_key, status FROM flow_steps WHERE run_id = @RunId AND step_key = ANY(@Keys);
+                SELECT step_key FROM flow_step_dispatches WHERE run_id = @RunId AND step_key = ANY(@Keys);
+                """,
+                new { RunId = runId, Keys = keys.ToArray() }).ConfigureAwait(false))
+            {
+                foreach (var row in await grid.ReadAsync<(string StepKey, string Status)>().ConfigureAwait(false))
+                {
+                    statuses[row.StepKey] = row.Status;
+                }
+
+                foreach (var key in await grid.ReadAsync<string>().ConfigureAwait(false))
+                {
+                    dispatched.Add(key);
+                }
+            }
+
+            var k = 0;
+            for (var index = from; index < from + width && walk.CanVisit; index++)
+            {
+                var started = false;
+                var settled = true;
+                for (var c = 0; c < body.Length; c++, k++)
+                {
+                    if (statuses.TryGetValue(keys[k], out var status))
+                    {
+                        started = true;
+                        settled &= !LoopSettlementWalk.IsOpenStatus(status);
+                    }
+                    else
+                    {
+                        settled = false;
+                        started |= dispatched.Contains(keys[k]);
+                    }
+                }
+
+                walk.Visit(started, settled);
+            }
+        }
+
+        if (walk.SettledPrefix > settledPrefix)
+        {
+            await conn.ExecuteAsync(
+                """
+                UPDATE flow_loop_progress SET settled_prefix = @SettledPrefix
+                WHERE run_id = @RunId AND loop_step_key = @LoopStepKey AND epoch = @Epoch AND settled_prefix < @SettledPrefix;
+                """,
+                new { RunId = runId, LoopStepKey = loopStepKey, Epoch = epoch, walk.SettledPrefix }).ConfigureAwait(false);
+        }
+
+        return walk.IsConclusive && walk.Settled < iterations
+            ? walk.Settled
+            : await CountSettledIterationsExactAsync(runId, loopStepKey, iterations, body).ConfigureAwait(false);
+    }
+
+    /// <summary>Counts settled iterations exactly, with one range read of the loop's rows: the fallback of <see cref="CountSettledIterationsAsync"/> and its verification before a loop is reported settled.</summary>
+    /// <remarks>
+    /// A primary-key range read of the run's rows filtered to the loop's prefix, grouped by iteration on the
+    /// server, so one row travels back. The key shape is checked with an anchored regular expression before
+    /// the iteration segment is cast (inside a <c>CASE</c>, because PostgreSQL does not promise to evaluate
+    /// the regex first). Only canonical indices count — no leading zero, at most nine digits — which is the
+    /// form the engine writes. "Terminal" is every status but Running and Pending, compared case-insensitively:
+    /// the verdict <c>ParseStepStatus</c> reaches, which reads an unrecognised status as Failed. Measured at
+    /// about 5 ms over 2 000 loop rows and 20 ms over 10 000 (PostgreSQL 18 in Docker) — the text functions
+    /// cost roughly four times a plain index scan per row — since #302 paid only past the walk's key budget and
+    /// once when a loop is about to settle, no longer once per iteration settle.
+    /// </remarks>
+    private async Task<int> CountSettledIterationsExactAsync(Guid runId, string loopStepKey, int iterations, string[] body)
+    {
         await using var conn = new NpgsqlConnection(_connectionString);
         return await conn.ExecuteScalarAsync<int>(
             """
@@ -1612,6 +1740,12 @@ internal sealed class PostgreSqlFlowRunStore :
             DELETE FROM flow_signal_waiters fsw
             USING flow_runs fr
             WHERE fr.id = fsw.run_id
+              AND fr.completed_at IS NOT NULL
+              AND fr.completed_at < @CutoffUtc;
+
+            DELETE FROM flow_loop_progress flp
+            USING flow_runs fr
+            WHERE fr.id = flp.run_id
               AND fr.completed_at IS NOT NULL
               AND fr.completed_at < @CutoffUtc;
 

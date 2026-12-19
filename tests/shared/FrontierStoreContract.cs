@@ -166,6 +166,213 @@ public abstract class FrontierStoreContract
     }
 
     [Fact]
+    public async Task CountSettledIterations_sequentialSettles_advanceTheMark_andStayExact()
+    {
+        // Arrange - body {a}, 6 iterations settled one after another, the way a limit-1 loop runs them (#302).
+        const int iterations = 6;
+        var (stores, runId) = await StartRunAsync();
+        var during = new List<int>();
+        var after = new List<int>();
+
+        // Act
+        for (var index = 0; index < iterations; index++)
+        {
+            await stores.Run.RecordStepStartAsync(runId, $"loop.{index}.a", "T", null, null);
+            during.Add(await stores.Runtime.CountSettledIterationsAsync(runId, "loop", iterations, ["a"]));
+            await stores.Run.RecordStepCompleteAsync(runId, $"loop.{index}.a", "Succeeded", null, null);
+            after.Add(await stores.Runtime.CountSettledIterationsAsync(runId, "loop", iterations, ["a"]));
+        }
+
+        // Assert
+        Assert.Equal([0, 1, 2, 3, 4, 5], during);
+        Assert.Equal([1, 2, 3, 4, 5, 6], after);
+    }
+
+    [Fact]
+    public async Task CountSettledIterations_outOfOrderSettles_countEveryIterationAboveTheMark()
+    {
+        // Arrange - body {a, b}, 5 iterations; four in flight at once, as a limit-4 loop runs them.
+        var (stores, runId) = await StartRunAsync();
+        for (var index = 0; index < 4; index++)
+        {
+            await RowAsync(stores, runId, $"loop.{index}.a", "Running");
+        }
+
+        await RowAsync(stores, runId, "loop.2.b", "Succeeded");
+        await CompleteAsync(stores, runId, "loop.2.a", "Succeeded");
+        await RowAsync(stores, runId, "loop.3.b", "Skipped");
+        await CompleteAsync(stores, runId, "loop.3.a", "Failed");
+        await RowAsync(stores, runId, "loop.0.b", "Running");
+
+        // Act
+        var twoAboveTheMark = await stores.Runtime.CountSettledIterationsAsync(runId, "loop", 5, ["a", "b"]);
+        await CompleteAsync(stores, runId, "loop.0.a", "Succeeded");
+        await CompleteAsync(stores, runId, "loop.0.b", "Succeeded");
+        var markMoved = await stores.Runtime.CountSettledIterationsAsync(runId, "loop", 5, ["a", "b"]);
+        await RowAsync(stores, runId, "loop.1.b", "Succeeded");
+        await CompleteAsync(stores, runId, "loop.1.a", "Succeeded");
+        var markPastTheWindow = await stores.Runtime.CountSettledIterationsAsync(runId, "loop", 5, ["a", "b"]);
+
+        // Assert
+        Assert.Equal(2, twoAboveTheMark);
+        Assert.Equal(3, markMoved);
+        Assert.Equal(4, markPastTheWindow);
+    }
+
+    [Fact]
+    public async Task CountSettledIterations_keepsOneMarkPerLoop_andIgnoresNestedLoopRows()
+    {
+        // Arrange - outer loop body {a, inner}; inner is itself a loop with body {x}.
+        var (stores, runId) = await StartRunAsync();
+        await RowAsync(stores, runId, "outer.0.a", "Succeeded");
+        await RowAsync(stores, runId, "outer.0.inner", "Succeeded");
+        await RowAsync(stores, runId, "outer.0.inner.0.x", "Succeeded");
+        await RowAsync(stores, runId, "outer.0.inner.1.x", "Succeeded");
+        await RowAsync(stores, runId, "outer.0.inner.2.x", "Running");
+        await RowAsync(stores, runId, "outer.1.a", "Running");
+
+        // Act
+        var outer = await stores.Runtime.CountSettledIterationsAsync(runId, "outer", 3, ["a", "inner"]);
+        var inner = await stores.Runtime.CountSettledIterationsAsync(runId, "outer.0.inner", 3, ["x"]);
+        await CompleteAsync(stores, runId, "outer.0.inner.2.x", "Succeeded");
+        var innerDone = await stores.Runtime.CountSettledIterationsAsync(runId, "outer.0.inner", 3, ["x"]);
+        var outerAgain = await stores.Runtime.CountSettledIterationsAsync(runId, "outer", 3, ["a", "inner"]);
+
+        // Assert
+        Assert.Equal(1, outer);
+        Assert.Equal(2, inner);
+        Assert.Equal(3, innerDone);
+        Assert.Equal(1, outerAgain);
+    }
+
+    [Fact]
+    public async Task CountSettledIterations_afterARetryReopensASettledIteration_dropsBelowTheMark()
+    {
+        // Arrange - body {a}; iterations 0..2 settled (0 failed), 3 running: the stored mark is 3.
+        var (stores, runId) = await StartRunAsync();
+        await RowAsync(stores, runId, "loop.0.a", "Failed");
+        await RowAsync(stores, runId, "loop.1.a", "Succeeded");
+        await RowAsync(stores, runId, "loop.2.a", "Succeeded");
+        await RowAsync(stores, runId, "loop.3.a", "Running");
+        var before = await stores.Runtime.CountSettledIterationsAsync(runId, "loop", 5, ["a"]);
+
+        // Act
+        var retried = await stores.Run.RetryStepAsync(runId, "loop.0.a");
+        var afterRetry = await stores.Runtime.CountSettledIterationsAsync(runId, "loop", 5, ["a"]);
+        await CompleteAsync(stores, runId, "loop.0.a", "Succeeded");
+        var afterRerun = await stores.Runtime.CountSettledIterationsAsync(runId, "loop", 5, ["a"]);
+
+        // Assert
+        Assert.Equal(3, before);
+        Assert.True(retried);
+        Assert.Equal(2, afterRetry);
+        Assert.Equal(3, afterRerun);
+    }
+
+    [Fact]
+    public async Task CountSettledIterations_afterACascadeResetDeletesARowBelowTheMark_dropsBelowTheMark()
+    {
+        // Arrange - body {a, b}; iteration 0's b was skipped because a prerequisite failed.
+        var (stores, runId) = await StartRunAsync();
+        await RowAsync(stores, runId, "loop.0.a", "Failed");
+        await stores.Runtime.RecordSkippedStepAsync(runId, "loop.0.b", "T", StepSkipReasons.PrerequisitesUnmet);
+        await RowAsync(stores, runId, "loop.1.a", "Succeeded");
+        await RowAsync(stores, runId, "loop.1.b", "Succeeded");
+        await RowAsync(stores, runId, "loop.2.a", "Running");
+        var before = await stores.Runtime.CountSettledIterationsAsync(runId, "loop", 4, ["a", "b"]);
+
+        // Act
+        await stores.Run.ResetCascadeSkippedDependentsAsync(runId, ["loop.0.b"]);
+        var afterReset = await stores.Runtime.CountSettledIterationsAsync(runId, "loop", 4, ["a", "b"]);
+
+        // Assert
+        Assert.Equal(2, before);
+        Assert.Equal(1, afterReset);
+    }
+
+    [Fact]
+    public async Task CountSettledIterations_anIterationOnlyInTheDispatchLedger_isStarted_soTheWalkContinuesPastIt()
+    {
+        // Arrange - body {a}; iteration 1 is dispatched but its worker has not written a row yet.
+        var (stores, runId) = await StartRunAsync();
+        await RowAsync(stores, runId, "loop.0.a", "Succeeded");
+        Assert.True(await stores.Run.TryRecordDispatchAsync(runId, "loop.1.a"));
+        await RowAsync(stores, runId, "loop.2.a", "Succeeded");
+
+        // Act
+        var settled = await stores.Runtime.CountSettledIterationsAsync(runId, "loop", 5, ["a"]);
+
+        // Assert
+        Assert.Equal(2, settled);
+    }
+
+    [Fact]
+    public async Task CountSettledIterations_pastTheProbeBudget_fallsBackToTheExactCount()
+    {
+        // Arrange - body {a}; iteration 0 is stuck while 599 later ones have started and every odd one settled,
+        // so the walk from the mark (0) exhausts its key budget before it meets an unstarted iteration.
+        const int started = 600;
+        var (stores, runId) = await StartRunAsync();
+        for (var index = 0; index < started; index++)
+        {
+            await RowAsync(stores, runId, $"loop.{index}.a", index % 2 == 1 ? "Succeeded" : "Running");
+        }
+
+        // Act
+        var settled = await stores.Runtime.CountSettledIterationsAsync(runId, "loop", 700, ["a"]);
+
+        // Assert
+        Assert.Equal(started / 2, settled);
+    }
+
+    [Fact]
+    public async Task CountSettledIterations_whenTheBodyChanges_doesNotReuseTheOtherBodysMark()
+    {
+        // Arrange - 4 iterations; a rows for 0..2 settled, 3 running; only iteration 0 has a b row. A body {a}
+        // (say, the manifest before a deploy added b) stores a mark of 3.
+        var (stores, runId) = await StartRunAsync();
+        await RowAsync(stores, runId, "loop.0.a", "Succeeded");
+        await RowAsync(stores, runId, "loop.0.b", "Succeeded");
+        await RowAsync(stores, runId, "loop.1.a", "Succeeded");
+        await RowAsync(stores, runId, "loop.2.a", "Succeeded");
+        await RowAsync(stores, runId, "loop.3.a", "Running");
+        var narrowBody = await stores.Runtime.CountSettledIterationsAsync(runId, "loop", 4, ["a"]);
+
+        // Act
+        var wideBody = await stores.Runtime.CountSettledIterationsAsync(runId, "loop", 4, ["a", "b"]);
+        await RowAsync(stores, runId, "loop.1.b", "Succeeded");
+        await RowAsync(stores, runId, "loop.2.b", "Succeeded");
+        await CompleteAsync(stores, runId, "loop.3.a", "Succeeded");
+        await RowAsync(stores, runId, "loop.3.b", "Succeeded");
+        var all = await stores.Runtime.CountSettledIterationsAsync(runId, "loop", 4, ["a", "b"]);
+
+        // Assert
+        Assert.Equal(3, narrowBody);
+        Assert.Equal(1, wideBody);
+        Assert.Equal(4, all);
+    }
+
+    private async Task<(FrontierStores Stores, Guid RunId)> StartRunAsync()
+    {
+        var stores = CreateStores();
+        var runId = Guid.NewGuid();
+        await stores.Run.StartRunAsync(Guid.NewGuid(), "Frontier", runId, "manual", null, null);
+        return (stores, runId);
+    }
+
+    private static async Task RowAsync(FrontierStores stores, Guid runId, string key, string status)
+    {
+        await stores.Run.RecordStepStartAsync(runId, key, "T", null, null);
+        if (status != "Running")
+        {
+            await CompleteAsync(stores, runId, key, status);
+        }
+    }
+
+    private static Task CompleteAsync(FrontierStores stores, Guid runId, string key, string status)
+        => stores.Run.RecordStepCompleteAsync(runId, key, status, null, null);
+
+    [Fact]
     public async Task JoinPrerequisitesCompletingConcurrently_dispatchTheJoinExactlyOnce_neverZero()
     {
         // Arrange - the write-skew rule on a real store: both completion writes land at the same instant and
