@@ -6,6 +6,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.34.9] - 2026-12-19
+
+Security release for the 1.34 line (.NET 8 / 9 / 10). Every host on `net8.0` or `net9.0` should upgrade:
+the packages now declare System.Text.Json 10.0.16, which clears two high-severity .NET denial-of-service
+advisories in the 10.0.15 that 1.34.8 resolved to. `net10.0` hosts are fixed by the .NET runtime update
+instead. No API or behaviour change and no manual migration step.
+
 ### Security
 
 - **System.Text.Json 10.0.16 on .NET 8 / 9 (CVE-2026-128145, CVE-2026-136570).** On `net8.0` and `net9.0`
