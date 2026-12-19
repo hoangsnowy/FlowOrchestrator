@@ -71,12 +71,37 @@ and 7.7 at limit 16. Only the time spent inside the count changes.
 Before, the total grew quadratically (×2 items → ×2.6–4 time). After, it grows roughly linearly, which
 means constant per settle. The small totals are timer-resolution noisy.
 
-## SQL Server / PostgreSQL
+## Stress harness `foreach-scaling`: main vs this fix, on every backend
 
-These numbers have not been benchmarked yet. The same walk replaces the server-side range read (the
-remarks in the stores record 3.3 ms over 2 000 loop rows on SQL Server and 5 ms on PostgreSQL, paid once per
-settle) with key seeks over O(limit · |body|) keys in one to three round trips, plus one extra round trip to
-read the mark and one conditional update when it advances. In the stress harness's `p2-ms-hf-perf` run, SQL
-Server + Hangfire was already flat at n ≤ 1 000, because Hangfire dispatch latency of about 150 ms per
-iteration masks the range read. The stress-harness `foreach-scaling` re-run against both databases is the
-pending confirmation.
+The stress harness was run on main `1ca4107` and the fix head `1eef030`, interleaved, on a single host
+(Intel Core Ultra 7 255H, 16 logical cores, 31.3 GiB, Windows, .NET 11.0.0, Server GC). The runtime is
+InMemory in every run, so store cost is not masked by Hangfire dispatch latency. Each run creates a fresh
+database. "Ratio" is the per-iteration cost at the largest size over the smallest; the harness's flat
+threshold is ≤ 1.3×. Results are L=1 / L=16.
+
+| Backend | Sizes | main | fix |
+|---|---|---|---|
+| InMemory (run 1) | 100 → 2 000 | **1.82× / 1.43× FAIL** | 0.68× / 0.72× |
+| InMemory (run 2) | 100 → 2 000 | **2.52× / 1.67× FAIL** | 0.52× / 0.88× |
+| SQL Server (run 1) | 100 → 2 000 | 1.06× / 1.03× | 0.95× / 1.12× |
+| SQL Server (run 2) | 100 → 2 000 | **1.64× FAIL** / 0.74× | 1.03× / 1.04× |
+| PostgreSQL | 100 → 2 000 | 0.94× / 1.08× | 0.92× / 0.91× |
+| InMemory | 1 000 → 10 000 | **3.66× (k = 1.56) / 9.75× (k = 1.99) FAIL** | 1.11× / 0.99× |
+| SQL Server, L=16 only | 1 000 → 10 000 | 1.17× (k = 1.07) | 1.04× (k = 1.02) |
+
+Whole-run wall time at 10 000 iterations:
+
+| Backend | main | fix | Change |
+|---|---|---|---|
+| InMemory, L=1 | 10.5 s | 1.3 s | 8.1× faster |
+| InMemory, L=16 | 8.7 s | 1.4 s | 6.2× faster |
+| SQL Server, L=16 | 1 231 s | 1 164 s | 5 % faster |
+
+- **InMemory: the quadratic term is gone.** At 10 000 iterations main's exponent reaches k ≈ 2 (L=16), and the fix stays flat.
+- **SQL Server and PostgreSQL: the fix is never slower.** It passes in every run. Per iteration the database is
+  dominated by dispatch and persistence (about 100 ms per iteration at L=16 on SQL Server), so the old O(n)
+  range read only shows at the edge. main failed one SQL Server run at 2 000 iterations (1.64×), and at
+  10 000 its trend rises (1.17×, k = 1.07) while the fix stays at 1.04×. The extra round trips per settle
+  (read the mark, conditional update) cost nothing measurable.
+- These runs shared the host with other work (builds, Testcontainers suites). Main and the fix were
+  interleaved so they share the noise. Read the ratios, not absolute times.
