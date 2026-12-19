@@ -6,6 +6,23 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Security — `FlowOrchestrator.SqlServer` no longer resolves a vulnerable Microsoft.Bcl.Cryptography (#301)
+
+`FlowOrchestrator.SqlServer` 2.0.0 depends on Microsoft.Data.SqlClient 8.0.0, which declares
+Microsoft.Bcl.Cryptography **10.0.15** on both `net10.0` and `net11.0`. NuGet resolves that version unless
+the application references a newer one, and 10.0.0–10.0.15 carry
+[GHSA-jhxf-6qff-p2jg](https://github.com/advisories/GHSA-jhxf-6qff-p2jg) (CVE-2026-128145, high-severity .NET
+denial of service). 2.0.1 declares Microsoft.Bcl.Cryptography **11.0.1** directly. Every other package is
+unaffected.
+
+The runtime itself carries the same advisory: run .NET 10.0.16 / 11.0.1 or later. Until you upgrade, add
+`<PackageReference Include="Microsoft.Bcl.Cryptography" Version="11.0.1" />` to the application instead.
+
+### Changed — dependency updates (#301)
+
+Microsoft.Extensions.* 11.0.1 (the ASP.NET Core packages that follow the TFM: 10.0.16 on `net10.0`,
+11.0.1 on `net11.0`) and OpenTelemetry 1.22.0 across every OpenTelemetry package. No API change.
+
 ### Fixed — a bounded `ForEach` no longer costs O(n²) in its settled-iteration count (#302)
 
 On every iteration settle of a loop with a concurrency limit, the engine asks the store how many iterations
