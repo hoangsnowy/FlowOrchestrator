@@ -50,9 +50,16 @@ public sealed class SqlFlowEventsRemovalTests : IClassFixture<SqlServerFixture>
         return new SqlConnectionStringBuilder(_serverConnectionString) { InitialCatalog = name }.ConnectionString;
     }
 
-    private static Task MigrateAsync(string connectionString) =>
-        new FlowOrchestratorSqlMigrator(connectionString, NullLogger<FlowOrchestratorSqlMigrator>.Instance)
-            .StartAsync(CancellationToken.None);
+    /// <summary>
+    /// Migrates and waits for the background index build, so a second migration in the same test never races
+    /// the first one's online build (that race made the 1.34-upgrade test a deadlock victim on SQL Server).
+    /// </summary>
+    private static async Task MigrateAsync(string connectionString)
+    {
+        var migrator = new FlowOrchestratorSqlMigrator(connectionString, NullLogger<FlowOrchestratorSqlMigrator>.Instance);
+        await migrator.StartAsync(CancellationToken.None);
+        await migrator.BackgroundIndexBuild;
+    }
 
     private static async Task<bool> FlowEventsExistsAsync(string connectionString)
     {
