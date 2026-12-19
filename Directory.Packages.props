@@ -23,7 +23,7 @@
   -->
   <PropertyGroup>
     <AspNetCorePackageVersion>11.0.1</AspNetCorePackageVersion>
-    <AspNetCorePackageVersion Condition="'$(TargetFramework)' == 'net10.0'">10.0.15</AspNetCorePackageVersion>
+    <AspNetCorePackageVersion Condition="'$(TargetFramework)' == 'net10.0'">10.0.16</AspNetCorePackageVersion>
   </PropertyGroup>
 
   <!--
@@ -60,6 +60,13 @@
     <PackageVersion Include="Hangfire.InMemory" Version="1.0.0" />
     <PackageVersion Include="Hangfire.SqlServer" Version="1.8.25" />
     <PackageVersion Include="Microsoft.Data.SqlClient" Version="8.0.0" />
+    <!--
+      Microsoft.Bcl.Cryptography is pinned (not referenced directly): Microsoft.Data.SqlClient 8.0.0
+      pulls in 10.0.15 on net11.0, which carries CVE-2026-128145 / GHSA-jhxf-6qff-p2jg (high-severity
+      .NET denial of service; fixed in 10.0.16 / 11.0.1). CentralPackageTransitivePinningEnabled=true
+      propagates this fixed version. Drop the pin once SqlClient depends on a fixed version itself.
+    -->
+    <PackageVersion Include="Microsoft.Bcl.Cryptography" Version="11.0.1" />
     <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="11.0.1" />
     <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="11.0.1" />
     <PackageVersion Include="Microsoft.Extensions.Diagnostics.HealthChecks" Version="11.0.1" />
