@@ -35,7 +35,8 @@ review**.
 any 1.x  ──►  latest 1.34.x  ──(run it in production for a while)──►  2.0
 ```
 
-1. **Upgrade to the latest 1.34.x first** (1.34.8 when this was written), on your current .NET 8 / 9 / 10
+1. **Upgrade to the latest 1.34.x first** (1.34.9 at the time of writing; on .NET 8 / 9 it carries the
+   System.Text.Json 10.0.16 security update), on your current .NET 8 / 9 / 10
    runtime. The 1.34 line carries the security fixes 2.0 also has — from 1.34.2 on, every 1.34.x patch
    is a security or correctness release; see the
    [security advisories](https://github.com/hoangsnowy/FlowOrchestrator/security/advisories) — and the
@@ -58,7 +59,7 @@ message or a schema change, it is the one the rehearsal ran or observed.
 
 ## Step 0 — Before you start
 
-- [ ] **Read the release notes** of every 1.34.x after the one you run, and of 2.0. 1.34.5 – 1.34.8 were
+- [ ] **Read the release notes** of every 1.34.x after the one you run, and of 2.0. 1.34.5 – 1.34.9 were
       released from the `release/1.34` branch; `main`'s `CHANGELOG.md` carries their sections too, and the
       [GitHub releases](https://github.com/hoangsnowy/FlowOrchestrator/releases) page has their notes.
 - [ ] **Back up the FlowOrchestrator database** (SQL Server / Azure SQL / PostgreSQL). 2.0 only *adds* to
