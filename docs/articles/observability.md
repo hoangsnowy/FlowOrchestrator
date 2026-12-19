@@ -233,6 +233,9 @@ ReplayStoreFailed             = 4009   // replay store error — warning
 RotationUsedPreviousKey       = 4010   // accepted with rotated-out key — info
 ConflictingKeyFields          = 4011   // both webhookHmacKey and webhookSecret configured — warning
 SignatureSchemeUnknown        = 4012   // webhookSignatureScheme names a scheme nothing can verify — error
+
+// Dashboard API storage events (4200–4299 reserved, 2.0.1+), emitted by the internal DashboardStorageLog.
+StorageUnavailable            = 4200   // a request answered 503 + Retry-After: the storage failed transiently — warning
 ```
 
 The `flow.trigger` activity also receives a `flow.disabled = true` tag when the engine

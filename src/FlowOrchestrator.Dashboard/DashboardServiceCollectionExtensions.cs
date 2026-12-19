@@ -243,6 +243,11 @@ public static class DashboardServiceCollectionExtensions
         // which is mapped outside this group.
         group.AddEndpointFilter(ClientDisconnectFilter);
 
+        // A database outage is an expected operational state, not a fault of the request: answer 503 with
+        // Retry-After and one warning instead of an unhandled exception per request (#304). Inside the
+        // disconnect filter, so a caller that went away is still answered 499 by it.
+        group.AddEndpointFilter(StorageOutageFilter);
+
         // Basic Auth and identity-based sign-in (OIDC / Keycloak) are evaluated side by side. With
         // neither configured, anonymous callers are operators only in Development (or when the host
         // opted in with AllowAnonymousOperators) and read-only viewers everywhere else. The host
@@ -639,7 +644,7 @@ public static class DashboardServiceCollectionExtensions
                     await pipeline.ReleaseReplayRegistrationAsync(flow.Id, triggerKey, registration);
                 }
             }
-        }).AddEndpointFilter(ClientDisconnectFilter);
+        }).AddEndpointFilter(ClientDisconnectFilter).AddEndpointFilter(StorageOutageFilter);
 
         // Servers view: every replica's heartbeat row with an Active / Stale status. A read API, so viewers may
         // call it. Every service is optional — the integration test host and custom storage register none — and
@@ -1635,6 +1640,52 @@ public static class DashboardServiceCollectionExtensions
     /// the normal case for the SSE stream.
     /// </para>
     /// </remarks>
+    /// <summary>Seconds a client is asked to wait before retrying a request refused for a storage outage.</summary>
+    private const string StorageOutageRetryAfterSeconds = "5";
+
+    /// <summary>
+    /// Endpoint filter that answers a transient storage outage with 503 and <c>Retry-After</c>, logged once as a
+    /// warning, instead of letting the driver exception reach the server as an unhandled fault (#304).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <see cref="StorageOutage.IsTransient"/> decides what counts as an outage; anything else — including a
+    /// non-transient database error, which is a bug — propagates unchanged. Webhook providers treat 5xx as
+    /// "deliver again later", and the replay and idempotency ledgers already make a redelivery safe.
+    /// </para>
+    /// <para>
+    /// Nothing is swallowed once the caller has gone (<see cref="HttpContext.RequestAborted"/>): the disconnect
+    /// filter outside this one answers that case. A response that has already started (the SSE stream) cannot
+    /// change status, so it is ended quietly after the warning.
+    /// </para>
+    /// </remarks>
+    private static async ValueTask<object?> StorageOutageFilter(EndpointFilterInvocationContext ctx, EndpointFilterDelegate next)
+    {
+        var http = ctx.HttpContext;
+        try
+        {
+            return await next(ctx);
+        }
+        catch (Exception ex) when (!http.RequestAborted.IsCancellationRequested && StorageOutage.IsTransient(ex))
+        {
+            var logger = http.RequestServices.GetService<ILoggerFactory>()?.CreateLogger("FlowOrchestrator.Dashboard.StorageOutage");
+            if (logger is not null)
+            {
+                DashboardStorageLog.StorageUnavailable(logger, http.Request.Method, http.Request.Path.Value ?? string.Empty, ex);
+            }
+
+            if (http.Response.HasStarted)
+            {
+                return Results.Empty;
+            }
+
+            http.Response.Headers.RetryAfter = StorageOutageRetryAfterSeconds;
+            return Results.Json(
+                new { error = "Flow storage is temporarily unavailable. Retry later." },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+    }
+
     private static async ValueTask<object?> ClientDisconnectFilter(EndpointFilterInvocationContext ctx, EndpointFilterDelegate next)
     {
         var http = ctx.HttpContext;

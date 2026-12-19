@@ -30,6 +30,20 @@ independent of the loop's length. A whole in-memory run of 2 000 iterations: **2
   store falls back to the exact range count.
 - No public API change; a custom store's range-read implementation stays correct.
 
+### Fixed — a storage outage is answered 503, not thrown as an unhandled exception, by the dashboard API (#304)
+
+While the backing database was unreachable, every dashboard API call that touched it (trigger, signal, retry,
+webhook receive, the reads behind the SPA) let the driver exception escape: ASP.NET Core logged it at Error as
+"An unhandled exception was thrown by the application" and the caller got a bare 500. In a stress run with
+PostgreSQL unreachable for about 8 minutes that was 5 876 Error lines from three replicas.
+
+A transient storage failure is now answered **503 Service Unavailable** with `Retry-After: 5` and a short JSON
+error, and logged once per request at **Warning, EventId 4200** (exception attached). "Transient" means a
+`DbException` that reports `IsTransient` (Npgsql) or was caused by a timeout, socket, I/O or Win32 transport
+failure (SqlClient, which does not set `IsTransient`). Webhook providers treat 5xx as "deliver again later",
+and the replay and idempotency ledgers already make that redelivery safe. A non-transient database error — a
+constraint violation, a syntax error — is a bug and still propagates unchanged.
+
 ## [2.0.0] - 2026-11-28
 
 Major release (.NET 10 / 11). Durable execution on every runtime: a worker killed mid-step no longer
