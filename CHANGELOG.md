@@ -6,6 +6,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-19
+
+Patch release (.NET 10 / 11). SQL Server hosts should upgrade: `FlowOrchestrator.SqlServer` no longer resolves a
+Microsoft.Bcl.Cryptography with a high-severity advisory, and a host starting beside another host's online
+index build no longer fails its start. Bounded `ForEach` loops no longer cost O(n²): the work per settled iteration
+no longer grows with the loop's length, on every store, and the dashboard API answers a storage outage with 503 instead of unhandled
+exceptions. No public API change; the SQL Server and PostgreSQL migrators add one table (`FlowLoopProgress` /
+`flow_loop_progress`) on start-up, with no manual step.
+
 ### Security — `FlowOrchestrator.SqlServer` no longer resolves a vulnerable Microsoft.Bcl.Cryptography (#301)
 
 `FlowOrchestrator.SqlServer` 2.0.0 depends on Microsoft.Data.SqlClient 8.0.0, which declares
