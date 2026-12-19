@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Dapper;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Storage;
@@ -846,7 +845,7 @@ internal sealed class SqlFlowRunStore :
     /// <para>
     /// The low-water-mark walk (#302): one batch reads (creating it if absent) the loop's <c>FlowLoopProgress</c>
     /// row, then point reads of the body rows and ledger rows of the iterations from its settled prefix <c>W</c>,
-    /// sent as one JSON parameter and joined on the <c>(RunId, StepKey)</c> keys, in rounds of 32, 128 and then
+    /// sent as a list parameter and sought on the <c>(RunId, StepKey)</c> key, in rounds of 32, 128 and then
     /// up to the walk's key budget iterations until an iteration that has not started is met. A new prefix is
     /// stored with a conditional update on the epoch read before the point reads. <b>Complexity per call:</b>
     /// O(|body| · (A − W)) key seeks — O(limit · |body|) in steady state — and two to three round trips, where
@@ -894,7 +893,7 @@ internal sealed class SqlFlowRunStore :
                 }
             }
 
-            using (var grid = await conn.QueryMultipleAsync(LoopProbeSql, new { RunId = runId, Keys = JsonSerializer.Serialize(keys) }).ConfigureAwait(false))
+            using (var grid = await conn.QueryMultipleAsync(LoopProbeSql, new { RunId = runId, Keys = keys }).ConfigureAwait(false))
             {
                 foreach (var row in await grid.ReadAsync<(string StepKey, string Status)>().ConfigureAwait(false))
                 {
@@ -981,15 +980,21 @@ internal sealed class SqlFlowRunStore :
         }
     }
 
-    /// <summary>The point reads of one walk round: body rows, then dispatch-ledger rows, of the keys in <c>@Keys</c> (a JSON array).</summary>
+    /// <summary>The point reads of one walk round: body rows, then dispatch-ledger rows, of the keys in <c>@Keys</c>.</summary>
+    /// <remarks>
+    /// <c>@Keys</c> is a Dapper list parameter (one parameter per key, at most <see cref="LoopSettlementWalk.KeyBudget"/>,
+    /// well under SQL Server's 2 100), never <c>OPENJSON</c>: this sits on the ForEach path of every run, and
+    /// <c>OPENJSON</c> fails on a database below compatibility level 130, which the search index tolerates as an
+    /// optional feature but a loop barrier cannot.
+    /// </remarks>
     private const string LoopProbeSql = """
         SELECT s.StepKey, s.[Status]
-        FROM OPENJSON(@Keys) WITH (k NVARCHAR(256) '$') AS j
-        INNER JOIN FlowSteps AS s ON s.RunId = @RunId AND s.StepKey = j.k;
+        FROM FlowSteps AS s
+        WHERE s.RunId = @RunId AND s.StepKey IN @Keys;
 
         SELECT d.StepKey
-        FROM OPENJSON(@Keys) WITH (k NVARCHAR(256) '$') AS j
-        INNER JOIN FlowStepDispatches AS d ON d.RunId = @RunId AND d.StepKey = j.k;
+        FROM FlowStepDispatches AS d
+        WHERE d.RunId = @RunId AND d.StepKey IN @Keys;
         """;
 
     /// <summary>Counts settled iterations exactly, with one range read of the loop's rows: the fallback of <see cref="CountSettledIterationsAsync"/> and its verification before a loop is reported settled.</summary>
