@@ -1,37 +1,46 @@
-# ForEach: finding a body step a deploy added
+# ForEach: a loop body that a deploy changed
 
-A step added to a loop body while a run is inside the loop was never dispatched in the iterations that had already
-started. The engine now looks for such a step when a completion in a loop neither enqueued work, nor admitted an
-iteration, nor settled the loop. This page records what that check costs a loop whose body did not change.
+When a deploy changes the body of a loop that a run is inside, the engine has to find the steps that the started
+iterations miss. A loop records the version of its body when it fans out; the engine compares it on every completion in
+the loop and takes a separate path when it differs. This page records what that costs a loop that did not change, and one
+that did.
 
-## Setup
+## A loop that did not change
 
-Stress harness, `foreach-scaling` (`prepare → ForEach(items){ c0 → c1 } → done`), in-memory store and runtime,
-.NET 11, Release, Core Ultra 7 255H. `main` is `6042589`. Two alternating runs per build, three repetitions each; the
-table shows the median of each run. Store calls are deterministic, wall time is not.
+Stress harness, `foreach-scaling` (`prepare → ForEach(items){ c0 → c1 } → done`), in-memory store and runtime, .NET 11,
+Release, Core Ultra 7 255H. `main` is `6042589`. Two alternating runs per build, three repetitions each; the time columns
+show the median of each run. Store calls are deterministic, wall time is not.
 
-## Result
-
-| ConcurrencyLimit | Items | store calls / iteration, `main` | store calls / iteration, this change | µs / iteration, `main` | µs / iteration, this change |
+| ConcurrencyLimit | Items | store calls / iteration, `main` | this change | µs / iteration, `main` | this change |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 100 | 30.6 | 30.6 | 174 / 175 | 207 / 194 |
-| 1 | 500 | 30.1 | 30.1 | 135 / 133 | 139 / 137 |
-| 1 | 2000 | 30.0 | 30.0 | 104 / 90 | 100 / 113 |
-| 16 | 100 | 36.6 | 36.6 | 134 / 137 | 150 / 124 |
-| 16 | 500 | 37.3 | 37.3 | 80 / 85 | 81 / 121 |
-| 16 | 2000 | 37.5 | 37.5 | 78 / 82 | 85 / 91 |
-| 4000 (all at once) | 100 | 28.6 | 29.6 | 207 / 243 | 225 / 216 |
-| 4000 (all at once) | 500 | 28.1 | 29.1 | 213 / 192 | 197 / 204 |
-| 4000 (all at once) | 2000 | 28.0 | 29.0 | 207 / 213 | 244 / 218 |
+| 1 | 100 | 30.6 | 30.6 | 189 / 213 | 217 / 201 |
+| 1 | 500 | 30.1 | 30.1 | 141 / 198 | 156 / 146 |
+| 1 | 2000 | 30.0 | 30.0 | 97 / 113 | 98 / 127 |
+| 16 | 100 | 36.6 | 36.6 | 136 / 136 | 129 / 138 |
+| 16 | 500 | 37.3 | 37.3 | 84 / 85 | 79 / 86 |
+| 16 | 2000 | 37.5 | 37.5 | 81 / 78 | 69 / 81 |
+| 4000 (all at once) | 100 | 28.6 | 28.6 | 227 / 230 | 233 / 217 |
+| 4000 (all at once) | 500 | 28.1 | 28.1 | 195 / 213 | 198 / 244 |
+| 4000 (all at once) | 2000 | 28.0 | 28.0 | 207 / 219 | 225 / 218 |
 
-- **Bounded loops** make no extra store call: a completion there enqueues the next step or admits the next iteration.
-- **A loop that starts every iteration at once** pays one ledger point lookup per iteration, whatever its length. All
-  first steps finish before the second ones start, so the last iteration is regularly seen with nothing running; the
-  lookup tells "queued" from "never dispatched".
-- **Status rows read per iteration are unchanged** (8.0, 15.5 and 9.0 at 2000 items), and the cost per iteration does
-  not grow with the number of items.
+Status rows read per iteration are the same too (8.0, 15.5 and 9.0 at 2000 items). The version is in the loop's output,
+which the engine reads on every completion anyway. Fanning a loop out costs one more output read, once per loop.
 
-## After a deploy that adds a step
+## A loop that changed halfway
 
-An iteration that misses the step is found by scanning the loop once per iteration that settles, so the catch-up costs
-O(missing iterations × steps in the run). It happens once per run that was inside the loop during the deploy.
+The engine over the in-memory store, one worker, `ForEach(items){ a → b }`. After half of the loop a new version adds
+`n` after `b`, and finishes the loop alone. The columns count from that point.
+
+| ConcurrencyLimit | Items | store calls / step | status rows read / step | µs / step |
+|---:|---:|---:|---:|---:|
+| 1 | 100 | 15.0 | 93 | 252 |
+| 1 | 500 | 15.0 | 443 | 479 |
+| 1 | 2000 | 15.0 | 1,755 | 957 |
+| 16 | 100 | 14.8 | 103 | 87 |
+| 16 | 500 | 15.0 | 451 | 146 |
+| 16 | 2000 | 15.0 | 1,763 | 666 |
+
+Each iteration that ends reads the run's status map and its dispatch ledger once, so the cost of the rest of the loop is
+O(iterations × steps in the run). That is what an exact count of the iterations at work takes when nothing about the older
+iterations can be assumed. It applies only to runs that were inside the loop during the deploy, and to loops that 2.0.1 or
+earlier started, which have no recorded version.

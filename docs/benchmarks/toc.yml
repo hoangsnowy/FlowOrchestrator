@@ -49,5 +49,5 @@
 - name: "ForEach items keep exact numbers (2026-12-23)"
   href: foreach-exact-numbers-2026-12-23.md
 
-- name: "ForEach: finding a body step a deploy added (2026-12-23)"
+- name: "ForEach: a loop body that a deploy changed (2026-12-23)"
   href: foreach-added-body-step-2026-12-23.md
