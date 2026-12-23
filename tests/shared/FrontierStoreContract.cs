@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Execution;
+using FlowOrchestrator.Core.Hosting;
 using FlowOrchestrator.Core.Storage;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace FlowOrchestrator.Testing.Shared;
 
@@ -474,5 +476,72 @@ public abstract class FrontierStoreContract
 
         Assert.Equal(1, rig.DispatchCount("done"));
         Assert.Equal(1, executions.GetValueOrDefault("done"));
+    }
+
+    [Fact]
+    public async Task LoopRemovedByADeploy_isSkipped_whenItsQueuedStepIsDelivered_andTheRunFinishes()
+    {
+        // Arrange - a run inside a sequential loop, its next step queued, when the loop is removed.
+        var stores = CreateStores();
+        var (v1, v2, runId) = await ParkInsideLoopThenDeployWithoutItAsync(stores);
+
+        // Act
+        v1.HandQueueTo(v2);
+        await v2.DrainAsync();
+
+        // Assert
+        Assert.Equal("Skipped", await v2.StepStatusAsync(runId, "loop"));
+        Assert.Equal("Skipped", await v2.StepStatusAsync(runId, "loop.0.c1"));
+        Assert.Equal("Succeeded", await v2.StepStatusAsync(runId, "after"));
+        Assert.Equal("Succeeded", await v2.RunStatusAsync(runId));
+    }
+
+    [Fact]
+    public async Task RunStrandedInARemovedLoop_isFinishedByStartupRecovery()
+    {
+        // Arrange - what 2.0.1 left behind: every iteration row terminal, the loop row still Running.
+        var stores = CreateStores();
+        var (_, v2, runId) = await ParkInsideLoopThenDeployWithoutItAsync(stores);
+        await stores.Run.RecordStepStartAsync(runId, "loop.0.c1", "Echo", null, null);
+        await stores.Run.RecordStepCompleteAsync(runId, "loop.0.c1", "Skipped", null, "Step metadata not found.");
+        var recovery = new FlowRunRecoveryHostedService(
+            stores.Run,
+            [stores.Runtime],
+            new FlowRegistry([v2.Flow]),
+            new FlowGraphPlanner(),
+            v2.Dispatcher,
+            stores.Outputs,
+            NullLogger<FlowRunRecoveryHostedService>.Instance);
+
+        // Act
+        await recovery.StartAsync(CancellationToken.None);
+        await v2.DrainAsync();
+
+        // Assert
+        Assert.Equal("Skipped", await v2.StepStatusAsync(runId, "loop"));
+        Assert.Equal("Succeeded", await v2.StepStatusAsync(runId, "after"));
+        Assert.Equal("Succeeded", await v2.RunStatusAsync(runId));
+    }
+
+    /// <summary>
+    /// Runs <c>loop(3, limit 1){ c0 → c1 } → done</c> until <c>loop.0.c1</c> is queued, then builds the next version
+    /// of the flow over the same stores: a single step <c>after</c>, and no loop.
+    /// </summary>
+    private static async Task<(StoreEngineRig V1, StoreEngineRig V2, Guid RunId)> ParkInsideLoopThenDeployWithoutItAsync(FrontierStores stores)
+    {
+        var flowV1 = FrontierFlows.Loop(items: 3, limit: 1);
+        var v1 = new StoreEngineRig(flowV1, stores.Run, stores.Runtime, stores.Control, stores.Outputs, step => new ValueTask<IStepResult>(
+            step.Key == "loop" ? FrontierFlows.ParkedLoop("loop", 3, 1, "c0") : FrontierFlows.Succeeded(step.Key)));
+        var flowV2 = FrontierFlows.Flow(new StepCollection { ["after"] = new StepMetadata { Type = "Echo" } }, flowV1.Id);
+        var v2 = new StoreEngineRig(flowV2, stores.Run, stores.Runtime, stores.Control, stores.Outputs, step => new ValueTask<IStepResult>(
+            flowV2.Manifest.Steps.FindStep(step.Key) is null
+                ? new StepResult { Key = step.Key, Status = StepStatus.Skipped, FailedReason = "Step metadata not found." }
+                : FrontierFlows.Succeeded(step.Key)));
+
+        var runId = await v1.TriggerAsync();
+        await v1.RunOneAsync("loop");
+        await v1.RunOneAsync("loop.0.c0");
+        Assert.Equal("Running", await v1.StepStatusAsync(runId, "loop"));
+        return (v1, v2, runId);
     }
 }

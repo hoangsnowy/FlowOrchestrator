@@ -80,6 +80,38 @@ public sealed class FlowSignalResumeDispatchTests
     }
 
     [Fact]
+    public async Task Signal_for_a_step_this_manifest_does_not_have_still_wakes_it_with_its_recorded_type_and_inputs()
+    {
+        // Arrange — the step was removed by a deploy, or belongs to a version this replica has not loaded yet.
+        const string unknownStep = "each.0.wait_operator";
+        _signalStore.DeliverSignalAsync(_runId, SignalName, "{}", Arg.Any<CancellationToken>())
+            .Returns(new ValueTask<SignalDeliveryResult>(
+                new SignalDeliveryResult(SignalDeliveryStatus.Delivered, unknownStep, DateTimeOffset.UtcNow)));
+        _runStore.GetStepAsync(_runId, unknownStep).Returns(Task.FromResult<FlowStepRecord?>(new FlowStepRecord
+        {
+            RunId = _runId,
+            StepKey = unknownStep,
+            StepType = "WaitForSignal",
+            Status = "Pending",
+            InputJson = """{"signalName":"robot_done","timeoutSeconds":3600}"""
+        }));
+        var dispatcher = CreateDispatcher(Substitute.For<IFlowRunRuntimeStore>());
+
+        // Act
+        await dispatcher.DispatchAsync(_runId, SignalName, "{}");
+
+        // Assert
+        await _stepDispatcher.Received(1).EnqueueStepAsync(
+            Arg.Any<IExecutionContext>(),
+            Arg.Any<IFlowDefinition>(),
+            Arg.Is<IStepInstance>(s => s.Key == unknownStep
+                && s.Type == "WaitForSignal"
+                && Equals(s.Inputs["signalName"], "robot_done")
+                && Equals(s.Inputs["timeoutSeconds"], 3600L)),
+            CancellationToken.None);
+    }
+
+    [Fact]
     public async Task Resume_is_delayed_when_the_parking_invocation_still_holds_the_claim()
     {
         // Arrange — the narrow race: the waiter row is committed (so delivery succeeds) but the

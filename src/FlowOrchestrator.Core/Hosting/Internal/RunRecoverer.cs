@@ -276,15 +276,23 @@ internal sealed class RunRecoverer
         var wrote = false;
         foreach (var loopKey in removed)
         {
-            if (await _runStore.TryCompleteRunningStepAsync(
-                    runId, loopKey, StepStatus.Skipped.ToString(), null, LoopBarrier.RemovedLoopReason).ConfigureAwait(false))
-            {
-                wrote = true;
-                EngineLog.RemovedLoopSkipped(_logger, loopKey, runId);
-            }
+            wrote |= await SkipRemovedLoopAsync(runId, loopKey).ConfigureAwait(false);
         }
 
         return wrote;
+    }
+
+    /// <summary>Records one removed loop as <see cref="StepStatus.Skipped"/> unless another writer finished it first.</summary>
+    private async Task<bool> SkipRemovedLoopAsync(Guid runId, string loopKey)
+    {
+        var won = await _runStore.TryCompleteRunningStepAsync(
+            runId, loopKey, StepStatus.Skipped.ToString(), null, LoopBarrier.RemovedLoopReason).ConfigureAwait(false);
+        if (won)
+        {
+            EngineLog.RemovedLoopSkipped(_logger, loopKey, runId);
+        }
+
+        return won;
     }
 
     /// <summary>

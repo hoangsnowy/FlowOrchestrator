@@ -6,6 +6,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed — a signal for a step the receiving replica does not know was accepted but woke nothing
+
+When a deploy removed or renamed a `WaitForSignal` step that a run was parked on, a signal sent to it was stored and
+answered as delivered, but the step was not resumed. The run stayed `Running` until the step's own timeout, 24 hours
+by default. The same happened during a rolling deploy when the signal reached a replica still running a version without
+that step. The step is now resumed in both cases: a removed step is recorded `Skipped` and the run continues, and an
+unknown one is handed to a replica that has it.
+
 ### Fixed — removing or renaming a `ForEach` left the runs inside it Running for ever
 
 When a deploy removed a loop, renamed it, or replaced it with an ordinary step, every run that was inside that loop
