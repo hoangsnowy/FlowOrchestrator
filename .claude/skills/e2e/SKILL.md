@@ -227,7 +227,7 @@ subscriptions).
 | W.9 | `e2e-shared-secret` | `X-Webhook-Key` right / wrong (this IS the shared-secret protocol) | 200 / 401 |
 | W.10 | `e2e-shared-secret` | two deliveries with the same `Idempotency-Key` | same `runId`, second `duplicate=true`, exactly one new run |
 | W.11 | `e2e-shared-secret` | 1.2 MB body with `Content-Length`, then chunked | 413 both |
-| W.12 | `e2e-rate-limited` | 6 back-to-back deliveries (trigger: 1/s, burst 2) | first 200, a 429 among them |
+| W.12 | `e2e-rate-limited` | 6 deliveries at once (trigger: 1/s, burst 2) | the burst passes (200), at least three get 429 |
 | W.13 | `e2e-ip-allowlist` | allow-list `198.51.100.0/24`; direct call, then `X-Forwarded-For: 198.51.100.7, 203.0.113.9` | 403 both — with one trusted proxy hop the client is the **rightmost** entry (what the proxy appended); the forged prefix must not open the list |
 | W.14 | `e2e-shared-secret` | raw socket: `Content-Length: 100000`, 1 000 bytes, close | no new run, `/health` 200; check the AppHost log for "unhandled exception" on that request |
 | W.15 | `e2e-github` run (5102 only) | Keycloak `viewer` / `viewer-demo-pass` reads run detail | `X-Hub-Signature-256` = `***redacted***` for the viewer, in clear for `admin` |

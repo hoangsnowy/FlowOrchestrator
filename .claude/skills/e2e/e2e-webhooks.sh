@@ -164,10 +164,19 @@ check_instance() {
   r2=$(post "$B/flows/api/webhook/e2e-shared-secret" application/json "$TMP/big.json" -H "X-Webhook-Key: e2e-shared-secret" -H "Transfer-Encoding: chunked")
   [ "${r%% *}" = 413 ] && [ "${r2%% *}" = 413 ] && ok "W.11 body over cap → 413 (Content-Length + chunked)" || bad "W.11 body cap" "content-length=${r%% *} chunked=${r2%% *}"
 
-  # W.12 Rate limit — 1 permit/s burst 2 on this trigger: 6 back-to-back deliveries must see a 429.
-  local codes=() i
-  for i in 1 2 3 4 5 6; do printf '{"n":%s}' "$i" > "$TMP/rl.json"; r=$(post "$B/flows/api/webhook/e2e-rate-limited" application/json "$TMP/rl.json"); codes+=("${r%% *}"); done
-  [[ " ${codes[*]} " == *" 429 "* ]] && [ "${codes[0]}" = 200 ] && ok "W.12 rate limit → 429 (${codes[*]})" || bad "W.12 rate limit" "codes=${codes[*]}"
+  # W.12 Rate limit — 1 permit/s burst 2 on this trigger: of 6 deliveries sent at once, the burst passes and the rest see
+  #      429. At once, not in turn: a permit comes back every second, so on a slow machine six in a row all pass.
+  local codes i
+  for i in 1 2 3 4 5 6; do
+    printf '{"n":%s}' "$i" > "$TMP/rl-$i.json"
+    # Not post(): it goes through one pair of temporary files.
+    curl -s -o /dev/null -w '%{http_code}\n' -X POST "$B/flows/api/webhook/e2e-rate-limited" -H 'Content-Type: application/json' -H 'Accept:' \
+      --data-binary @"$TMP/rl-$i.json" > "$TMP/rl-$i.out" &
+  done
+  wait
+  codes=$(cat "$TMP"/rl-?.out | tr -d '\r' | sort | tr '\n' ' ')
+  [[ "$codes" == "200 200 "* && "$codes" == *"429 429 429 "* && "${codes// /}" =~ ^(200|429){6}$ ]] \
+    && ok "W.12 rate limit → 429 ($codes)" || bad "W.12 rate limit" "codes=$codes"
 
   # W.13 IP allow-list (198.51.100.0/24 only; host trusts 1 proxy hop). A direct call is refused, and a forged
   #      X-Forwarded-For prefix naming an allowed address must not open it: the trusted hop is the RIGHTMOST
