@@ -91,6 +91,13 @@ internal sealed partial class FlowOrchestratorEngine
                 FlowTopology.For(flow).TryAddDependents(flow.Manifest.Steps, changedKey, frontier);
             }
 
+            // foreach on purpose (CLAUDE.md hot-path rule): per step completion, no closure.
+            foreach (var index in touchedIterations)
+            {
+                // The loop step ran again over fewer items. This iteration has no place in the loop any more, but had a slot.
+                slotMayBeGone |= index >= iterations;
+            }
+
             // A repeated message says nothing about slots: its iteration may have handed its own on long ago, also when this body
             // finds a step missing in it. The iterations are then looked at as a whole.
             freedSlots = slotMayBeGone ? 1 : 0;
@@ -234,17 +241,21 @@ internal sealed partial class FlowOrchestratorEngine
         IExecutionContext ctx, IFlowDefinition flow, FlowGraphEvaluation due, HashSet<string>? frontier, bool redelivered)
     {
         List<string>? skipped = null;
+        var takenByAnotherWorker = false;
         foreach (var key in due.BlockedStepKeys.Where(IsOurs))
         {
-            var recorded = await TrySkipBlockedStepAsync(ctx, flow, key, redelivered).ConfigureAwait(false);
-            if (recorded)
+            if (await TrySkipBlockedStepAsync(ctx, flow, key, redelivered).ConfigureAwait(false))
             {
                 (skipped ??= []).Add(key);
+            }
+            else
+            {
+                // Whoever recorded the skip continues from it, so the iteration is not idle.
+                takenByAnotherWorker = true;
             }
         }
 
         List<string>? runnable = null;
-        var takenByAnotherWorker = false;
         foreach (var key in due.ReadyStepKeys.Where(IsOurs))
         {
             if (await _runStore.IsStepDispatchedAsync(ctx.RunId, key).ConfigureAwait(false))
@@ -316,6 +327,6 @@ internal sealed partial class FlowOrchestratorEngine
     /// <summary>What <see cref="ResumeIterationAsync"/> did.</summary>
     /// <param name="Dispatched">Steps this call enqueued.</param>
     /// <param name="Skipped">Steps this call recorded Skipped, or <see langword="null"/>.</param>
-    /// <param name="TakenByAnotherWorker">Whether another worker had enqueued a due step first.</param>
+    /// <param name="TakenByAnotherWorker">Whether another worker had enqueued or skipped a due step first.</param>
     private readonly record struct ResumedIteration(int Dispatched, List<string>? Skipped, bool TakenByAnotherWorker);
 }

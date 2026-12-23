@@ -141,6 +141,11 @@ internal sealed partial class FlowOrchestratorEngine
                     redelivered = true;
                     slotHolder = null;
                 }
+                else if (slotHolder is not null && advance.Changed?.Contains(slotHolder) == true)
+                {
+                    // The step also ended the loop it is in, so the iteration around that loop goes on or ends in this call too.
+                    slotHolder = RuntimeStepKey.TryGetInnermostScope(slotHolder, out var outerScope) ? outerScope.ScopeKey : null;
+                }
 
                 wroteSinceEnqueue = advance.Wrote || (wroteSinceEnqueue && advance.Admitted == 0);
                 if (advance.Changed is { } written)
@@ -386,7 +391,8 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="status">Its status.</param>
     /// <remarks>
     /// The message that failed half way finds the step in flight again and ends, so without this the rest waits for the step, and
-    /// a step that waits for a signal may wait for the rest. O(iterations started), once or twice per retry or takeover.
+    /// a step that waits for a signal may wait for the rest. O(iterations started), once or twice per operator's retry. Only for
+    /// messages with <see cref="RetryInput"/>: they are sent once the retry has reset the skips that followed from the failure.
     /// </remarks>
     private async Task FinishEarlierAttemptAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, StepStatus status)
     {
@@ -734,7 +740,7 @@ internal sealed partial class FlowOrchestratorEngine
         }
 
         var metadata = flow.Manifest.Steps.FindStep(blockedStepKey);
-        await RecordClaimedSkipAsync(ctx.RunId, blockedStepKey, metadata?.Type ?? "Unknown", StepSkipReasons.PrerequisitesUnmet, traceJson: null).ConfigureAwait(false);
+        await RecordClaimedSkipAsync(ctx, flow, blockedStepKey, metadata?.Type ?? UnresolvedStepType, StepSkipReasons.PrerequisitesUnmet, traceJson: null).ConfigureAwait(false);
 
         if (_observabilityOptions.EnableOpenTelemetry)
         {
@@ -779,17 +785,20 @@ internal sealed partial class FlowOrchestratorEngine
     /// after a failed start write: a claim without a row reads as work in flight. Not when the row is there and only the answer
     /// was lost: an operator's retry may have reset the step since, and the claim would then be another worker's.
     /// <para>
-    /// The dispatch record goes as well. A replica of another version may have sent the step, and its message ends when it finds
-    /// the claim taken. Without the record the step is sent again; a second message of a step does no harm.
+    /// A step that is in the dispatch ledger is sent again: a replica of another version has sent it, and its message ends when
+    /// it finds the claim taken. The record stays, so that nobody takes the step for one that no version runs
+    /// (<see cref="TryClaimForSkipAsync"/>). A second message of a step does no harm. O(1), and only after a failure.
     /// </para>
     /// </summary>
-    /// <param name="runId">The run.</param>
+    /// <param name="ctx">Execution context of the run.</param>
+    /// <param name="flow">The flow being executed.</param>
     /// <param name="stepKey">The claimed step.</param>
     /// <param name="stepType">Its handler type.</param>
     /// <param name="reason">Why it is skipped.</param>
     /// <param name="traceJson">The evaluated <c>When</c> clause, or <see langword="null"/>.</param>
-    private async Task RecordClaimedSkipAsync(Guid runId, string stepKey, string stepType, string reason, string? traceJson)
+    private async Task RecordClaimedSkipAsync(IExecutionContext ctx, IFlowDefinition flow, string stepKey, string stepType, string reason, string? traceJson)
     {
+        var runId = ctx.RunId;
         try
         {
             await (traceJson is null
@@ -804,7 +813,19 @@ internal sealed partial class FlowOrchestratorEngine
                 if (!await IsKnownToHaveRowAsync(runId, stepKey).ConfigureAwait(false))
                 {
                     await _runtimeStore.ReleaseStepClaimAsync(runId, stepKey).ConfigureAwait(false);
-                    await _runStore.ReleaseDispatchAsync(runId, stepKey).ConfigureAwait(false);
+                    if (await _runStore.IsStepDispatchedAsync(runId, stepKey).ConfigureAwait(false))
+                    {
+                        // Without a type: the replica that gets it takes the type and inputs from its own manifest.
+                        var sentElsewhere = new StepInstance(stepKey, UnresolvedStepType)
+                        {
+                            RunId = runId,
+                            PrincipalId = ctx.PrincipalId,
+                            TriggerData = ctx.TriggerData,
+                            TriggerHeaders = ctx.TriggerHeaders,
+                            ScheduledTime = DateTimeOffset.UtcNow
+                        };
+                        await DispatchReservedStepAsync(ctx, flow, sentElsewhere, delay: null).ConfigureAwait(false);
+                    }
                 }
             }
             catch (Exception releaseFailure) when (releaseFailure is not OperationCanceledException)
@@ -1341,7 +1362,7 @@ internal sealed partial class FlowOrchestratorEngine
 
         var traceJson = JsonSerializer.Serialize(trace, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         var reason = $"When clause '{trace.Expression}' evaluated to false ({trace.Resolved}).";
-        await RecordClaimedSkipAsync(ctx.RunId, stepKey, metadata.Type, reason, traceJson).ConfigureAwait(false);
+        await RecordClaimedSkipAsync(ctx, flow, stepKey, metadata.Type, reason, traceJson).ConfigureAwait(false);
 
         whenActivity?.SetTag("flow.when.expression", trace.Expression);
         whenActivity?.SetTag("flow.when.resolved", trace.Resolved);

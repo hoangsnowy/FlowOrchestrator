@@ -198,6 +198,49 @@ public sealed class RetryInsideALoopTests
     }
 
     /// <summary>
+    /// The loop's own message comes back after a deploy, and finds iteration 0 between two steps. The worker of iteration 0 records
+    /// the skip first, so somebody is at work there and the limit of 1 is used up.
+    /// </summary>
+    [Fact]
+    public async Task ChangedLoopDeliveredAgain_AnotherWorkerRecordsTheSkipFirst_NoOtherIterationStarts()
+    {
+        // Arrange - c is skipped when b succeeds, and d follows from that; the deploy adds e.
+        var rig = new Rig();
+        static StepMetadata AfterSkip(string key) => new() { Type = "Work", RunAfter = new RunAfterCollection { [key] = [StepStatus.Skipped] } };
+        static StepMetadata AfterFailure(string key) => new() { Type = "Work", RunAfter = new RunAfterCollection { [key] = [StepStatus.Failed] } };
+        static StepCollection Body() => new() { ["b"] = Work(), ["c"] = AfterFailure("b"), ["d"] = AfterSkip("c") };
+        await rig.StartAsync(Flow(FlowId, "1", new StepCollection { ["each"] = Items(2, Loop(1, Body())) }));
+        var runId = await rig.TriggerAsync();
+        var loop = rig.Queue.Single();
+        await rig.RunAsync("each");
+        var changed = Body();
+        changed["e"] = Work("d");
+        await rig.StartAsync(Flow(FlowId, "2", new StepCollection { ["each"] = Items(2, Loop(1, changed)) }));
+        rig.OnExecute = key => rig.HoldStatusRead = key == "each.0.b";
+        var worker = rig.RunAsync("each.0.b");
+        Assert.False(worker.IsCompleted);
+        rig.BeforeNextClaim = async key =>
+        {
+            Assert.Equal("each.0.c", key);
+            rig.ReleaseRead();
+            await worker;
+        };
+
+        // Act
+        rig.Queue.Add(loop);
+        await rig.RunAsync("each");
+        var queued = rig.Queue.ConvertAll(s => s.Key);
+        while (rig.Queue.Count > 0)
+        {
+            await rig.RunAsync(0);
+        }
+
+        // Assert
+        Assert.Equal(["each.0.d"], queued);
+        Assert.Equal("Succeeded", await rig.Store.GetRunStatusAsync(runId));
+    }
+
+    /// <summary>
     /// The second send of iteration 2 fails, and a deploy lowers the limit before the message comes back: iteration 2 now lies
     /// beyond the iterations that may run at once, but it has begun.
     /// </summary>
@@ -325,6 +368,15 @@ public sealed class RetryInsideALoopTests
         /// <summary>Runs when a handler executes, with the step's key.</summary>
         public Action<string>? OnExecute { get; set; }
 
+        /// <summary>Runs once before the next claim, with the step's key.</summary>
+        public Func<string, Task>? BeforeNextClaim { get; set; }
+
+        public static async Task<bool> ClaimAfterAsync(Task before, Func<Task<bool>> claim)
+        {
+            await before;
+            return await claim();
+        }
+
         /// <summary>Runs once in place of the next recording of a skip; throw from it to fail the call.</summary>
         public Func<string, Task>? BeforeRecordingASkip { get; set; }
 
@@ -445,6 +497,12 @@ public sealed class RetryInsideALoopTests
             {
                 _owner.BeforeRecordingASkip = null;
                 return record((string)args![1]!);
+            }
+
+            if (_owner.BeforeNextClaim is { } claim && targetMethod!.Name == nameof(IFlowRunRuntimeStore.TryClaimStepAsync))
+            {
+                _owner.BeforeNextClaim = null;
+                return Rig.ClaimAfterAsync(claim((string)args![1]!), () => (Task<bool>)targetMethod.Invoke(_target, args)!);
             }
 
             var result = targetMethod!.Invoke(_target, args);

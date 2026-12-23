@@ -1,6 +1,8 @@
+using System.Reflection;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Configuration;
 using FlowOrchestrator.Core.Execution;
+using FlowOrchestrator.Core.Execution.Internal;
 using FlowOrchestrator.Core.Hosting;
 using FlowOrchestrator.Core.Hosting.Internal;
 using FlowOrchestrator.Core.Notifications;
@@ -194,6 +196,42 @@ public sealed class RepeatedAttemptInsideALoopTests
     }
 
     /// <summary>
+    /// The worker of a loop step died after its fan-out over 3 items. A deploy adds a step to the body, and the loop step runs again
+    /// over 2 items with a limit of 1, while the third iteration of the first fan-out is still at work.
+    /// </summary>
+    [Fact]
+    public async Task LoopStepTakenOver_WithFewerItems_TheEndOfAnIterationThatIsGoneStillFreesItsSlot()
+    {
+        // Arrange
+        var rig = new Rig();
+        var body = new StepCollection { ["x"] = Work() };
+        await rig.DeployAsync(LoopFlow("1", 3, 3, body));
+        var runId = await rig.TriggerAsync();
+        await rig.DieAfterFanOutAsync(runId, "each", 3, body);
+        await rig.RunAsync("each.0.x");
+        await rig.RunAsync("each.1.x");
+        await rig.DeployAsync(LoopFlow("2", 2, 1, new StepCollection { ["x"] = Work(), ["y"] = Work("x") }));
+
+        // Act
+        await rig.SweepAsync();
+        await rig.RunAsync("each");
+        while (rig.Keys.Count(k => k == "each.2.x") > 1)
+        {
+            // The sweep sent it once more; that message comes while the step runs, and ends.
+            rig.Queue.RemoveAt(rig.Queue.FindIndex(s => s.Key == "each.2.x"));
+        }
+
+        for (var i = 0; i < 100 && rig.Queue.Count > 0; i++)
+        {
+            await rig.RunAsync(rig.Queue[0].Key);
+        }
+
+        // Assert
+        var rows = string.Join(" ", (await rig.Store.GetStepStatusesAsync(runId)).OrderBy(s => s.Key, StringComparer.Ordinal).Select(s => $"{s.Key}={s.Value}"));
+        Assert.True(await rig.Store.GetRunStatusAsync(runId) == "Succeeded", rows);
+    }
+
+    /// <summary>
     /// Iteration 2 was started half way: it has w and misses x. The signal step of iteration 0 is retried by an operator, waits
     /// again, and is woken by its signal.
     /// </summary>
@@ -328,6 +366,339 @@ public sealed class RepeatedAttemptInsideALoopTests
         Assert.True(loop == "Running", $"loop {loop} while each.0.a ran; ran [{string.Join(",", rig.Executed)}], run {await rig.Store.GetRunStatusAsync(runId)}: {rows}");
     }
 
+    private static IFlowDefinition Nested(string version, int limit, bool withB, bool withC)
+    {
+        var body = new StepCollection { ["inner"] = Items(1, Loop(1, new StepCollection { ["a"] = Work() })) };
+        if (withB)
+        {
+            body["b"] = Work("inner");
+        }
+
+        if (withC)
+        {
+            body["c"] = Work();
+        }
+
+        return LoopFlow(version, 5, limit, body);
+    }
+
+    /// <summary>The step that runs again is in a nested loop; the body of the loop around it changed. Limit 2, iteration 1 waits.</summary>
+    [Theory]
+    [InlineData(How.WorkerDied)]
+    [InlineData(How.PollOfOldPackage)]
+    [InlineData(How.NormalFirstDelivery)]
+    public async Task Nested_OuterBodyChanged_LimitTwo_OneIterationWaits_TheOthersGoOn(How how)
+    {
+        // Arrange
+        var open = false;
+        var rig = new Rig { Outcome = (key, n) => (key == "each.1.inner.0.a" && !open) || (key == "each.2.inner.0.a" && n == 1 && how == How.PollOfOldPackage) ? StepStatus.Pending : StepStatus.Succeeded };
+        await rig.DeployAsync(Nested("1", 2, withB: false, withC: false));
+        var runId = await rig.TriggerAsync();
+        await rig.RunAsync("each");
+        await rig.RunAsync("each.1.inner");
+        await rig.RunAsync("each.1.inner.0.a");
+        await rig.RunAsync("each.0.inner");
+        await rig.RunAsync("each.0.inner.0.a");
+        await rig.RunAsync("each.2.inner");
+        Assert.Equal(["each.1.inner.0.a", "each.2.inner.0.a"], rig.Keys.Order());
+        if (how == How.WorkerDied)
+        {
+            await rig.DieInHandlerAsync(runId, "each.2.inner.0.a");
+        }
+        else if (how == How.PollOfOldPackage)
+        {
+            await rig.RunAsync("each.2.inner.0.a");
+            rig.Queue.Single(s => s.Key == "each.2.inner.0.a").Inputs.Remove("__recheck");
+        }
+
+        // Act
+        await rig.DeployAsync(Nested("2", 2, withB: false, withC: true));
+        if (how == How.WorkerDied)
+        {
+            await rig.SweepAsync();
+        }
+
+        for (var i = 0; i < 100 && rig.Keys.Any(k => k != "each.1.inner.0.a"); i++)
+        {
+            await rig.RunAsync(rig.Keys.First(k => k != "each.1.inner.0.a"));
+        }
+
+        var rows = Rows(await rig.Store.GetStepStatusesAsync(runId));
+        var finished = Enumerable.Range(0, 5).Count(i => rig.Executed.Contains($"each.{i}.c"));
+        open = true;
+        for (var i = 0; i < 100 && rig.Queue.Count > 0; i++)
+        {
+            await rig.RunAsync(rig.Queue[0].Key);
+        }
+
+        // Assert
+        Assert.Equal("Succeeded", await rig.Store.GetRunStatusAsync(runId));
+        Assert.True(finished >= 4, $"while iteration 1 waited, {finished} of the 4 others got their c: {rows}");
+    }
+
+    /// <summary>The same with limit 1: never two outer iterations at once.</summary>
+    [Theory]
+    [InlineData(How.WorkerDied)]
+    [InlineData(How.NormalFirstDelivery)]
+    public async Task Nested_OuterBodyChanged_LimitOne(How how)
+    {
+        // Arrange
+        var rig = new Rig();
+        await rig.DeployAsync(Nested("1", 1, withB: true, withC: false));
+        var runId = await rig.TriggerAsync();
+        foreach (var key in new[] { "each", "each.0.inner", "each.0.inner.0.a", "each.0.b", "each.1.inner" })
+        {
+            await rig.RunAsync(key);
+        }
+
+        if (how == How.WorkerDied)
+        {
+            await rig.DieInHandlerAsync(runId, "each.1.inner.0.a");
+        }
+
+        // Act
+        await rig.DeployAsync(Nested("2", 1, withB: true, withC: true));
+        if (how == How.WorkerDied)
+        {
+            await rig.SweepAsync();
+        }
+
+        var most = 0;
+        var log = new List<string>();
+        for (var i = 0; i < 100 && rig.Queue.Count > 0; i++)
+        {
+            log.Add($"[{string.Join(",", rig.Keys)}]");
+            most = Math.Max(most, rig.Keys.Where(k => k.StartsWith("each.", StringComparison.Ordinal)).Select(k => k.Split('.')[1]).Distinct().Count());
+            await rig.RunAsync(rig.Queue[0].Key);
+        }
+
+        // Assert
+        Assert.Equal("Succeeded", await rig.Store.GetRunStatusAsync(runId));
+        Assert.True(most == 1, $"{most} at once: {string.Join(" ", log)}");
+    }
+
+    /// <summary>
+    /// One entry step per iteration, so an iteration whose send failed has not begun at all, while the one after it has. Then a deploy
+    /// lowers the limit, the message comes back, and the two iterations at work end at the same time.
+    /// </summary>
+    [Fact]
+    public async Task SendOfAnIterationFailed_LaterOneBegun_LimitLowered_LastTwoEndTogether()
+    {
+        // Arrange
+        var rig = new Rig();
+        await rig.DeployAsync(LoopFlow("1", 7, 3, new StepCollection { ["a"] = Work() }));
+        var runId = await rig.TriggerAsync();
+        await rig.RunAsync("each");
+        var rejected = false;
+        rig.OnSend = async step =>
+        {
+            if (step.Key == "each.3.a" && !rejected)
+            {
+                rejected = true;
+                rig.Queue.Remove(step);
+                await rig.RunAsync("each.1.a");
+                throw new TimeoutException("The queue is throttled.");
+            }
+        };
+        await rig.RunAsync("each.0.a");
+        Assert.Equal(["each.0.a", "each.2.a", "each.4.a"], rig.Keys.Order());
+
+        // Act
+        await rig.DeployAsync(LoopFlow("2", 7, 1, new StepCollection { ["a"] = Work() }));
+        await rig.RunAsync("each.0.a");
+        rig.BeforeCall = async (method, args) =>
+        {
+            if (method == nameof(IFlowRunRuntimeStore.CountSettledIterationsAsync))
+            {
+                rig.BeforeCall = null;
+                await rig.RunAsync("each.4.a");
+            }
+        };
+        var beforeLast = string.Join(",", rig.Keys);
+        await rig.RunAsync("each.2.a");
+        var afterLast = string.Join(",", rig.Keys);
+        for (var i = 0; i < 100 && rig.Queue.Count > 0; i++)
+        {
+            await rig.RunAsync(rig.Queue[0].Key);
+        }
+
+        await rig.SweepAsync();
+        TestContext.Current.TestOutputHelper!.WriteLine($"before [{beforeLast}] after [{afterLast}] ran [{string.Join(",", rig.Executed)}]");
+
+        // Assert
+        Assert.True(await rig.Store.GetRunStatusAsync(runId) != "Running", $"stuck, queue [{string.Join(",", rig.Keys)}]: {Rows(await rig.Store.GetStepStatusesAsync(runId))}");
+    }
+
+    /// <summary>
+    /// s -> j -> k. s failed, j was skipped, the skip of k could not be recorded. The operator's retry has reset s and is about to reset
+    /// what was skipped, when the message of s comes back, wins the step, waits again, and looks at what is left to skip.
+    /// </summary>
+    [Fact]
+    public async Task TopLevel_RetryResetsTheSkips_WhileTheRedeliveredMessageWaits_NothingStaysSkipped()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = (key, n) => key == "s" ? n == 1 ? StepStatus.Failed : n == 2 ? StepStatus.Pending : StepStatus.Succeeded : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["s"] = Work(), ["j"] = Work("s"), ["k"] = Work("j") }));
+        var runId = await rig.TriggerAsync();
+        rig.BeforeCall = (method, args) =>
+        {
+            if (method == nameof(IFlowRunRuntimeStore.RecordSkippedStepAsync) && "k".Equals(args[1]))
+            {
+                rig.BeforeCall = null;
+                throw new TimeoutException("The store is failing over.");
+            }
+
+            return Task.CompletedTask;
+        };
+        await rig.RunAsync("s");
+        Assert.Equal("j=Skipped s=Failed", Rows(await rig.Store.GetStepStatusesAsync(runId)));
+
+        // Act
+        var resetDone = false;
+        rig.Swallow = (method, _) => method == nameof(IFlowRunStore.ResetCascadeSkippedDependentsAsync) && resetDone;
+        rig.BeforeCall = async (method, args) =>
+        {
+            if (method == nameof(IFlowRunStore.ResetCascadeSkippedDependentsAsync))
+            {
+                rig.BeforeCall = async (inner, innerArgs) =>
+                {
+                    if (inner == nameof(IFlowRunRuntimeStore.RecordSkippedStepAsync) && "k".Equals(innerArgs[1]))
+                    {
+                        // The operator's thread goes on here.
+                        rig.BeforeCall = null;
+                        resetDone = true;
+                        await rig.Store.ResetCascadeSkippedDependentsAsync(runId, ["j", "k"]);
+                    }
+                };
+                await rig.RunAsync("s");
+                rig.BeforeCall = null;
+            }
+        };
+        await rig.RetryAsync(runId, "s");
+        for (var i = 0; i < 100 && rig.Queue.Count > 0; i++)
+        {
+            await rig.RunAsync(rig.Queue[0].Key);
+        }
+
+        // Assert
+        Assert.Equal("j=Succeeded k=Succeeded s=Succeeded", Rows(await rig.Store.GetStepStatusesAsync(runId)));
+    }
+
+    /// <summary>What it costs when the in-memory runtime restarts with N iterations waiting, and when their timeouts come after the signals.</summary>
+    [Fact]
+    public async Task InMemoryRestart_WaitingIterations_TheCostOfAMessageDoesNotGrowWithTheLoop()
+    {
+        // Arrange
+        const int few = 50;
+        const int many = 200;
+
+        // Act
+        var small = await CostOfMessagesAsync(few);
+        var large = await CostOfMessagesAsync(many);
+
+        // Assert
+        Assert.Equal(small, large);
+    }
+
+    /// <summary>Store calls and status rows per redelivered message, and per timeout that comes after its signal.</summary>
+    private static async Task<(long Redelivered, long LateTimeout)> CostOfMessagesAsync(int items)
+    {
+        var rig = new Rig { Outcome = static (key, n) => key.StartsWith("each.", StringComparison.Ordinal) && n <= 2 ? StepStatus.Pending : StepStatus.Succeeded };
+        await rig.DeployAsync(LoopFlow("1", items, int.MaxValue, new StepCollection { ["w"] = Work(), ["u"] = Work("w") }));
+        var runId = await rig.TriggerAsync();
+        await rig.RunAsync("each");
+        for (var i = 0; i < items; i++)
+        {
+            await rig.RunAsync(rig.Queue[0].Key);
+        }
+
+        await rig.RestartInMemoryAsync();
+        Assert.Equal(items, rig.Queue.Count);
+        rig.Cost = 0;
+        for (var i = 0; i < items; i++)
+        {
+            await rig.RunAsync(rig.Queue[0].Key);
+        }
+
+        var restart = rig.Cost;
+
+        // The signals: a nudge each, as the dispatcher sends it; the last iteration keeps waiting.
+        for (var i = 0; i < items - 1; i++)
+        {
+            await rig.NudgeAsync(runId, $"each.{i}.w");
+        }
+
+        rig.Cost = 0;
+        for (var i = 0; i < items - 1; i++)
+        {
+            await rig.RunAsync($"each.{i}.w");
+        }
+
+        var late = rig.Cost;
+        return ((long)Math.Round((double)restart / items), (long)Math.Round((double)late / (items - 1)));
+    }
+
+    /// <summary>
+    /// Two versions side by side. The old one skips d after a failed, the new one runs it and has sent it. The old one's skip cannot be
+    /// recorded. The message of d then wins the step, and before its start is recorded the message of a comes back to the old replica.
+    /// </summary>
+    [Fact]
+    public async Task SkipCannotBeRecorded_TheNewerReplicaStartsTheStep_WhileTheSkipIsRepeated()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, _) => key == "each.0.a" ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(LoopFlow("1", 3, 1, new StepCollection { ["a"] = Work(), ["d"] = Work("a") }));
+        var runId = await rig.TriggerAsync();
+        await rig.RunAsync("each");
+        var old = rig.Current;
+        await rig.DeployAsync(LoopFlow("2", 3, 1, new StepCollection { ["a"] = Work(), ["d"] = Work() }));
+        var current = rig.Current;
+        rig.Current = old;
+        rig.BeforeCall = async (method, args) =>
+        {
+            if (method == nameof(IFlowRunRuntimeStore.RecordSkippedStepAsync))
+            {
+                rig.BeforeCall = null;
+                Assert.Equal("each.0.d", args[1]);
+                Assert.True(await rig.Store.TryRecordDispatchAsync(runId, "each.0.d"));
+                rig.Queue.Add(new StepInstance("each.0.d", "Work") { RunId = runId });
+                throw new TimeoutException("The store is failing over.");
+            }
+        };
+        await rig.RunAsync("each.0.a");
+        Assert.Equal(["each.0.a", "each.0.d"], rig.Keys.Distinct().Order());
+
+        // Act
+        rig.Current = current;
+        var rowBeforeStart = "none";
+        rig.BeforeCall = async (method, args) =>
+        {
+            if (method == nameof(IFlowRunStore.RecordStepStartAsync) && "each.0.d".Equals(args[1]))
+            {
+                rig.BeforeCall = null;
+                rig.Current = old;
+                await rig.RunAsync("each.0.a");
+                rig.Current = current;
+                if ((await rig.Store.GetStepStatusesAsync(runId)).TryGetValue("each.0.d", out var row))
+                {
+                    rowBeforeStart = row.ToString();
+                }
+            }
+        };
+        var others = "";
+        rig.InHandler = key =>
+        {
+            others = key == "each.0.d" ? string.Join(",", rig.Keys.Where(k => k != "each.0.d")) : others;
+            return Task.CompletedTask;
+        };
+        await rig.RunAsync("each.0.d");
+
+        // Assert
+        Assert.True(rowBeforeStart == "none" && others == "", $"d was {rowBeforeStart} when its handler started; also queued [{others}]; rows {Rows(await rig.Store.GetStepStatusesAsync(runId))}");
+    }
+
+    private static string Rows(IReadOnlyDictionary<string, StepStatus> rows) => string.Join(" ", rows.OrderBy(s => s.Key, StringComparer.Ordinal).Select(s => $"{s.Key}={s.Value}"));
+
     private sealed class Rig
     {
         private readonly FlowRunControlOptions _options = new();
@@ -368,6 +739,15 @@ public sealed class RepeatedAttemptInsideALoopTests
         public Func<IStepInstance, Task>? OnSend { get; set; }
         public Func<string, Task>? InHandler { get; set; }
 
+        /// <summary>Runs before every call to the run and runtime store; throw from it to fail the call.</summary>
+        public Func<string, object?[], Task>? BeforeCall { get; set; }
+
+        /// <summary>Whether a call to the store is left out.</summary>
+        public Func<string, object?[], bool>? Swallow { get; set; }
+
+        /// <summary>Calls to the store, and status rows read.</summary>
+        public long Cost { get; set; }
+
         public async Task DeployAsync(IFlowDefinition flow)
         {
             _flow = flow;
@@ -377,7 +757,7 @@ public sealed class RepeatedAttemptInsideALoopTests
             _engine = new FlowOrchestratorEngine(
                 _dispatcher, new FlowGraphPlanner(),
                 new DefaultStepExecutor([new WorkHandler(this), new LoopHandler(), new SignalHandler(new WaitForSignalHandler(_signals, _clock))], Substitute.For<IServiceProvider>(), _outputs, Store),
-                _flowStore, Store, _outputs, Substitute.For<IExecutionContextAccessor>(), _registry, [Store], [Store], _options,
+                _flowStore, Spy.Wrap<IFlowRunStore>(Store, this), _outputs, Substitute.For<IExecutionContextAccessor>(), _registry, [Spy.Wrap<IFlowRunRuntimeStore>(Store, this)], [Store], _options,
                 new FlowObservabilityOptions { EnableOpenTelemetry = false }, InterleavingSim.Telemetry, NullLogger<FlowOrchestratorEngine>.Instance,
                 NoopFlowEventNotifier.Instance, _signals, new StepLeaseKeeper(_options));
         }
@@ -397,6 +777,21 @@ public sealed class RepeatedAttemptInsideALoopTests
             Queue.RemoveAll(s => s.Key == key);
             Assert.NotNull(await Store.TryAcquireStepLeaseAsync(runId, key, "dead", TimeSpan.FromMinutes(1)));
             await Store.RecordStepStartAsync(runId, key, "Work", null, "dead-message");
+        }
+
+        /// <summary>As <see cref="DieInHandlerAsync"/> for a loop step whose output is saved and whose iterations' entry step x is queued.</summary>
+        public async Task DieAfterFanOutAsync(Guid runId, string key, int iterations, StepCollection body)
+        {
+            await DieInHandlerAsync(runId, key);
+            var loop = new StepInstance(key, "ForEach") { RunId = runId };
+            await _outputs.SaveStepOutputAsync(
+                new CoreExecutionContext { RunId = runId }, _flow, loop,
+                new StepResult { Key = key, Status = StepStatus.Running, Result = LoopBarrier.FanOutOutput(iterations, LoopBodyVersion.Of(body)) });
+            for (var i = 0; i < iterations; i++)
+            {
+                Assert.True(await Store.TryRecordDispatchAsync(runId, $"{key}.{i}.x"));
+                Queue.Add(new StepInstance($"{key}.{i}.x", "Work") { RunId = runId });
+            }
         }
 
         /// <summary>The process of the in-memory runtime over a durable store starts again: its queue is gone, startup recovery runs.</summary>
@@ -585,6 +980,58 @@ public sealed class RepeatedAttemptInsideALoopTests
 
             public ValueTask<string?> ScheduleStepAsync(IExecutionContext context, IFlowDefinition flow, IStepInstance step, TimeSpan delay, CancellationToken ct = default)
                 => EnqueueStepAsync(context, flow, step, ct);
+        }
+
+        /// <summary>A resume as FlowSignalDispatcher of this package sends it, delivered at once.</summary>
+        public async Task NudgeAsync(Guid runId, string key)
+        {
+            var step = new StepInstance(key, "Work") { RunId = runId, Inputs = new Dictionary<string, object?> { ["__recheck"] = true } };
+            Queue.Add(step);
+            await RunAsync(key, last: true);
+            Queue.RemoveAll(s => s.Key.EndsWith(".u", StringComparison.Ordinal));
+        }
+
+        /// <summary>Counts and intercepts the calls to a store.</summary>
+        private class Spy : DispatchProxy
+        {
+            private object _target = null!;
+            private Rig _owner = null!;
+
+            public static T Wrap<T>(T target, Rig owner)
+                where T : class
+            {
+                var proxy = Create<T, Spy>();
+                (((Spy)(object)proxy)._target, ((Spy)(object)proxy)._owner) = (target, owner);
+                return proxy;
+            }
+
+            /// <inheritdoc/>
+            protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+            {
+                _owner.Cost++;
+                _owner.BeforeCall?.Invoke(targetMethod!.Name, args!).GetAwaiter().GetResult();
+                if (_owner.Swallow?.Invoke(targetMethod!.Name, args!) == true)
+                {
+                    return Task.CompletedTask;
+                }
+
+                object? result;
+                try
+                {
+                    result = targetMethod!.Invoke(_target, args);
+                }
+                catch (TargetInvocationException ex)
+                {
+                    throw ex.InnerException!;
+                }
+
+                if (result is Task<IReadOnlyDictionary<string, StepStatus>> { IsCompletedSuccessfully: true } statuses)
+                {
+                    _owner.Cost += args!.Length > 1 ? ((IReadOnlyCollection<string>)args[1]!).Count : statuses.Result.Count;
+                }
+
+                return result;
+            }
         }
     }
 }

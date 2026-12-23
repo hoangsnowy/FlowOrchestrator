@@ -23,7 +23,8 @@ steps, completes the fan-out of a `ForEach`, and records the skips that were due
   run open until the next restart. It is now recorded `Skipped`, like any other removed step.
 - When you retry a failed step inside a `ForEach`, the retry also finishes the iterations that the failed attempt had only started
   half way.
-- On the in-memory runtime, a step's `JobId` is now the id of its message, as on the other runtimes. It was empty before.
+- On the in-memory runtime, a step's `JobId` is now the id of its message, as on the other runtimes. It was empty before, and is
+  again after the runtime has failed to handle a message.
 
 ### Fixed — with Hangfire, a storage outage could lose a step for good
 

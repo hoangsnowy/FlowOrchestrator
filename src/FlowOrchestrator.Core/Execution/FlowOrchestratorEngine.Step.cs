@@ -111,7 +111,7 @@ internal sealed partial class FlowOrchestratorEngine
 
             // Any other message can win the step that an operator retried, or whose worker died, also the one of the attempt before.
             // A poll or a signal runs the step again as well, and its message says so. O(1), no store call.
-            isRetry |= lease is { Fence: > 1 } && !isRecheck;
+            var runsAgain = isRetry || (lease is { Fence: > 1 } && !isRecheck);
 
             // Renewed until this attempt is over — the handler, its completion write and the continuation.
             using var leaseHandle = lease is null ? null : _leaseKeeper!.Track(lease);
@@ -491,7 +491,7 @@ internal sealed partial class FlowOrchestratorEngine
                 }
             }
 
-            if (isRetry)
+            if (runsAgain)
             {
                 // The attempt before this one may have stopped half way through starting iterations or recording skips, also while
                 // an operator's retry was being accepted, and has nothing to finish any more. Here and not when the retry is
@@ -1115,9 +1115,9 @@ internal sealed partial class FlowOrchestratorEngine
     internal const string RecheckInput = "__recheck";
 
     /// <summary>
-    /// Input that marks the messages of an attempt that runs the step again: an operator asked for it, or the worker before died.
-    /// Such a message finishes what the attempt before left half done, whether it gets to execute the step or not. A signal wakes
-    /// the step with a message that has no mark; the one with the mark arrives later. Removed before the inputs are used.
+    /// Input that marks the messages of an attempt that an operator asked for. Such a message finishes what the attempt before left
+    /// half done, whether it gets to execute the step or not. A signal wakes the step with a message that has no mark; the one with
+    /// the mark arrives later. Removed before the inputs are used.
     /// </summary>
     private const string RetryInput = "__retry";
 
