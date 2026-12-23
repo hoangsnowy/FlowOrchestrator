@@ -114,6 +114,18 @@ internal sealed class StoreEngineRig
         }
     }
 
+    /// <summary>Keys waiting in the queue, in queue order.</summary>
+    public IReadOnlyList<string> PendingKeys
+    {
+        get
+        {
+            lock (_pending)
+            {
+                return _pending.ConvertAll(static step => step.Key);
+            }
+        }
+    }
+
     /// <summary>Triggers the flow manually and returns the run id.</summary>
     /// <param name="body">Trigger payload.</param>
     public async Task<Guid> TriggerAsync(object? body = null)

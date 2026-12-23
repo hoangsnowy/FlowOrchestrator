@@ -6,6 +6,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed — adding a step to a `ForEach` body could leave the runs inside the loop Running
+
+When a deploy added a step to the body of a loop, an iteration that had already started waited for that step, but
+nothing dispatched it: only startup recovery did, and only for the iterations that had a recorded step when the host
+started. An iteration that was still queued at that moment, or that a replica of the old version ran afterwards during
+a rolling deploy, waited until the next restart, and the run with it. It did not matter where in the body the step
+was added. This affected every runtime and store.
+
+The engine now finds such a step when the loop would otherwise stand still, and runs it (Information 3024). Iterations
+that had finished before the deploy get the new step too, as startup recovery already did, within the loop's
+`ConcurrencyLimit`. Runs already waiting are continued by startup recovery on the first start of this version.
+
 ### Fixed — a signal for a step the receiving replica does not know was accepted but woke nothing
 
 When a deploy removed or renamed a `WaitForSignal` step that a run was parked on, a signal sent to it was stored and

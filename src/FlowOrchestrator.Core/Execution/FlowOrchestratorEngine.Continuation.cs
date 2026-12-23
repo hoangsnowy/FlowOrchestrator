@@ -101,6 +101,10 @@ internal sealed partial class FlowOrchestratorEngine
         // row yet, so this continuation must not take a completion decision under them.
         var enqueued = 0;
 
+        // Loops this continuation could neither admit into nor settle, and the steps already offered for them.
+        List<LoopStall>? stalls = null;
+        HashSet<string>? offered = null;
+
         for (var pass = 1; ; pass++)
         {
             next = null;
@@ -110,6 +114,7 @@ internal sealed partial class FlowOrchestratorEngine
             if (changed.Count > 0 || selfLoopKey is not null)
             {
                 var advance = await AdvanceLoopsAsync(ctx, flow, changed, selfLoopKey).ConfigureAwait(false);
+                stalls = advance.Stalls;
                 selfLoopKey = null;
                 enqueued += advance.Admitted;
                 if (advance.Settled is { } settled)
@@ -201,6 +206,20 @@ internal sealed partial class FlowOrchestratorEngine
             // long run stops here — a parked ForEach alone is an open row.
             if (await _runtimeStore.HasRunningOrPendingStepAsync(runId).ConfigureAwait(false))
             {
+                // The open row can be the loop itself, parked on a barrier that waits for a body step nobody
+                // dispatched: a deploy added it after its iteration had started. No later completion names that
+                // step, so look for it before leaving the run to whatever else is open.
+                if (termination is null && stalls is not null
+                    && await FindUndispatchedLoopStepsAsync(flow, runId, stalls, offered ??= new HashSet<string>(StringComparer.Ordinal)).ConfigureAwait(false) is { } found)
+                {
+                    // A new cascade, so the pass limit starts over: skipping the found step in one iteration can lead
+                    // to the next iteration that misses it. It ends, because each key is offered only once.
+                    stalls = null;
+                    carried = found;
+                    pass = 0;
+                    continue;
+                }
+
                 return;
             }
 
@@ -382,7 +401,10 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="flow">The flow being executed.</param>
     /// <param name="changed">Steps whose rows were written since the previous pass.</param>
     /// <param name="selfLoopKey">The completed step itself, considered when it is a scoped step; otherwise <see langword="null"/>.</param>
-    /// <returns>The number of entry steps enqueued, and the loops this call moved to a terminal status.</returns>
+    /// <returns>
+    /// The number of entry steps enqueued, the loops this call moved to a terminal status, and the loops it could
+    /// not move at all (<see cref="FindUndispatchedLoopStepsAsync"/> looks at those when nothing else was enqueued).
+    /// </returns>
     /// <remarks>
     /// <para>
     /// Only the innermost loop of a changed key can be advanced by it: an iteration of loop <c>L</c> settles
@@ -397,7 +419,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// per distinct loop — typically one.
     /// </para>
     /// </remarks>
-    private async Task<(int Admitted, List<string>? Settled)> AdvanceLoopsAsync(
+    private async Task<(int Admitted, List<string>? Settled, List<LoopStall>? Stalls)> AdvanceLoopsAsync(
         IExecutionContext ctx,
         IFlowDefinition flow,
         List<string> changed,
@@ -428,11 +450,12 @@ internal sealed partial class FlowOrchestratorEngine
 
         if (loops is null)
         {
-            return (0, null);
+            return (0, null, null);
         }
 
         var admitted = 0;
         List<string>? settled = null;
+        List<LoopStall>? stalls = null;
         foreach (var (loopKey, touched) in loops)
         {
             var advance = await AdvanceLoopAsync(ctx, flow, loopKey, touched).ConfigureAwait(false);
@@ -441,9 +464,14 @@ internal sealed partial class FlowOrchestratorEngine
             {
                 (settled ??= []).Add(loopKey);
             }
+
+            if (advance.Stall is { } stall)
+            {
+                (stalls ??= []).Add(stall);
+            }
         }
 
-        return (admitted, settled);
+        return (admitted, settled, stalls);
     }
 
     /// <summary>
@@ -456,7 +484,10 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="touchedIterations">
     /// The iterations a changed row belongs to, or <see langword="null"/> when the loop step itself completed.
     /// </param>
-    /// <returns>The entry steps enqueued, and whether the loop is now terminal (settled by this or another worker).</returns>
+    /// <returns>
+    /// The entry steps enqueued, whether the loop is now terminal (settled by this or another worker), and — when
+    /// it is neither — where a body step nobody dispatched could be holding it open.
+    /// </returns>
     /// <remarks>
     /// <para>
     /// <b>Derived state, no cursor.</b> Iteration <c>i</c> is <i>settled</i> when every direct child of
@@ -487,8 +518,16 @@ internal sealed partial class FlowOrchestratorEngine
     /// iteration has started, one keyed read of O(limit · |entries|) rows. An unbounded loop dispatched every
     /// iteration at fan-out, so it is counted only once its last iteration settled.
     /// </para>
+    /// <para>
+    /// <b>Stalls.</b> "Started" and "settled" are judged against the body of <i>this</i> manifest. When a deploy
+    /// added a body step while the run was inside the loop, an iteration can be started, have nothing in flight and
+    /// still not be settled. Such an iteration also keeps <c>S</c> low, so the window may hold only started
+    /// iterations. Each return that leaves the loop open therefore says where that could be the case, using the
+    /// rows already in hand; it reads more only when a freed slot admitted nothing, which without such a deploy
+    /// takes a lost race with another worker.
+    /// </para>
     /// </remarks>
-    private async Task<(int Admitted, bool Settled)> AdvanceLoopAsync(
+    private async Task<(int Admitted, bool Settled, LoopStall? Stall)> AdvanceLoopAsync(
         IExecutionContext ctx,
         IFlowDefinition flow,
         string loopKey,
@@ -499,14 +538,14 @@ internal sealed partial class FlowOrchestratorEngine
         {
             // A step of an iteration settled, yet the manifest has no such loop: a deploy removed, renamed or
             // replaced it while the run was inside. Nothing else can ever finish its row.
-            return (0, metadata is not IScopedStep && await SkipRemovedLoopAsync(ctx.RunId, loopKey).ConfigureAwait(false));
+            return (0, metadata is not IScopedStep && await SkipRemovedLoopAsync(ctx.RunId, loopKey).ConfigureAwait(false), null);
         }
 
         var runId = ctx.RunId;
         var output = await _outputsRepository.GetStepOutputAsync(runId, loopKey).ConfigureAwait(false);
         if (!LoopBarrier.TryReadIterationCount(output, out var iterations))
         {
-            return (0, false);
+            return (0, false, null);
         }
 
         var last = iterations - 1;
@@ -531,12 +570,12 @@ internal sealed partial class FlowOrchestratorEngine
         var statuses = await _runtimeStore.GetStepStatusesAsync(runId, keys).ConfigureAwait(false);
         if (!statuses.TryGetValue(loopKey, out var loopStatus) || loopStatus != StepStatus.Running)
         {
-            return (0, false);
+            return (0, false, null);
         }
 
         if (touchedIterations is not null && !AnyIterationSettled(scoped, loopKey, touchedIterations, iterations, statuses))
         {
-            return (0, false);
+            return (0, false, new LoopStall(loopKey, scoped, iterations, touchedIterations, statuses));
         }
 
         var limit = LoopAdmission.ConcurrencyLimitOf(scoped as StepMetadata);
@@ -547,29 +586,42 @@ internal sealed partial class FlowOrchestratorEngine
             settledCount = await CountSettledIterationsAsync(runId, loopKey, iterations, scoped).ConfigureAwait(false);
             if (settledCount >= iterations)
             {
-                return (0, await SettleLoopAsync(runId, loopKey, iterations).ConfigureAwait(false));
+                return (0, await SettleLoopAsync(runId, loopKey, iterations).ConfigureAwait(false), null);
             }
 
             // Every iteration has started (the last one settled, so the prefix is complete): nothing to admit.
-            return (0, false);
+            // The open ones are stragglers still at work, or iterations missing a step; only a scan can tell.
+            return (0, false, new LoopStall(loopKey, scoped, iterations, FreedSlots: touchedIterations?.Count ?? limit));
         }
 
         if (limit == LoopAdmission.Unbounded)
         {
             // The fan-out dispatched every iteration, and the loop cannot settle before its last one does.
-            return (0, false);
+            return (0, false, StallOfLastIteration());
         }
 
         var entries = LoopAdmission.EntrySteps(scoped);
         if (await IsIterationStartedAsync(runId, loopKey, last, entries, statuses).ConfigureAwait(false))
         {
             // The whole prefix has started: no iteration is left to admit.
-            return (0, false);
+            return (0, false, StallOfLastIteration());
         }
 
         settledCount = await CountSettledIterationsAsync(runId, loopKey, iterations, scoped).ConfigureAwait(false);
         var admitted = await AdmitWindowAsync(ctx, flow, loopKey, entries, iterations, settledCount, limit).ConfigureAwait(false);
-        return (admitted, false);
+        if (admitted > 0 || await IsWindowInFlightAsync(runId, loopKey, scoped, iterations, settledCount, limit).ConfigureAwait(false))
+        {
+            return (admitted, false, null);
+        }
+
+        return (0, false, new LoopStall(loopKey, scoped, iterations, FreedSlots: touchedIterations?.Count ?? limit));
+
+        // The last iteration is at work while a row of it is open or it is still queued (no row at all): its own
+        // completion comes back here. With rows and none open, it is either between two steps or missing one.
+        LoopStall? StallOfLastIteration()
+            => LoopAdmission.HasRowsButNoneOpen(scoped, loopKey, last, statuses)
+                ? new LoopStall(loopKey, scoped, iterations, [last], statuses)
+                : null;
 
         static bool AnyIterationSettled(
             IScopedStep scoped, string loopKey, HashSet<int> touched, int iterations, IReadOnlyDictionary<string, StepStatus> statuses)
@@ -701,6 +753,144 @@ internal sealed partial class FlowOrchestratorEngine
 
         return admitted;
     }
+
+    /// <summary>
+    /// Returns whether an iteration in the admission window <c>[settled, min(iterations, settled + limit))</c> is at
+    /// work: it has an open row, or no row at all — dispatched by another worker and not started yet.
+    /// </summary>
+    /// <remarks>One keyed read of at most <c>limit · |body|</c> rows, asked only when a freed slot admitted nothing.</remarks>
+    private async Task<bool> IsWindowInFlightAsync(Guid runId, string loopKey, IScopedStep scoped, int iterations, int settled, int limit)
+    {
+        var end = (int)Math.Min(iterations, (long)settled + limit);
+        var keys = new List<string>();
+        for (var index = settled; index < end; index++)
+        {
+            LoopAdmission.AddIterationKeys(scoped, loopKey, index, keys);
+        }
+
+        var statuses = await _runtimeStore.GetStepStatusesAsync(runId, keys).ConfigureAwait(false);
+        for (var index = settled; index < end; index++)
+        {
+            if (!LoopAdmission.HasRowsButNoneOpen(scoped, loopKey, index, statuses))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Finds loop-body steps that are due but that nobody dispatched, in the loops this continuation could not advance.
+    /// </summary>
+    /// <param name="flow">The flow being executed.</param>
+    /// <param name="runId">The run being continued.</param>
+    /// <param name="stalls">The loops to look at.</param>
+    /// <param name="offered">Keys this continuation already returned; extended with the ones returned now, so it cannot repeat.</param>
+    /// <returns>The due steps as an evaluation for the next pass, or <see langword="null"/> when there are none.</returns>
+    /// <remarks>
+    /// <para>
+    /// A step added to a loop body by a deploy has no row in the iterations that had already started. The frontier
+    /// only visits dependents of a step that completes, so nothing dispatched the new step there, except startup
+    /// recovery for the iterations it could see. An iteration still queued at that moment, or run by a replica of the
+    /// old version afterwards, was left waiting, and the loop with it, until the next restart.
+    /// </para>
+    /// <para>
+    /// A due step that holds a dispatch-ledger row is queued, not missing. A scan resumes one iteration for each
+    /// one that just settled, taking over its concurrency slot, so it never pushes the loop past
+    /// <see cref="LoopStepMetadata.ConcurrencyLimit"/>; the completion of each brings the continuation back for the next.
+    /// </para>
+    /// <para>
+    /// <b>Complexity per step completion:</b> nothing while a completion enqueues work, which every step of a
+    /// sequential body does. Otherwise, for named iterations, no status read and one ledger point lookup per sibling
+    /// that is queued but not started. A scan costs one read of the run's status map; it is reached only by the
+    /// iterations that finish after the loop's last one (which already pay an exact count of the loop), and by
+    /// iterations that miss a step.
+    /// </para>
+    /// </remarks>
+    private async Task<FlowGraphEvaluation?> FindUndispatchedLoopStepsAsync(
+        IFlowDefinition flow, Guid runId, List<LoopStall> stalls, HashSet<string> offered)
+    {
+        List<string>? ready = null;
+        List<string>? blocked = null;
+        IReadOnlyDictionary<string, StepStatus>? full = null;
+
+        foreach (var stall in stalls)
+        {
+            if (stall.Iterations is { } named)
+            {
+                foreach (var index in named)
+                {
+                    if (index < stall.Count)
+                    {
+                        await InspectAsync(stall, index, stall.Statuses!).ConfigureAwait(false);
+                    }
+                }
+
+                continue;
+            }
+
+            full ??= await _runtimeStore.GetStepStatusesAsync(runId).ConfigureAwait(false);
+            var room = stall.FreedSlots;
+            for (var index = 0; index < stall.Count && room > 0; index++)
+            {
+                if (!LoopAdmission.IsIterationSettled(stall.Scope, stall.LoopKey, index, full)
+                    && await InspectAsync(stall, index, full).ConfigureAwait(false))
+                {
+                    room--;
+                }
+            }
+        }
+
+        return ready is null && blocked is null
+            ? null
+            : new FlowGraphEvaluation { ReadyStepKeys = ready ?? [], BlockedStepKeys = blocked ?? [] };
+
+        // Returns whether the iteration has a step to dispatch, which takes a concurrency slot. A blocked step is
+        // only recorded Skipped, so it takes none.
+        async Task<bool> InspectAsync(LoopStall stall, int index, IReadOnlyDictionary<string, StepStatus> statuses)
+        {
+            var due = false;
+            var keys = new List<string>(stall.Scope.Steps.Count);
+            LoopAdmission.AddIterationKeys(stall.Scope, stall.LoopKey, index, keys);
+            var evaluation = _graphPlanner.EvaluateFrontier(flow, keys, statuses);
+            foreach (var key in evaluation.BlockedStepKeys)
+            {
+                if (offered.Add(key))
+                {
+                    (blocked ??= []).Add(key);
+                }
+            }
+
+            foreach (var key in evaluation.ReadyStepKeys)
+            {
+                if (!offered.Contains(key) && !await _runStore.IsStepDispatchedAsync(runId, key).ConfigureAwait(false))
+                {
+                    offered.Add(key);
+                    (ready ??= []).Add(key);
+                    due = true;
+                    EngineLog.UndispatchedLoopStepFound(_logger, key, runId);
+                }
+            }
+
+            return due;
+        }
+    }
+
+    /// <summary>A loop that stayed open although a step of it completed, and where a missing step could be.</summary>
+    /// <param name="LoopKey">Runtime key of the loop.</param>
+    /// <param name="Scope">The loop's body.</param>
+    /// <param name="Count">The loop's iteration count.</param>
+    /// <param name="Iterations">The iterations to look at, or <see langword="null"/> to scan the loop.</param>
+    /// <param name="Statuses">The rows of <paramref name="Iterations"/>, already read.</param>
+    /// <param name="FreedSlots">For a scan, how many iterations it may resume.</param>
+    private readonly record struct LoopStall(
+        string LoopKey,
+        IScopedStep Scope,
+        int Count,
+        HashSet<int>? Iterations = null,
+        IReadOnlyDictionary<string, StepStatus>? Statuses = null,
+        int FreedSlots = 0);
 
     /// <summary>
     /// Moves a loop whose iterations all settled from <see cref="StepStatus.Running"/> to

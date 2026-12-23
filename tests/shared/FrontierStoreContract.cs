@@ -523,6 +523,52 @@ public abstract class FrontierStoreContract
         Assert.Equal("Succeeded", await v2.RunStatusAsync(runId));
     }
 
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(1, 5)]
+    [InlineData(3, 4)]
+    [InlineData(6, 9)]
+    public async Task StepAddedToALoopBodyByADeploy_runsOnceInEveryIteration_andTheRunFinishes(int limit, int stepsBeforeDeploy)
+    {
+        // Arrange - v1 runs part of loop(6){ c0 -> c1 }; v2 adds an entry step n to the body. No recovery pass runs.
+        const int items = 6;
+        var stores = CreateStores();
+        var executions = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        ValueTask<IStepResult> Execute(IStepInstance step)
+        {
+            executions.AddOrUpdate(step.Key, 1, static (_, count) => count + 1);
+            return new ValueTask<IStepResult>(step.Key == "loop" ? FrontierFlows.ParkedLoop("loop", items, limit, "c0") : FrontierFlows.Succeeded(step.Key));
+        }
+
+        var flowV1 = FrontierFlows.Loop(items, limit);
+        var v1 = new StoreEngineRig(flowV1, stores.Run, stores.Runtime, stores.Control, stores.Outputs, Execute);
+        var changed = FrontierFlows.Loop(items, limit).Manifest.Steps;
+        ((LoopStepMetadata)changed["loop"]).Steps["n"] = new StepMetadata { Type = "Echo" };
+        var v2 = new StoreEngineRig(FrontierFlows.Flow(changed, flowV1.Id), stores.Run, stores.Runtime, stores.Control, stores.Outputs, Execute);
+        var runId = await v1.TriggerAsync();
+        await v1.RunOneAsync("loop");
+        for (var i = 0; i < stepsBeforeDeploy; i++)
+        {
+            await v1.RunOneAsync(v1.PendingKeys[0]);
+        }
+
+        // Act
+        v1.HandQueueTo(v2);
+        await v2.DrainAsync(workers: 4);
+
+        // Assert
+        Assert.Equal("Succeeded", await v2.RunStatusAsync(runId));
+        Assert.Equal("Succeeded", await v2.StepStatusAsync(runId, "loop"));
+        for (var index = 0; index < items; index++)
+        {
+            Assert.Equal(1, executions.GetValueOrDefault($"loop.{index}.c0"));
+            Assert.Equal(1, executions.GetValueOrDefault($"loop.{index}.c1"));
+            Assert.Equal(1, executions.GetValueOrDefault($"loop.{index}.n"));
+        }
+
+        Assert.Equal(1, executions.GetValueOrDefault("done"));
+    }
+
     /// <summary>
     /// Runs <c>loop(3, limit 1){ c0 → c1 } → done</c> until <c>loop.0.c1</c> is queued, then builds the next version
     /// of the flow over the same stores: a single step <c>after</c>, and no loop.

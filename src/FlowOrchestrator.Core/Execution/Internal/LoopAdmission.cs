@@ -95,6 +95,42 @@ internal static class LoopAdmission
     }
 
     /// <summary>
+    /// Returns <see langword="true"/> when iteration <paramref name="index"/> has at least one row and none of them
+    /// is <see cref="StepStatus.Running"/> or <see cref="StepStatus.Pending"/>: it has started, and no row shows
+    /// it at work.
+    /// </summary>
+    /// <param name="scoped">The scope whose body defines the child keys.</param>
+    /// <param name="runtimeLoopKey">Runtime key of the scope step.</param>
+    /// <param name="index">The zero-based iteration index.</param>
+    /// <param name="statuses">Status rows covering the iteration's direct children.</param>
+    /// <remarks>O(|body|) lookups. A child queued but not started has no row, so the caller still has to ask the ledger.</remarks>
+    public static bool HasRowsButNoneOpen(
+        IScopedStep scoped,
+        string runtimeLoopKey,
+        int index,
+        IReadOnlyDictionary<string, StepStatus> statuses)
+    {
+        var prefix = $"{runtimeLoopKey}.{index}.";
+        var any = false;
+        foreach (var childKey in scoped.Steps.Keys)
+        {
+            if (!statuses.TryGetValue(prefix + childKey, out var status))
+            {
+                continue;
+            }
+
+            if (!IsTerminal(status))
+            {
+                return false;
+            }
+
+            any = true;
+        }
+
+        return any;
+    }
+
+    /// <summary>
     /// Appends the runtime keys of every direct child of iteration <paramref name="index"/> —
     /// <c>"{loop}.{index}.{child}"</c> — to <paramref name="keys"/>: the rows
     /// <see cref="IsIterationSettled"/> reads.
