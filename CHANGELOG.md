@@ -42,9 +42,10 @@ This affects every runtime, but only with a `HostOptions.ShutdownTimeout` above 
 Each attempt to start the run of a tick created a new run. On Service Bus and Hangfire there was a second attempt when starting
 the run failed half way or its worker died, and on Service Bus also when the tick could not be removed from the queue or the
 host was asked to stop just after the run had started. The run that failed half way stayed `Running`. A tick now starts its run
-under an idempotency key of its own, so it starts one run however often it is delivered. The key is visible as an
-`Idempotency-Key` header on scheduled runs, or under the name set in `IdempotencyHeaderName`; with a blank name there is no
-protection.
+under an idempotency key of its own, so it starts one run however often it is delivered. When the first attempt failed before
+the run had started a step, the run starts once the key's reservation has expired (`IdempotencyReservationTimeout`, 30 s by
+default). The key is visible as an `Idempotency-Key` header on scheduled runs, or under the name set in
+`IdempotencyHeaderName`; with a blank name there is no protection.
 
 ### Fixed — with Service Bus, the second start of a host failed
 

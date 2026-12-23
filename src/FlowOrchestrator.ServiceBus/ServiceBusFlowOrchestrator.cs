@@ -39,7 +39,7 @@ internal sealed class ServiceBusFlowOrchestrator : IServiceBusFlowRunner
             ?? throw new InvalidOperationException(
                 $"Flow {envelope.FlowId} is not registered. Cannot dispatch step '{envelope.StepKey}'.");
         var ctx = envelope.ToExecutionContext();
-        ctx.JobId = message?.MessageId;
+        ctx.JobId = message is null ? null : DelayedRedelivery.OriginalIdOf(message);
         var step = envelope.ToStepInstance();
         await _engine.RunStepAsync(ctx, flow, step, ct).ConfigureAwait(false);
     }

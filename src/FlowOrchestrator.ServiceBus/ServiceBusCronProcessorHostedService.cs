@@ -197,11 +197,21 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
         {
             await using var scope = _scopeFactory.CreateAsyncScope();
 
-            if (!recurring && envelope.RetryOfCron is not null
-                && !await IsRunStillWantedAsync(scope.ServiceProvider, envelope).ConfigureAwait(false))
+            if (!recurring && envelope.RetryOfCron is { } retriedCron)
             {
-                await args.CompleteMessageAsync(args.Message, CancellationToken.None).ConfigureAwait(false);
-                return;
+                var authority = await ResolveAuthorityAsync(scope.ServiceProvider, envelope, retriedCron).ConfigureAwait(false);
+                if (authority == ScheduleAuthority.Inactive)
+                {
+                    await HandBackAsync(args, envelope).ConfigureAwait(false);
+                    return;
+                }
+
+                if (authority is not (ScheduleAuthority.Active or ScheduleAuthority.Unknown))
+                {
+                    LogTickDropped(_logger, Sanitize(envelope.JobId), envelope.ScheduledFor, "its run was delayed, and the schedule was paused, disabled or changed since");
+                    await args.CompleteMessageAsync(args.Message, CancellationToken.None).ConfigureAwait(false);
+                    return;
+                }
             }
 
             if (recurring)
@@ -280,7 +290,7 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
     /// <param name="envelope">Its content.</param>
     private async Task HandBackAsync(ProcessMessageEventArgs args, CronEnvelope envelope)
     {
-        if (await TryBringBackLaterAsync(args, envelope, runOnly: false).ConfigureAwait(false))
+        if (await TryBringBackLaterAsync(args, envelope, runOnly: string.IsNullOrEmpty(envelope.Cron)).ConfigureAwait(false))
         {
             return;
         }
@@ -321,25 +331,6 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
         LogBroughtBackLater(_logger, Sanitize(envelope.JobId), envelope.ScheduledFor, DelayedRedelivery.DelayFor(attempt), attempt);
         await args.CompleteMessageAsync(args.Message, CancellationToken.None).ConfigureAwait(false);
         return true;
-    }
-
-    /// <summary>
-    /// Whether the run a tick could not start is still to be started: not when the schedule was paused, disabled, changed or
-    /// removed since.
-    /// </summary>
-    /// <param name="services">The message's scope.</param>
-    /// <param name="envelope">The message; its <see cref="CronEnvelope.RetryOfCron"/> names the tick's cron.</param>
-    /// <returns><see langword="true"/> to start the run.</returns>
-    private async Task<bool> IsRunStillWantedAsync(IServiceProvider services, CronEnvelope envelope)
-    {
-        var authority = await ResolveAuthorityAsync(services, envelope, envelope.RetryOfCron!).ConfigureAwait(false);
-        if (authority is ScheduleAuthority.Active or ScheduleAuthority.Unknown)
-        {
-            return true;
-        }
-
-        LogTickDropped(_logger, Sanitize(envelope.JobId), envelope.ScheduledFor, "its run was delayed, and the schedule was paused, changed or removed since");
-        return false;
     }
 
     /// <summary>

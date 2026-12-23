@@ -114,6 +114,7 @@ internal sealed partial class ServiceBusRecurringTriggerHub
         var onlyIfMissing = false;
         var startupRegistration = false;
         DateTimeOffset epoch = default;
+        DateTimeOffset? previousEpoch = null;
         lock (_startupGate)
         {
             if (_jobs.TryGetValue(jobId, out var existing))
@@ -128,7 +129,7 @@ internal sealed partial class ServiceBusRecurringTriggerHub
                     existing.LastSequenceNumber = null;
                     existing.EffectiveCron = cronExpression;
                     existing.NextExecution = nextFire;
-                    epoch = NextEpochLocked(jobId, nextFire);
+                    epoch = NextEpochLocked(jobId, nextFire, out previousEpoch);
                     seed = true;
                 }
                 else if (_startupComplete)
@@ -172,7 +173,7 @@ internal sealed partial class ServiceBusRecurringTriggerHub
         // Fire-and-forget — keeping RegisterOrUpdate synchronous matches the PeriodicTimer dispatcher's
         // signature. ScheduleNextAsync throws on failure so the self-perpetuating consumer can redeliver; for
         // the registration-time call we log and continue, since the next sync re-attempts.
-        var seeding = SeedAsync(jobId, flowId, triggerKey, cronExpression, nextFire, epoch, adoptFromInventory, startupRegistration, onlyIfMissing);
+        var seeding = SeedAsync(jobId, flowId, triggerKey, cronExpression, nextFire, epoch, previousEpoch, adoptFromInventory, startupRegistration, onlyIfMissing);
         if (startupRegistration)
         {
             lock (_startupGate)
@@ -647,13 +648,14 @@ internal sealed partial class ServiceBusRecurringTriggerHub
 
             LogChainRevived(_logger, Sanitize(jobId), nextFire);
             DateTimeOffset epoch;
+            DateTimeOffset? previousEpoch;
             lock (_startupGate)
             {
-                epoch = NextEpochLocked(jobId, nextFire);
+                epoch = NextEpochLocked(jobId, nextFire, out previousEpoch);
             }
 
             await SeedAsync(
-                jobId, state.FlowId, state.TriggerKey, cron, nextFire, epoch,
+                jobId, state.FlowId, state.TriggerKey, cron, nextFire, epoch, previousEpoch,
                 consultInventory: false, startupRegistration: false, onlyIfMissing: false).ConfigureAwait(false);
         }
     }
@@ -721,6 +723,7 @@ internal sealed partial class ServiceBusRecurringTriggerHub
     /// <param name="cron">The job's cron.</param>
     /// <param name="nextFire">The first tick's instant when a new chain is seeded.</param>
     /// <param name="epoch">The new chain's epoch; recomputed after the queue was consulted.</param>
+    /// <param name="previousEpoch">The epoch known before, restored when the tick cannot be sent.</param>
     /// <param name="consultInventory">Whether to look on the queue before seeding (a job this process did not hold).</param>
     /// <param name="startupRegistration">
     /// <see langword="true"/> to use the one peek shared by every startup registration; otherwise the queue is
@@ -737,6 +740,7 @@ internal sealed partial class ServiceBusRecurringTriggerHub
         string cron,
         DateTimeOffset nextFire,
         DateTimeOffset epoch,
+        DateTimeOffset? previousEpoch,
         bool consultInventory,
         bool startupRegistration,
         bool onlyIfMissing)
@@ -754,7 +758,7 @@ internal sealed partial class ServiceBusRecurringTriggerHub
 
                 lock (_startupGate)
                 {
-                    epoch = NextEpochLocked(jobId, nextFire);
+                    epoch = NextEpochLocked(jobId, nextFire, out previousEpoch);
                 }
             }
 
@@ -763,6 +767,7 @@ internal sealed partial class ServiceBusRecurringTriggerHub
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             LogSeedFailed(_logger, ex, Sanitize(jobId), nextFire);
+            ForgetEpoch(jobId, epoch, previousEpoch);
         }
     }
 
@@ -992,8 +997,9 @@ internal sealed partial class ServiceBusRecurringTriggerHub
     /// job at the same moment compute the same epoch and the same message id, so duplicate detection keeps one
     /// message and no replica treats the survivor as an older chain.
     /// </remarks>
-    private DateTimeOffset NextEpochLocked(string jobId, DateTimeOffset firstFire)
+    private DateTimeOffset NextEpochLocked(string jobId, DateTimeOffset firstFire, out DateTimeOffset? previous)
     {
+        previous = _latestEpoch.TryGetValue(jobId, out var known) ? known : null;
         var epoch = firstFire;
         if (_latestEpoch.TryGetValue(jobId, out var latest) && latest >= epoch)
         {
@@ -1002,6 +1008,34 @@ internal sealed partial class ServiceBusRecurringTriggerHub
 
         _latestEpoch[jobId] = epoch;
         return epoch;
+    }
+
+    /// <summary>
+    /// Takes back the epoch of a chain whose first tick could not be sent. Kept, it made this process drop the ticks of the chain
+    /// that is alive on the queue as those of an older one. When the tick did arrive and only the answer was lost, the chain
+    /// is recognised as the newer one by its first tick.
+    /// </summary>
+    /// <param name="jobId">The job.</param>
+    /// <param name="epoch">The epoch of the chain that did not start; ignored when a newer one is known by now.</param>
+    /// <param name="previous">The epoch known before.</param>
+    private void ForgetEpoch(string jobId, DateTimeOffset epoch, DateTimeOffset? previous)
+    {
+        lock (_startupGate)
+        {
+            if (!_latestEpoch.TryGetValue(jobId, out var latest) || latest != epoch)
+            {
+                return;
+            }
+
+            if (previous is { } known)
+            {
+                _latestEpoch[jobId] = known;
+            }
+            else
+            {
+                _latestEpoch.TryRemove(jobId, out _);
+            }
+        }
     }
 
     // Job ids and cron expressions can arrive from dashboard URLs and bodies; strip line breaks so they

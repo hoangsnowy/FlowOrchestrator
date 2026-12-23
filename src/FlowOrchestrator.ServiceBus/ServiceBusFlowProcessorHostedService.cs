@@ -238,6 +238,7 @@ internal sealed partial class ServiceBusFlowProcessorHostedService : IHostedServ
                 ScheduledEnqueueTime = DateTimeOffset.UtcNow + delay,
             };
             copy.ApplicationProperties[DelayedRedelivery.AttemptProperty] = attempt;
+            copy.ApplicationProperties[DelayedRedelivery.OriginalIdProperty] = DelayedRedelivery.OriginalIdOf(args.Message);
             await _sender.Value.SendMessageAsync(copy, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
