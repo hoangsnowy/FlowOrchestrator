@@ -6,6 +6,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Internal — net11.0 integration tests in CI, and the stress harness in the repository
+
+CI and the publish workflow ran the integration suites on net10.0 only; they now run on net10.0 and net11.0, and so
+does the regression suite. The multi-process stress harness that gates releases moved into `tests/stress/`. No package
+changes.
+
 ## [2.0.2] - 2026-12-23
 
 Fixes runs that stayed `Running` for ever: after a deploy that changed, removed or renamed a loop or a `WaitForSignal`

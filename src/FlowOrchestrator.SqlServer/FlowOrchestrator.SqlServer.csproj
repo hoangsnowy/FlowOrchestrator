@@ -30,6 +30,8 @@
     <InternalsVisibleTo Include="FlowOrchestrator.SqlServer.IntegrationTests" />
     <!-- The run-search harness drives the migrator's background index build and the token back-fill. -->
     <InternalsVisibleTo Include="FlowOrchestrator.SearchBench" />
+    <!-- The stress harness reads the stores directly to judge a run from outside the worker processes. -->
+    <InternalsVisibleTo Include="FlowOrchestrator.StressHarness" />
   </ItemGroup>
 
 </Project>
