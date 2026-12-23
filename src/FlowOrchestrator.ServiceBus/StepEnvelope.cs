@@ -24,7 +24,12 @@ internal sealed class StepEnvelope
     [JsonPropertyName("principalId")]
     public string? PrincipalId { get; set; }
 
-    /// <summary>Trigger payload (deserialised on the consumer side).</summary>
+    /// <summary>Trigger payload. Read from messages sent up to 2.0.2; no longer written.</summary>
+    /// <remarks>
+    /// The engine loads the payload from the store before every step, so the copy in the message was never used. It made each
+    /// message as large as the payload, and a run whose payload exceeded the broker's limit (256 KB in the Standard tier)
+    /// could not start.
+    /// </remarks>
     [JsonPropertyName("triggerData")]
     public JsonElement? TriggerData { get; set; }
 
@@ -57,8 +62,7 @@ internal sealed class StepEnvelope
     [JsonIgnore]
     public object? RawTriggerData { get; set; }
 
-    /// <summary>Builds an envelope from the live engine arguments. Trigger data is reduced to a
-    /// JSON tree so the body remains polymorphism-safe across worker processes.</summary>
+    /// <summary>Builds an envelope from the live engine arguments, without the trigger payload (see <see cref="TriggerData"/>).</summary>
     public static StepEnvelope From(IExecutionContext ctx, Guid flowId, IStepInstance step)
     {
         var inputs = new Dictionary<string, JsonElement>(step.Inputs.Count, StringComparer.Ordinal);
@@ -74,7 +78,6 @@ internal sealed class StepEnvelope
             FlowId = flowId,
             RunId = ctx.RunId,
             PrincipalId = ctx.PrincipalId,
-            TriggerData = ctx.TriggerData is null ? null : JsonSerializer.SerializeToElement(ctx.TriggerData),
             TriggerHeaders = ctx.TriggerHeaders is null
                 ? null
                 : new Dictionary<string, string>(ctx.TriggerHeaders, StringComparer.OrdinalIgnoreCase),

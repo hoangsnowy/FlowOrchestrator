@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Azure.Messaging.ServiceBus;
 using Cronos;
@@ -27,7 +29,11 @@ namespace FlowOrchestrator.ServiceBus;
 /// alive per job:
 /// </para>
 /// <list type="bullet">
-///   <item>Re-registering a job with the cron it already runs on schedules nothing — its chain is alive.</item>
+///   <item>Re-registering a job with the cron it already runs on looks for its tick on the queue and schedules one only
+///         when there is none. The registration alone does not prove that the chain is alive: its first tick may not have
+///         been sent, or another replica may have replaced the chain and this one is asked to change it back.</item>
+///   <item><see cref="ReviveLostChainsAsync"/>, which the consumer calls once a minute, does the same for every job. Whatever
+///         ended a chain, the schedule fires again a few minutes later instead of after the next restart.</item>
 ///   <item>Registering a different cron cancels the pending tick this process knows about and seeds a new
 ///         chain with a higher epoch; the consumer drops any tick of an older chain it still receives
 ///         (<see cref="ObserveTick"/>), and a replica that receives a tick of a NEWER chain than it knows
@@ -74,7 +80,7 @@ internal sealed partial class ServiceBusRecurringTriggerHub
     // (CompleteStartupAsync) — afterwards the snapshot is stale, because the consumer completes ticks.
     private readonly Lock _startupGate = new();
     private readonly List<Task> _startupSeeds = new();
-    private Task<Dictionary<string, List<PendingTick>>>? _inventory;
+    private Task<Inventory>? _inventory;
     private bool _startupComplete;
 
     /// <summary>Initialises the hub.</summary>
@@ -105,6 +111,7 @@ internal sealed partial class ServiceBusRecurringTriggerHub
         long? supersededSequence = null;
         var seed = false;
         var adoptFromInventory = false;
+        var onlyIfMissing = false;
         var startupRegistration = false;
         DateTimeOffset epoch = default;
         lock (_startupGate)
@@ -123,6 +130,12 @@ internal sealed partial class ServiceBusRecurringTriggerHub
                     existing.NextExecution = nextFire;
                     epoch = NextEpochLocked(jobId, nextFire);
                     seed = true;
+                }
+                else if (_startupComplete)
+                {
+                    seed = true;
+                    adoptFromInventory = true;
+                    onlyIfMissing = true;
                 }
             }
             else
@@ -151,8 +164,7 @@ internal sealed partial class ServiceBusRecurringTriggerHub
 
         if (!seed)
         {
-            // Same job, same cron: its chain is alive. Re-seeding here would add a second tick for the same
-            // instant, which duplicate detection only absorbs within its window.
+            // Same job, same cron, while the host starts: the first registration is already looking for its chain.
             LogRegistrationUnchanged(_logger, Sanitize(jobId));
             return;
         }
@@ -160,7 +172,7 @@ internal sealed partial class ServiceBusRecurringTriggerHub
         // Fire-and-forget — keeping RegisterOrUpdate synchronous matches the PeriodicTimer dispatcher's
         // signature. ScheduleNextAsync throws on failure so the self-perpetuating consumer can redeliver; for
         // the registration-time call we log and continue, since the next sync re-attempts.
-        var seeding = SeedAsync(jobId, flowId, triggerKey, cronExpression, nextFire, epoch, adoptFromInventory, startupRegistration);
+        var seeding = SeedAsync(jobId, flowId, triggerKey, cronExpression, nextFire, epoch, adoptFromInventory, startupRegistration, onlyIfMissing);
         if (startupRegistration)
         {
             lock (_startupGate)
@@ -360,7 +372,8 @@ internal sealed partial class ServiceBusRecurringTriggerHub
                 }
             }
 
-            if (!_latestEpoch.TryGetValue(envelope.JobId, out latest) || envelope.ChainEpoch > latest)
+            var newerChain = !_latestEpoch.TryGetValue(envelope.JobId, out latest) || envelope.ChainEpoch > latest;
+            if (newerChain)
             {
                 // A newer chain than this process knows — started by another replica (a dashboard edit there)
                 // or by a newer deployment. Follow it: later ticks of the older chain are dropped here too.
@@ -374,10 +387,13 @@ internal sealed partial class ServiceBusRecurringTriggerHub
 
             if (state.LastFiredFor is { } fired && fired >= envelope.ScheduledFor)
             {
-                return TickVerdict.Duplicate;
+                // The older chain fired this instant already. Dropping the tick would end the newer chain, and the older one
+                // is dropped from now on: the job would be left without any.
+                return newerChain ? TickVerdict.CurrentMuted : TickVerdict.Duplicate;
             }
 
-            return TickVerdict.Current;
+            // Whether the job is paused could not be read: it is as far as this process knows.
+            return paused is null && state.Paused ? TickVerdict.CurrentMuted : TickVerdict.Current;
         }
     }
 
@@ -511,9 +527,7 @@ internal sealed partial class ServiceBusRecurringTriggerHub
             // the same instant as the replaced chain's pending tick (a cron change to "*/2" while "* * * * *"
             // has 12:20 scheduled) got the same id, the broker discarded it as a duplicate, and once the old
             // tick was cancelled or dropped the job had no chain left. One-off fires keep the plain form.
-            MessageId = string.IsNullOrEmpty(cron)
-                ? $"{flowId}:{triggerKey}:{fireAt.UtcDateTime:O}"
-                : $"{flowId}:{triggerKey}:{fireAt.UtcDateTime:O}:{chainEpoch.UtcTicks}",
+            MessageId = FitMessageId(flowId, string.IsNullOrEmpty(cron) ? envelope.TickId : $"{envelope.TickId}:{chainEpoch.UtcTicks}"),
             ContentType = "application/json",
             Subject = jobId,
         };
@@ -527,6 +541,121 @@ internal sealed partial class ServiceBusRecurringTriggerHub
         }
 
         return msg;
+    }
+
+    /// <summary>
+    /// Returns <paramref name="id"/>, or a digest of it when it is longer than the 128 characters Service Bus allows. A
+    /// trigger key of more than 43 characters makes it so, and the tick could not be scheduled at all.
+    /// </summary>
+    /// <param name="flowId">The flow, kept readable in front of the digest.</param>
+    /// <param name="id">The full id; equal ids give equal results.</param>
+    /// <returns>An id the broker accepts.</returns>
+    private static string FitMessageId(Guid flowId, string id)
+        => id.Length <= ServiceBusStepDispatcher.MaxMessageIdLength
+            ? id
+            : $"{flowId}:{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(id)))}";
+
+    /// <summary>
+    /// Schedules <paramref name="message"/>, which could not be handled, for later; see <see cref="DelayedRedelivery"/>.
+    /// </summary>
+    /// <param name="message">The message to bring back.</param>
+    /// <param name="envelope">Its content.</param>
+    /// <param name="attempt">The 1-based number of the delayed copy.</param>
+    /// <param name="runOnly">
+    /// <see langword="true"/> when the tick has scheduled its successor and only its run is missing; <see langword="false"/>
+    /// to bring the whole tick back.
+    /// </param>
+    /// <returns>A task that completes once the copy is scheduled; it fails when it could not be.</returns>
+    /// <remarks>
+    /// The copy keeps <see cref="CronEnvelope.TickId"/>, so it cannot start a second run. Its message id is deterministic: when
+    /// the original could not be completed afterwards and is handled again, the broker discards the second copy.
+    /// </remarks>
+    internal Task BringBackLaterAsync(ServiceBusReceivedMessage message, CronEnvelope envelope, int attempt, bool runOnly)
+    {
+        var copy = new ServiceBusMessage(message)
+        {
+            MessageId = FitMessageId(envelope.FlowId, $"{envelope.TickId}:{envelope.ChainEpoch.UtcTicks}:{(runOnly ? "run" : "tick")}:{attempt}"),
+        };
+        if (runOnly && !string.IsNullOrEmpty(envelope.Cron))
+        {
+            copy.Body = BinaryData.FromBytes(JsonSerializer.SerializeToUtf8Bytes(new CronEnvelope
+            {
+                FlowId = envelope.FlowId,
+                TriggerKey = envelope.TriggerKey,
+                Cron = string.Empty,
+                RetryOfCron = envelope.Cron,
+                ScheduledFor = envelope.ScheduledFor,
+                JobId = envelope.JobId,
+                ChainEpoch = envelope.ChainEpoch,
+            }));
+        }
+
+        copy.ApplicationProperties[DelayedRedelivery.AttemptProperty] = attempt;
+        return _sender.Value.ScheduleMessageAsync(copy, _timeProvider.GetUtcNow() + DelayedRedelivery.DelayFor(attempt), CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Looks on the cron queue for the tick of every job this process holds and starts a new chain for a job that has none.
+    /// </summary>
+    /// <returns>A task that completes once every job was checked; it does not fail.</returns>
+    /// <remarks>
+    /// <para>
+    /// A schedule is one message that schedules its successor, so whatever loses that message ends the schedule for good, and
+    /// nothing shows it: the dashboard still lists the job with a next execution. This is the safety net under all of those.
+    /// </para>
+    /// <para>
+    /// A tick is on the queue at every moment of a live chain, also while a replica is firing it, because the successor is
+    /// scheduled before the tick is completed. A changed schedule has a short gap between the cancelled tick and the new one,
+    /// so a job counts as lost only when two checks in a row find nothing. A queue that could not be read to its end proves
+    /// nothing and is ignored. Replicas that revive the same job at the same time converge on the newest chain, as after a
+    /// cron change. One peek per 250 messages on the queue, usually one per check.
+    /// </para>
+    /// </remarks>
+    internal async Task ReviveLostChainsAsync()
+    {
+        if (_jobs.IsEmpty)
+        {
+            return;
+        }
+
+        var inventory = await LoadInventoryAsync().ConfigureAwait(false);
+        if (!inventory.Complete)
+        {
+            return;
+        }
+
+        foreach (var (jobId, state) in _jobs)
+        {
+            if (inventory.Ticks.ContainsKey(jobId))
+            {
+                state.ChecksWithoutTick = 0;
+                continue;
+            }
+
+            if (++state.ChecksWithoutTick < 2)
+            {
+                continue;
+            }
+
+            state.ChecksWithoutTick = 0;
+            var cron = state.EffectiveCron;
+            var nextFire = ComputeNext(cron, _timeProvider.GetUtcNow());
+            if (nextFire == DateTimeOffset.MaxValue)
+            {
+                continue;  // the cron has no further occurrence
+            }
+
+            LogChainRevived(_logger, Sanitize(jobId), nextFire);
+            DateTimeOffset epoch;
+            lock (_startupGate)
+            {
+                epoch = NextEpochLocked(jobId, nextFire);
+            }
+
+            await SeedAsync(
+                jobId, state.FlowId, state.TriggerKey, cron, nextFire, epoch,
+                consultInventory: false, startupRegistration: false, onlyIfMissing: false).ConfigureAwait(false);
+        }
     }
 
     /// <summary>Computes the next occurrence of <paramref name="cron"/> after <paramref name="baseUtc"/>.</summary>
@@ -597,6 +726,10 @@ internal sealed partial class ServiceBusRecurringTriggerHub
     /// <see langword="true"/> to use the one peek shared by every startup registration; otherwise the queue is
     /// peeked afresh, because the consumer has been completing ticks since that snapshot.
     /// </param>
+    /// <param name="onlyIfMissing">
+    /// <see langword="true"/> for a job this process holds on the same cron: a queue that could not be read to its end then
+    /// counts as holding its tick, so a failed peek does not replace a chain that is alive.
+    /// </param>
     private async Task SeedAsync(
         string jobId,
         Guid flowId,
@@ -605,14 +738,16 @@ internal sealed partial class ServiceBusRecurringTriggerHub
         DateTimeOffset nextFire,
         DateTimeOffset epoch,
         bool consultInventory,
-        bool startupRegistration)
+        bool startupRegistration,
+        bool onlyIfMissing)
     {
         try
         {
             if (consultInventory)
             {
-                var inventory = startupRegistration ? GetInventoryAsync() : LoadInventoryAsync();
-                if (await TryAdoptSurvivingTickAsync(jobId, cron, inventory).ConfigureAwait(false))
+                var inventory = await (startupRegistration ? GetInventoryAsync() : LoadInventoryAsync()).ConfigureAwait(false);
+                if (await TryAdoptSurvivingTickAsync(jobId, cron, inventory.Ticks).ConfigureAwait(false)
+                    || (onlyIfMissing && !inventory.Complete))
                 {
                     return;
                 }
@@ -633,12 +768,16 @@ internal sealed partial class ServiceBusRecurringTriggerHub
 
     /// <summary>
     /// Adopts a tick of <paramref name="jobId"/>'s chain that survived the previous process, cancelling any of its
-    /// ticks scheduled under a different cron.
+    /// ticks that belong to another chain.
     /// </summary>
     /// <returns><see langword="true"/> when a surviving tick on <paramref name="cron"/> was adopted.</returns>
-    private async Task<bool> TryAdoptSurvivingTickAsync(string jobId, string cron, Task<Dictionary<string, List<PendingTick>>> inventorySource)
+    /// <remarks>
+    /// Every tick of the adopted chain is kept. A replica that is firing the chain's tick at this moment, or died doing so, has
+    /// already scheduled its successor: both are on the queue, and cancelling the successor ended the chain as soon as the tick
+    /// was completed. The latest one is adopted, so the job's next execution is right and a later cron change can cancel it.
+    /// </remarks>
+    private async Task<bool> TryAdoptSurvivingTickAsync(string jobId, string cron, Dictionary<string, List<PendingTick>> inventory)
     {
-        var inventory = await inventorySource.ConfigureAwait(false);
         List<PendingTick>? ticks;
         lock (_startupGate)
         {
@@ -648,8 +787,8 @@ internal sealed partial class ServiceBusRecurringTriggerHub
             }
         }
 
-        // The chain to keep: the newest one still on the job's cron. Every other tick belongs to a replaced
-        // schedule (cron changed while the host was down) or is a surplus copy.
+        // The chain to keep: the newest one still on the job's cron. Every tick of another chain belongs to a replaced
+        // schedule (cron changed while the host was down).
         PendingTick? adopted = null;
         var newestEpoch = DateTimeOffset.MinValue;
         foreach (var tick in ticks)
@@ -660,7 +799,9 @@ internal sealed partial class ServiceBusRecurringTriggerHub
             }
 
             if (string.Equals(tick.Cron, cron, StringComparison.Ordinal)
-                && (adopted is not { } best || tick.ChainEpoch > best.ChainEpoch))
+                && (adopted is not { } best
+                    || tick.ChainEpoch > best.ChainEpoch
+                    || (tick.ChainEpoch == best.ChainEpoch && tick.ScheduledFor > best.ScheduledFor)))
             {
                 adopted = tick;
             }
@@ -686,8 +827,8 @@ internal sealed partial class ServiceBusRecurringTriggerHub
 
         // Only a still-scheduled message can be cancelled; an active one is dropped by the consumer.
         // Startup-only (once per job, at its first registration), so the filter reads clearer as a Where.
-        var keepSequence = adopted?.SequenceNumber;
-        foreach (var tick in ticks.Where(t => t.IsScheduled && t.SequenceNumber != keepSequence))
+        // A second copy of the adopted tick itself is surplus: the instant would fire once more or be dropped, never both.
+        foreach (var tick in ticks.Where(t => t.IsScheduled && !(adopted is { } keep && keep.Keeps(t))))
         {
             await TryCancelScheduledAsync(tick.SequenceNumber).ConfigureAwait(false);
         }
@@ -707,7 +848,7 @@ internal sealed partial class ServiceBusRecurringTriggerHub
         return true;
     }
 
-    private Task<Dictionary<string, List<PendingTick>>> GetInventoryAsync()
+    private Task<Inventory> GetInventoryAsync()
     {
         lock (_startupGate)
         {
@@ -724,8 +865,9 @@ internal sealed partial class ServiceBusRecurringTriggerHub
     /// was read so far: a tick the peek missed is seeded again, and the consumer drops the second copy of a
     /// tick that has already fired.
     /// </remarks>
-    private async Task<Dictionary<string, List<PendingTick>>> LoadInventoryAsync()
+    private async Task<Inventory> LoadInventoryAsync()
     {
+        var complete = false;
         var inventory = new Dictionary<string, List<PendingTick>>(StringComparer.Ordinal);
         ServiceBusReceiver? receiver = null;
         try
@@ -733,7 +875,7 @@ internal sealed partial class ServiceBusRecurringTriggerHub
             receiver = _client.CreateReceiver(_options.CronQueueName);
             if (receiver is null)
             {
-                return inventory;
+                return new Inventory(inventory, Complete: false);
             }
 
             using var timeout = new CancellationTokenSource(InventoryTimeout);
@@ -744,6 +886,7 @@ internal sealed partial class ServiceBusRecurringTriggerHub
                 var page = await receiver.PeekMessagesAsync(PeekPageSize, from, timeout.Token).ConfigureAwait(false);
                 if (page is null || page.Count == 0)
                 {
+                    complete = true;
                     break;
                 }
 
@@ -769,7 +912,7 @@ internal sealed partial class ServiceBusRecurringTriggerHub
             }
         }
 
-        return inventory;
+        return new Inventory(inventory, complete);
     }
 
     private static void AddToInventory(Dictionary<string, List<PendingTick>> inventory, ServiceBusReceivedMessage message)
@@ -892,19 +1035,41 @@ internal sealed partial class ServiceBusRecurringTriggerHub
     [LoggerMessage(EventId = 3148, Level = LogLevel.Debug, Message = "Could not cancel scheduled message {Seq} (already delivered or queue gone).")]
     private static partial void LogCancelFailed(ILogger logger, Exception ex, long seq);
 
+    [LoggerMessage(EventId = 3149, Level = LogLevel.Warning, Message = "Recurring job {JobId} had no tick left on the cron queue; scheduled a new one for {FireAt:O}. Runs that were due in the meantime were not started.")]
+    private static partial void LogChainRevived(ILogger logger, string jobId, DateTimeOffset fireAt);
+
+    /// <summary>The recurring ticks found on the cron queue.</summary>
+    /// <param name="Ticks">The ticks by job id.</param>
+    /// <param name="Complete">Whether the queue was read to its end; if not, a job without a tick here may still have one.</param>
+    private readonly record struct Inventory(Dictionary<string, List<PendingTick>> Ticks, bool Complete);
+
     /// <summary>A recurring tick found on the cron queue by the startup peek.</summary>
     /// <param name="Cron">The cron its chain was scheduled with.</param>
     /// <param name="ScheduledFor">The instant it fires.</param>
     /// <param name="ChainEpoch">The epoch of the chain it belongs to.</param>
     /// <param name="SequenceNumber">Its broker sequence number (cancellation handle while still scheduled).</param>
     /// <param name="IsScheduled">Whether it is still scheduled (cancellable) rather than already due.</param>
-    private readonly record struct PendingTick(string Cron, DateTimeOffset ScheduledFor, DateTimeOffset ChainEpoch, long SequenceNumber, bool IsScheduled);
+    private readonly record struct PendingTick(string Cron, DateTimeOffset ScheduledFor, DateTimeOffset ChainEpoch, long SequenceNumber, bool IsScheduled)
+    {
+        /// <summary>Whether <paramref name="other"/> stays on the queue when this tick is adopted: it is this tick, or another instant of its chain.</summary>
+        /// <param name="other">Another tick of the same job.</param>
+        /// <returns><see langword="true"/> to leave it alone.</returns>
+        public bool Keeps(PendingTick other)
+            => other.SequenceNumber == SequenceNumber
+                || (other.ChainEpoch == ChainEpoch && other.ScheduledFor != ScheduledFor && string.Equals(other.Cron, Cron, StringComparison.Ordinal));
+    }
 
     /// <summary>What the cron consumer must do with a recurring tick (<see cref="ObserveTick"/>).</summary>
     internal enum TickVerdict
     {
         /// <summary>The tick belongs to the job's current chain and has not fired yet: fire it and perpetuate.</summary>
         Current,
+
+        /// <summary>
+        /// The tick belongs to the job's current chain but starts no run: its instant was fired by the chain it replaces, or
+        /// the job is paused. Perpetuate only.
+        /// </summary>
+        CurrentMuted,
 
         /// <summary>The job is not registered in this process (paused, disabled or removed): drop the tick.</summary>
         NotRegistered,
@@ -928,5 +1093,6 @@ internal sealed partial class ServiceBusRecurringTriggerHub
         public bool Paused;
         public long? LastSequenceNumber;
         public DateTimeOffset? LastFiredFor;
+        public int ChecksWithoutTick;
     }
 }

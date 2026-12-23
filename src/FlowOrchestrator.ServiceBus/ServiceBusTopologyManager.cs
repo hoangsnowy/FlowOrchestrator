@@ -1,4 +1,4 @@
-using Azure;
+using Azure.Messaging.ServiceBus;
 using Azure.Messaging.ServiceBus.Administration;
 using Microsoft.Extensions.Logging;
 
@@ -9,7 +9,9 @@ namespace FlowOrchestrator.ServiceBus;
 /// topic, cron queue, and per-flow subscriptions used by the Service Bus runtime.
 /// </summary>
 /// <remarks>
-/// Calls are no-ops when the entity already exists. When
+/// Calls are no-ops when the entity already exists. The administration client reports that as a
+/// <see cref="ServiceBusException"/> with a <see cref="ServiceBusException.Reason"/>, never as a bare
+/// <c>RequestFailedException</c>. When
 /// <see cref="ServiceBusRuntimeOptions.AutoCreateTopology"/> is <see langword="false"/>,
 /// the orchestrator skips this manager entirely — the topology is then expected to come
 /// from infrastructure-as-code and the connection string need not carry Manage rights.
@@ -43,7 +45,7 @@ internal class ServiceBusTopologyManager
             }, ct).ConfigureAwait(false);
             _logger.LogInformation("Created Service Bus topic '{Topic}'.", _options.StepTopicName);
         }
-        catch (RequestFailedException ex) when (ex.Status == 409)
+        catch (ServiceBusException ex) when (ex.Reason == ServiceBusFailureReason.MessagingEntityAlreadyExists)
         {
             // Already exists — fine.
         }
@@ -62,7 +64,7 @@ internal class ServiceBusTopologyManager
             }, ct).ConfigureAwait(false);
             _logger.LogInformation("Created Service Bus queue '{Queue}'.", _options.CronQueueName);
         }
-        catch (RequestFailedException ex) when (ex.Status == 409)
+        catch (ServiceBusException ex) when (ex.Reason == ServiceBusFailureReason.MessagingEntityAlreadyExists)
         {
             // Already exists — fine.
         }
@@ -85,7 +87,7 @@ internal class ServiceBusTopologyManager
                 "Created subscription '{Subscription}' for flow {FlowId}.",
                 subscriptionName, flowId);
         }
-        catch (RequestFailedException ex) when (ex.Status == 409)
+        catch (ServiceBusException ex) when (ex.Reason == ServiceBusFailureReason.MessagingEntityAlreadyExists)
         {
             // Already exists — fine.
         }
@@ -99,7 +101,7 @@ internal class ServiceBusTopologyManager
             await _admin.DeleteSubscriptionAsync(_options.StepTopicName, SubscriptionName(flowId), ct)
                         .ConfigureAwait(false);
         }
-        catch (RequestFailedException ex) when (ex.Status == 404)
+        catch (ServiceBusException ex) when (ex.Reason == ServiceBusFailureReason.MessagingEntityNotFound)
         {
             // Already gone — fine.
         }

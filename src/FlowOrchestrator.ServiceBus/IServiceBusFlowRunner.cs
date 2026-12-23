@@ -17,10 +17,13 @@ internal interface IServiceBusFlowRunner
     /// <param name="ct">Cancellation token.</param>
     ValueTask RunStepAsync(StepEnvelope envelope, ServiceBusReceivedMessage message, CancellationToken ct);
 
-    /// <summary>Fires a cron-scheduled trigger.</summary>
+    /// <summary>Starts the run of a cron tick, unless the tick has started one already.</summary>
     /// <param name="flowId">The flow whose schedule fired.</param>
     /// <param name="triggerKey">Manifest trigger key.</param>
-    /// <param name="messageId">Service Bus message id used for job correlation.</param>
+    /// <param name="tickId">
+    /// Identifies the tick, the same on every delivery of it (<see cref="CronEnvelope.TickId"/>): the run's job id and its
+    /// idempotency key.
+    /// </param>
     /// <param name="ct">Cancellation token.</param>
-    ValueTask TriggerByScheduleAsync(Guid flowId, string triggerKey, string messageId, CancellationToken ct);
+    ValueTask TriggerByScheduleAsync(Guid flowId, string triggerKey, string tickId, CancellationToken ct);
 }

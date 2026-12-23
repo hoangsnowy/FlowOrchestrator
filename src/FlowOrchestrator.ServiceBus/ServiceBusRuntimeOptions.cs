@@ -48,5 +48,9 @@ public sealed class ServiceBusRuntimeOptions
     /// <summary>
     /// Maximum delivery attempts before a message is dead-lettered. Default 10.
     /// </summary>
+    /// <remarks>
+    /// Counts the deliveries of one message. A message that cannot be handled because the store or the broker is unavailable is
+    /// replaced by a delayed copy after its third delivery, for about two hours, before it is left to be dead-lettered.
+    /// </remarks>
     public int MaxDeliveryCount { get; set; } = 10;
 }

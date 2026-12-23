@@ -89,7 +89,7 @@ public sealed class ServiceBusGracefulStopTests
         var sut = await StartAsync(flows: 2);
         using var shutdown = new CancellationTokenSource();
         var busy = _processors.Values.First();
-        busy.OnStop = token => Task.Delay(System.Threading.Timeout.Infinite, token);
+        busy.OnStop = _ => new TaskCompletionSource().Task;  // the SDK's wait for a running step ignores the token
 
         // Act
         var stop = sut.StopAsync(shutdown.Token);

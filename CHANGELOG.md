@@ -6,18 +6,81 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
-### Fixed — a Service Bus host that stopped while it was busy could run a cron tick twice and overrun its shutdown timeout
+This release is about failures: what happens to runs and schedules when the store or the broker is unavailable for a moment,
+when a host stops, and when replicas of two versions run side by side. The first three entries affect every runtime. No public
+API change and no schema change.
 
-Three defects in how the Service Bus runtime shuts down. Hangfire and the in-process runtime are not affected.
+### Fixed — a store or broker failure right after a step left the run Running for ever
 
-- **A cron tick could start two runs.** When the host was asked to stop just after a tick had started its run, the tick was
-  not removed from the queue, and its redelivery started another run. The same mistake left the message of every step
-  that finished during the shutdown on its subscription; those were delivered again after the restart and discarded.
+A step's outcome is recorded first, and the run is continued from it afterwards. When the second part failed, for example
+because the database was failing over or the queue was throttled, the runtime delivered the step's message again. The engine
+saw that the step was over and discarded the message, so nothing continued the run until a host restarted. Hangfire and Service
+Bus runs were affected on every store. The repeated delivery now does what the first one could not: it dispatches the next
+steps, completes the fan-out of a `ForEach`, and records the skips that were due.
+
+- A step that returned `DelayNextStep` starts its dependents without the delay in this case, because the delay is not stored.
+- A step whose dispatch or execution was interrupted by a failure, and which a deploy then removed from the flow, also kept its
+  run open until the next restart. It is now recorded `Skipped`, like any other removed step.
+
+### Fixed — a step could run a second time on another instance while its host was stopping
+
+A running step holds a lease that its host renews. On shutdown the renewal stopped at once, while the runtime was still
+waiting for the step. A step that ran for longer than `StepLeaseDuration` (60 s by default) after the stop request lost its
+lease, and another instance started it again next to the first. Leases are now renewed until every hosted service has stopped.
+It takes a `HostOptions.ShutdownTimeout` above the lease duration to be affected.
+
+### Fixed — with Service Bus, the second start of a host failed
+
+With `AutoCreateTopology` on, which is the default, the runtime creates its topic, queue and subscriptions at startup and
+ignores those that exist. It looked for the wrong exception type, so a host started once against a new namespace and failed on
+every start after that. Hosts with `AutoCreateTopology = false` were not affected, and neither is the emulator.
+
+### Fixed — with Service Bus, a store outage of a few seconds lost steps and scheduled runs
+
+Service Bus delivers a message that could not be handled again immediately, so ten deliveries were used up in moments and the
+message was dead-lettered. The step never ran and its run stayed `Running`; a scheduled run was not started at all. After three
+failed deliveries the runtime now brings a message back later: after 15 seconds at first, then less often, up to every
+5 minutes for about two hours (Warnings 3158 and 3170). After that it is dead-lettered as before.
+
+### Fixed — with Service Bus, one cron tick could start several runs
+
+Each delivery of a tick started a new run: when the tick could not be removed from the queue, when the host was asked to stop
+just after the run had started, and when starting the run failed half way. A tick now starts its run under an idempotency key of
+its own, so it starts one run however often it is delivered. The key is visible as an `Idempotency-Key` header on those runs, or
+under the name set in `IdempotencyHeaderName`; with a blank name there is no protection.
+
+### Fixed — with Service Bus, a cron schedule could stop firing for good
+
+A schedule is one message on the cron queue that schedules the next. It was lost, and the dashboard went on listing the job
+with a next execution, when:
+
+- a replica started or restarted while another one was starting the run of a tick;
+- during a rolling deploy, a replica of the old version received the first tick of a new flow or a new cron trigger;
+- the cron was changed on one replica and changed back on another;
+- the first ticks of the old and the new schedule fell on the same minute, with `PersistOverrides` off;
+- the first tick could not be sent, at startup or after a change;
+- the id of the message was longer than Service Bus allows, which a trigger key of more than 43 characters caused.
+
+Each of these is fixed. In addition, every replica now checks once a minute that each of its schedules has a message on the
+queue, and starts the schedule again when it finds none twice in a row (Warning 3149). The check is off when `PersistOverrides`
+is off. A paused schedule also no longer fires when its state cannot be read once.
+
+### Fixed — with Service Bus, a trigger payload above the broker's message limit could not start a run
+
+Every step message carried a copy of the payload, which the engine does not use: it reads the payload from the store. A payload
+above 256 KB, the limit of the Standard tier, failed to start a run, and smaller ones made every message larger than needed.
+The messages no longer contain it. Replicas from 2.0.0 on read both forms.
+
+### Fixed — a Service Bus host that stopped while it was busy could overrun its shutdown timeout
+
 - **The flows stopped one after another.** Each waited for its own running steps, while the flows after it went on starting
   new ones. With 12 flows and steps of up to 6 s, a stop took 13.4 s and started 136 more steps; it now takes 5.3 s and
-  starts none. With more flows or longer steps the old behaviour ran past `HostOptions.ShutdownTimeout` (30 s by default).
-- **Running out of time was silent.** Steps that are still running when the timeout ends are cut off and run again once
-  their lease expires. The host now logs that as Warning 3156, and a flow that fails to stop as Warning 3157.
+  starts none.
+- **The timeout did not end the wait.** A step that ran for longer than `HostOptions.ShutdownTimeout` (30 s by default) held
+  the process up until it was over. The host now stops waiting when the timeout ends, logs Warning 3156, and the step runs
+  again on another instance once its lease expires. A flow that fails to stop is logged as Warning 3157.
+- **Finished steps were delivered again.** The message of a step that finished during the shutdown stayed on its
+  subscription. The redelivery was discarded, but it is no longer needed.
 
 ### Internal — net11.0 integration tests in CI, and the stress harness in the repository
 

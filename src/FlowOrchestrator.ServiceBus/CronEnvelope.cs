@@ -39,4 +39,23 @@ internal sealed class CronEnvelope
     /// </remarks>
     [JsonPropertyName("chainEpoch")]
     public DateTimeOffset ChainEpoch { get; set; }
+
+    /// <summary>
+    /// The cron of the recurring tick whose run this message starts late, after the tick itself could not start it; otherwise
+    /// <see langword="null"/>.
+    /// </summary>
+    /// <remarks>
+    /// Such a message has an empty <see cref="Cron"/>, because the tick already scheduled its successor. This field tells the
+    /// consumer to look at the schedule again first: it may have been paused or changed in the meantime.
+    /// </remarks>
+    [JsonPropertyName("retryOfCron")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RetryOfCron { get; set; }
+
+    /// <summary>
+    /// Identifies what this message stands for, one instant of one schedule, whatever message or chain delivers it. A run is
+    /// started once per value.
+    /// </summary>
+    [JsonIgnore]
+    public string TickId => $"{FlowId}:{TriggerKey}:{ScheduledFor.UtcDateTime:O}";
 }
