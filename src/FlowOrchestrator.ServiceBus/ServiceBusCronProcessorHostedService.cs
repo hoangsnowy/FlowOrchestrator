@@ -131,6 +131,8 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
         await started.Task.ConfigureAwait(false);
     }
 
+    // CancellationToken.None throughout: args.CancellationToken is cancelled as soon as the processor is asked to stop, and a
+    // tick that has started its run must still be completed, or it is delivered again after the restart.
     private async Task OnMessageAsync(ProcessMessageEventArgs args)
     {
         CronEnvelope? envelope;
@@ -141,13 +143,13 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             LogDeserialisationFailed(_logger, ex, args.Message.MessageId);
-            await args.DeadLetterMessageAsync(args.Message, "deserialisation-failed", ex.Message, args.CancellationToken).ConfigureAwait(false);
+            await args.DeadLetterMessageAsync(args.Message, "deserialisation-failed", ex.Message, CancellationToken.None).ConfigureAwait(false);
             return;
         }
 
         if (envelope is null)
         {
-            await args.DeadLetterMessageAsync(args.Message, "null-envelope", null, args.CancellationToken).ConfigureAwait(false);
+            await args.DeadLetterMessageAsync(args.Message, "null-envelope", null, CancellationToken.None).ConfigureAwait(false);
             return;
         }
 
@@ -163,7 +165,7 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
                 {
                     // Completing without a successor ends this chain; the job's current chain (if any) is a
                     // different message stream.
-                    await args.CompleteMessageAsync(args.Message, args.CancellationToken).ConfigureAwait(false);
+                    await args.CompleteMessageAsync(args.Message, CancellationToken.None).ConfigureAwait(false);
                     return;
                 }
 
@@ -187,30 +189,30 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
                     nextFire = ServiceBusRecurringTriggerHub.ComputeNext(envelope.Cron, _timeProvider.GetUtcNow());
                 }
                 await _hub.ScheduleNextAsync(
-                        envelope.JobId, envelope.FlowId, envelope.TriggerKey, envelope.Cron, nextFire, envelope.ChainEpoch, args.CancellationToken)
+                        envelope.JobId, envelope.FlowId, envelope.TriggerKey, envelope.Cron, nextFire, envelope.ChainEpoch, CancellationToken.None)
                     .ConfigureAwait(false);
 
                 if (action == TickAction.Perpetuate)
                 {
                     // Muted (paused / disabled): the successor is scheduled, no run is started.
                     LogTickMuted(_logger, Sanitize(envelope.JobId), envelope.ScheduledFor);
-                    await args.CompleteMessageAsync(args.Message, args.CancellationToken).ConfigureAwait(false);
+                    await args.CompleteMessageAsync(args.Message, CancellationToken.None).ConfigureAwait(false);
                     return;
                 }
             }
 
             var runner = scope.ServiceProvider.GetRequiredService<IServiceBusFlowRunner>();
-            await runner.TriggerByScheduleAsync(envelope.FlowId, envelope.TriggerKey, args.Message.MessageId, args.CancellationToken)
+            await runner.TriggerByScheduleAsync(envelope.FlowId, envelope.TriggerKey, args.Message.MessageId, CancellationToken.None)
                         .ConfigureAwait(false);
             _hub.NoteFireResult(envelope.JobId, "Succeeded", _timeProvider.GetUtcNow(), recurring ? envelope.ScheduledFor : null);
-            await args.CompleteMessageAsync(args.Message, args.CancellationToken).ConfigureAwait(false);
+            await args.CompleteMessageAsync(args.Message, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _hub.NoteFireResult(envelope.JobId, "Failed", _timeProvider.GetUtcNow());
             LogFireFailed(_logger, ex, Sanitize(envelope.JobId), envelope.FlowId, Sanitize(envelope.TriggerKey));
             // Abandon — let SB redeliver up to MaxDeliveryCount, after which it dead-letters.
-            await args.AbandonMessageAsync(args.Message, propertiesToModify: null, args.CancellationToken).ConfigureAwait(false);
+            await args.AbandonMessageAsync(args.Message, propertiesToModify: null, CancellationToken.None).ConfigureAwait(false);
         }
     }
 

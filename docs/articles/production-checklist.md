@@ -117,6 +117,19 @@ horizontal scale safe.
 > disabled flow from a started one. If you alert on non-2xx trigger responses, expect `409`s where
 > you previously saw silent successes — that is the bug being fixed, not a new failure.
 
+### Shutdown timeout
+
+On a graceful stop the Service Bus and in-process runtimes take no new step and wait for the ones that are running, for as
+long as `HostOptions.ShutdownTimeout` allows (30 s by default). A step that takes longer is cut off, and another instance
+runs it again once its lease expires. Set the timeout above the duration of your longest step, and give the orchestrator
+more time than that before it kills the process (`terminationGracePeriodSeconds` in Kubernetes, also 30 s by default):
+
+```csharp
+builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromMinutes(2));
+```
+
+The Service Bus runtime logs Warning 3156 for each flow that ran out of time.
+
 ### Blue-green deployment
 
 1. Pause every cron trigger (dashboard → trigger pause toggle).

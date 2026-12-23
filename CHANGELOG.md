@@ -6,6 +6,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed — a Service Bus host that stopped while it was busy could run a cron tick twice and overrun its shutdown timeout
+
+Three defects in how the Service Bus runtime shuts down. Hangfire and the in-process runtime are not affected.
+
+- **A cron tick could start two runs.** When the host was asked to stop just after a tick had started its run, the tick was
+  not removed from the queue, and its redelivery started another run. The same mistake left the message of every step
+  that finished during the shutdown on its subscription; those were delivered again after the restart and discarded.
+- **The flows stopped one after another.** Each waited for its own running steps, while the flows after it went on starting
+  new ones. With 12 flows and steps of up to 6 s, a stop took 13.4 s and started 136 more steps; it now takes 5.3 s and
+  starts none. With more flows or longer steps the old behaviour ran past `HostOptions.ShutdownTimeout` (30 s by default).
+- **Running out of time was silent.** Steps that are still running when the timeout ends are cut off and run again once
+  their lease expires. The host now logs that as Warning 3156, and a flow that fails to stop as Warning 3157.
+
 ### Internal — net11.0 integration tests in CI, and the stress harness in the repository
 
 CI and the publish workflow ran the integration suites on net10.0 only; they now run on net10.0 and net11.0, and so

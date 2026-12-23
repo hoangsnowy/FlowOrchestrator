@@ -69,12 +69,15 @@ public sealed class ServiceBusCronChainEpochTests
     {
         public int TriggerCount;
 
+        /// <summary>Runs after a tick started its run.</summary>
+        public Func<Task> AfterTrigger { get; set; } = static () => Task.CompletedTask;
+
         public ValueTask RunStepAsync(StepEnvelope envelope, ServiceBusReceivedMessage message, CancellationToken ct) => ValueTask.CompletedTask;
 
-        public ValueTask TriggerByScheduleAsync(Guid flowId, string triggerKey, string messageId, CancellationToken ct)
+        public async ValueTask TriggerByScheduleAsync(Guid flowId, string triggerKey, string messageId, CancellationToken ct)
         {
             Interlocked.Increment(ref TriggerCount);
-            return ValueTask.CompletedTask;
+            await AfterTrigger();
         }
     }
 
@@ -130,12 +133,12 @@ public sealed class ServiceBusCronChainEpochTests
             .AddSingleton(new FlowSchedulerOptions { PersistOverrides = true });
     }
 
-    private async Task DeliverAsync(ServiceBusCronProcessorHostedService consumer, CronEnvelope envelope)
+    private async Task DeliverAsync(ServiceBusCronProcessorHostedService consumer, CronEnvelope envelope, CancellationToken processorToken = default)
     {
         var message = ServiceBusModelFactory.ServiceBusReceivedMessage(
             body: BinaryData.FromBytes(JsonSerializer.SerializeToUtf8Bytes(envelope)),
             messageId: $"{envelope.FlowId}:{envelope.TriggerKey}:{envelope.ScheduledFor.UtcDateTime:O}");
-        var args = new ProcessMessageEventArgs(message, _receiver, CancellationToken.None);
+        var args = new ProcessMessageEventArgs(message, _receiver, processorToken);
         var onMessage = typeof(ServiceBusCronProcessorHostedService)
             .GetMethod("OnMessageAsync", BindingFlags.Instance | BindingFlags.NonPublic)
             ?? throw new InvalidOperationException("OnMessageAsync not found");
@@ -172,6 +175,31 @@ public sealed class ServiceBusCronChainEpochTests
     private List<CronEnvelope> Scheduled()
     {
         lock (_scheduled) { return _scheduled.ToList(); }
+    }
+
+    /// <summary>
+    /// The host is asked to stop just after a tick started its run. The SDK cancels the processor's token at that moment; a
+    /// tick completed with it stays on the queue, and its redelivery starts a second run for the same tick.
+    /// </summary>
+    [Fact]
+    public async Task Tick_HostStopsAfterItStartedItsRun_IsCompletedAndPerpetuated_SoItCannotFireAgain()
+    {
+        // Arrange
+        var hub = CreateHub();
+        hub.RegisterOrUpdate(JobId, _flowId, "tick", Cron);
+        await hub.CompleteStartupAsync();
+        var consumer = CreateConsumer(hub);
+        var tick = Scheduled().Single();
+        using var processorToken = new CancellationTokenSource();
+        _runner.AfterTrigger = processorToken.CancelAsync;
+
+        // Act
+        await DeliverAsync(consumer, tick, processorToken.Token);
+
+        // Assert
+        Assert.Equal(1, _runner.TriggerCount);
+        await _receiver.Received(1).CompleteMessageAsync(Arg.Any<ServiceBusReceivedMessage>(), Arg.Is<CancellationToken>(t => !t.IsCancellationRequested));
+        Assert.Equal(2, Scheduled().Count);
     }
 
     [Fact]
