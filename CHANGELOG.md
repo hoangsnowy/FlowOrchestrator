@@ -6,9 +6,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
-This release is about failures: what happens to runs and schedules when the store or the broker is unavailable for a moment,
-when a host stops, and when replicas of two versions run side by side. The first three entries affect every runtime. No public
-API change and no schema change.
+What happens to runs and schedules when the store or the broker is unavailable for a moment, when a host stops, and when
+replicas of two versions run side by side. Each entry says which runtime it affects. No public API change and no schema
+change.
 
 ### Fixed — a store or broker failure right after a step left the run Running for ever
 
@@ -22,12 +22,29 @@ steps, completes the fan-out of a `ForEach`, and records the skips that were due
 - A step whose dispatch or execution was interrupted by a failure, and which a deploy then removed from the flow, also kept its
   run open until the next restart. It is now recorded `Skipped`, like any other removed step.
 
+### Fixed — with Hangfire, a storage outage could lose a step for good
+
+When a Hangfire worker has just taken a job and cannot write its state for some tens of seconds, Hangfire moves the job to
+`Failed` once the storage is back, without performing it and without a retry. The step never ran, the engine took it for
+queued, and the run stayed `Running` across restarts until someone requeued the job in the Hangfire dashboard. The runtime now
+looks once a minute for step and cron jobs that ended this way and puts them back on their queue (Warning 3162). Jobs that
+failed on their own are left alone, and so are jobs of your own code.
+
 ### Fixed — a step could run a second time on another instance while its host was stopping
 
 A running step holds a lease that its host renews. On shutdown the renewal stopped at once, while the runtime was still
 waiting for the step. A step that ran for longer than `StepLeaseDuration` (60 s by default) after the stop request lost its
 lease, and another instance started it again next to the first. Leases are now renewed until every hosted service has stopped.
-It takes a `HostOptions.ShutdownTimeout` above the lease duration to be affected.
+This affects every runtime, but only with a `HostOptions.ShutdownTimeout` above the lease duration.
+
+### Fixed — one cron tick could start several runs
+
+Each attempt to start the run of a tick created a new run. On Service Bus and Hangfire there was a second attempt when starting
+the run failed half way or its worker died, and on Service Bus also when the tick could not be removed from the queue or the
+host was asked to stop just after the run had started. The run that failed half way stayed `Running`. A tick now starts its run
+under an idempotency key of its own, so it starts one run however often it is delivered. The key is visible as an
+`Idempotency-Key` header on scheduled runs, or under the name set in `IdempotencyHeaderName`; with a blank name there is no
+protection.
 
 ### Fixed — with Service Bus, the second start of a host failed
 
@@ -41,13 +58,6 @@ Service Bus delivers a message that could not be handled again immediately, so t
 message was dead-lettered. The step never ran and its run stayed `Running`; a scheduled run was not started at all. After three
 failed deliveries the runtime now brings a message back later: after 15 seconds at first, then less often, up to every
 5 minutes for about two hours (Warnings 3158 and 3170). After that it is dead-lettered as before.
-
-### Fixed — with Service Bus, one cron tick could start several runs
-
-Each delivery of a tick started a new run: when the tick could not be removed from the queue, when the host was asked to stop
-just after the run had started, and when starting the run failed half way. A tick now starts its run under an idempotency key of
-its own, so it starts one run however often it is delivered. The key is visible as an `Idempotency-Key` header on those runs, or
-under the name set in `IdempotencyHeaderName`; with a blank name there is no protection.
 
 ### Fixed — with Service Bus, a cron schedule could stop firing for good
 

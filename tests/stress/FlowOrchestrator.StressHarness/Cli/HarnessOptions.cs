@@ -38,7 +38,7 @@ internal sealed class HarnessOptions
     public static readonly string[] AllScenarios =
     [
         "throughput", "foreach-scaling", "signal-flood", "client-disconnect", "crash-recovery", "multi-replica-correctness",
-        "long-wait", "deploy-mid-run", "cron-schedules",
+        "long-wait", "deploy-mid-run", "cron-schedules", "store-outage",
     ];
 
     /// <summary>Scenarios selected for this invocation (expanded from <c>all</c>).</summary>
@@ -160,7 +160,7 @@ internal sealed class HarnessOptions
 
           --scenario <name|all>     throughput | foreach-scaling | signal-flood | client-disconnect |
                                     crash-recovery | multi-replica-correctness | long-wait |
-                                    deploy-mid-run | cron-schedules | all   (comma-separated ok)
+                                    deploy-mid-run | cron-schedules | store-outage | all   (comma-separated ok)
           --backend <b>             inmemory | sqlserver | postgresql           (default inmemory)
           --runtime <r>             inmemory | hangfire | servicebus            (default inmemory)
           --replicas <n>            hosts sharing the backend                   (default 1)
@@ -178,6 +178,7 @@ internal sealed class HarnessOptions
           long-wait:         --scenario-runs 20 (per group) --park-interval 20s             (any database backend, any runtime)
           deploy-mid-run:    --scenario-runs 10 (per variant) [--surge]                     (any database backend, any runtime)
           cron-schedules:    --replicas 3                                                    (hangfire|servicebus)
+          store-outage:      --replicas 3 --scenario-runs 240                                (any database backend + hangfire|servicebus)
           service bus:       --runtime servicebus --servicebus "<connection string>"; --role sb-config --out <Config.json>
           common:            --settle-timeout 300 (seconds) --hangfire-workers <n> --hangfire-schedule-poll-ms <ms>
                              --hangfire-invisibility <duration>

@@ -77,6 +77,20 @@ internal sealed class FlakyStepHandler(DurableLedger ledger) : IStepHandler
     }
 }
 
+/// <summary>Works for 20–150 ms without touching the database, so an outage hits the library and not the handler.</summary>
+internal sealed class PauseStepHandler : IStepHandler
+{
+    /// <summary>Manifest type name.</summary>
+    public const string TypeName = "Pause";
+
+    /// <inheritdoc/>
+    public async ValueTask<object?> ExecuteAsync(IExecutionContext context, IFlowDefinition flow, IStepInstance step)
+    {
+        await Task.Delay(Random.Shared.Next(20, 150)).ConfigureAwait(false);
+        return null;
+    }
+}
+
 /// <summary>Flow definitions hosted by worker replicas.</summary>
 internal static class WorkerFlows
 {
@@ -134,6 +148,38 @@ internal static class WorkerFlows
         return new StressFlow(new Guid("5f0e0000-0000-4000-8002-000000000002"), "StressMixedFlow", Manual(), steps);
     }
 
+    /// <summary>
+    /// <c>start → (a ∥ b) → each(ForEach 6, limit 2){ x → (y ∥ z) } → end</c>, all <see cref="PauseStepHandler"/>: enough
+    /// dispatches, joins and loop admissions for an outage to land in every kind of continuation.
+    /// </summary>
+    /// <returns>The flow.</returns>
+    public static StressFlow Outage() => new(
+        new Guid("5f0e0000-0000-4000-8005-000000000001"), "StressOutageFlow", Manual(), new StepCollection
+        {
+            ["start"] = Step(PauseStepHandler.TypeName, []),
+            ["a"] = Step(PauseStepHandler.TypeName, ["start"]),
+            ["b"] = Step(PauseStepHandler.TypeName, ["start"]),
+            ["each"] = new LoopStepMetadata
+            {
+                Type = "ForEach",
+                RunAfter = new RunAfterCollection { ["a"] = [StepStatus.Succeeded], ["b"] = [StepStatus.Succeeded] },
+                ForEach = Enumerable.Range(0, 6).Cast<object?>().ToList(),
+                ConcurrencyLimit = 2,
+                Steps = new StepCollection
+                {
+                    ["x"] = Step(PauseStepHandler.TypeName, []),
+                    ["y"] = Step(PauseStepHandler.TypeName, ["x"]),
+                    ["z"] = Step(PauseStepHandler.TypeName, ["x"]),
+                },
+            },
+            ["end"] = Step(PauseStepHandler.TypeName, ["each"]),
+        });
+
+    /// <summary>One <see cref="PauseStepHandler"/> step on a once-a-minute cron.</summary>
+    /// <returns>The flow.</returns>
+    public static StressFlow OutageCron() => new(
+        new Guid("5f0e0000-0000-4000-8005-000000000002"), "StressOutageCronFlow", Cron().Manifest.Triggers, new StepCollection { ["tick_work"] = Step(PauseStepHandler.TypeName, []) });
+
     /// <summary>One <see cref="WorkStepHandler"/> step on a once-a-minute cron.</summary>
     /// <returns>The flow.</returns>
     public static StressFlow Cron()
@@ -160,7 +206,7 @@ internal static class WorkerFlows
     public static readonly string[] DeployVariants = ["append", "insert-middle", "rename", "remove", "new-runafter", "new-entry", "loop-remove", "loop-rename", "loop-replace", "wait-remove", "loop-body-entry", "loop-body-append"];
 
     /// <summary>Flows for a <c>--worker-flows</c> value at manifest generation <paramref name="version"/>.</summary>
-    /// <param name="set"><c>crash</c>, <c>mixed</c>, <c>cron</c>, <c>longwait</c> or <c>deploy</c>.</param>
+    /// <param name="set"><c>crash</c>, <c>mixed</c>, <c>cron</c>, <c>outage</c>, <c>longwait</c> or <c>deploy</c>.</param>
     /// <param name="version">1 = original manifest, 2 = the "deployed" change.</param>
     /// <returns>The flows.</returns>
     public static IReadOnlyList<StressFlow> For(string set, int version = 1) => set switch
@@ -168,9 +214,10 @@ internal static class WorkerFlows
         "crash" => [Crash()],
         "mixed" => [Mixed(), Cron()],
         "cron" => [Cron()],
+        "outage" => [Outage(), OutageCron()],
         "longwait" => [LongWaitIndefinite(version), LongWaitTimeout(version)],
         "deploy" => DeployVariants.Select((v, i) => Deploy(v, i, version)).ToList(),
-        "all" => [Crash(), Mixed(), Cron(), LongWaitIndefinite(version), LongWaitTimeout(version), .. DeployVariants.Select((v, i) => Deploy(v, i, version))],
+        "all" => [Crash(), Mixed(), Cron(), Outage(), OutageCron(), LongWaitIndefinite(version), LongWaitTimeout(version), .. DeployVariants.Select((v, i) => Deploy(v, i, version))],
         _ => throw new ArgumentException($"Unknown worker flow set '{set}'."),
     };
 

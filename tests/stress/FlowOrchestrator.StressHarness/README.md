@@ -28,7 +28,7 @@ or `dotnet run -c Release --project tests/stress/FlowOrchestrator.StressHarness 
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--scenario` | `all` | `throughput`, `foreach-scaling`, `signal-flood`, `client-disconnect`, `crash-recovery`, `multi-replica-correctness`, `long-wait`, `deploy-mid-run`, `cron-schedules`, or a comma-separated list |
+| `--scenario` | `all` | `throughput`, `foreach-scaling`, `signal-flood`, `client-disconnect`, `crash-recovery`, `multi-replica-correctness`, `long-wait`, `deploy-mid-run`, `cron-schedules`, `store-outage`, or a comma-separated list |
 | `--backend` | `inmemory` | `inmemory`, `sqlserver`, `postgresql` (the last two need `--connection-string`) |
 | `--runtime` | `inmemory` | `inmemory` (Channel), `hangfire` (Hangfire.SqlServer / Hangfire.PostgreSql / Hangfire.InMemory storage per backend) or `servicebus` (with `--servicebus <connection string>`) |
 | `--replicas` | `1` | hosts sharing the backend (needs a SQL backend) |
@@ -148,6 +148,10 @@ invocation, so invariants are checked against what actually executed.
   stopped, so a bug in the overlap shows. Run both.
 - **cron-schedules** — once per tick, cron change and pause / resume through the dashboard API, graceful
   and hard restarts just before a tick (double-fire check). Takes about 28 minutes.
+- **store-outage** — the scenario's database is taken away three times for 12 s while the replicas run steps, and no
+  replica is restarted, so only the running hosts can finish the runs. Invariants: no run left Running, the cron flow
+  keeps firing, no tick completes two runs. A run whose step could not save its input or output ends `Failed`; that is
+  reported, not failed. Workers are expected to log Errors here. The other lanes' databases are not touched.
 
 Every multi-process scenario ends by stopping its replicas, and also fails when a worker logged an Error or did not
 shut down by itself. A replica that dies on shutdown can leave a storage lock behind that stalls the others for minutes
@@ -177,7 +181,7 @@ so run one matrix at a time. The scripts touch no other container.
 ```bash
 dotnet build tests/stress/FlowOrchestrator.StressHarness -c Release
 S=tests/stress/FlowOrchestrator.StressHarness/scripts
-$S/matrix-release.sh                     # every correctness scenario on three setups, about 55 min
+$S/matrix-release.sh                     # every correctness scenario on three setups, about 60 min
 $S/matrix-release.sh pg                  # one lane: pg, ms or sb
 $S/ab-performance.sh ../baseline         # this checkout against another one, about a minute
 ```

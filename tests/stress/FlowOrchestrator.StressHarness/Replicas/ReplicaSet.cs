@@ -258,12 +258,13 @@ internal sealed class ReplicaSet : IAsyncDisposable
     /// lines, and stops that failed or had to be forced. Call it last: no replica is alive afterwards.
     /// </summary>
     /// <param name="result">Target.</param>
+    /// <param name="errorsExpected">Whether the scenario makes the library log Errors; they are then only reported.</param>
     /// <returns>A task.</returns>
     /// <remarks>
     /// Both are invariants because a scenario can end with every run finished while its workers crash on shutdown. That
     /// was the first sign of a stalled delayed-job queue, and the report still said PASS.
     /// </remarks>
-    public async Task ReportWorkersAsync(Reporting.ScenarioResult result)
+    public async Task ReportWorkersAsync(Reporting.ScenarioResult result, bool errorsExpected = false)
     {
         await Task.WhenAll(Enumerable.Range(0, _replicas.Length).Select(StopReplicaAsync)).ConfigureAwait(false);
         var stops = _stops.ToArray();
@@ -276,7 +277,11 @@ internal sealed class ReplicaSet : IAsyncDisposable
         }
 
         ReportWorkerErrors(result);
-        result.Check("no Error-level log lines from workers", WorkerErrors.IsEmpty, ScenarioSupport.Inv($"{WorkerErrors.Values.Sum()}"));
+        if (!errorsExpected)
+        {
+            result.Check("no Error-level log lines from workers", WorkerErrors.IsEmpty, ScenarioSupport.Inv($"{WorkerErrors.Values.Sum()}"));
+        }
+
         result.Check(
             "every replica stopped by itself without failing",
             unclean.Length == 0,

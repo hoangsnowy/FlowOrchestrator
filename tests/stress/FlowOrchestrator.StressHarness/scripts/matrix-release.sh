@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The correctness scenarios of the release gate, about 55 minutes: PostgreSQL + Hangfire, SQL Server + Hangfire and
+# The correctness scenarios of the release gate, about 60 minutes: PostgreSQL + Hangfire, SQL Server + Hangfire and
 # SQL Server + Service Bus (emulator) run side by side; within a lane one scenario follows the other.
 #
 # Not for performance numbers: the lanes share the machine. Use ab-performance.sh for those.
@@ -34,6 +34,7 @@ hangfire_lane() { # <pg|ms> <connection arguments...>
   run "$lane-multi" --scenario multi-replica-correctness "${hf[@]}" --replicas 3 --scenario-runs 1000 --concurrency 64
   run "$lane-long-wait" --scenario long-wait "${hf[@]}" --replicas 2 --scenario-runs 20 --park-interval 20s
   run "$lane-crash" --scenario crash-recovery "${hf[@]}" --replicas 3 --scenario-runs 600 --kills 6 --duration 40s --hangfire-invisibility 60s
+  run "$lane-outage" --scenario store-outage "${hf[@]}" --replicas 3 --hangfire-invisibility 60s
   run "$lane-flood" --scenario signal-flood,client-disconnect "${hf[@]}" --parked 100,1000 --requests 600 --settle-timeout 90
   run "$lane-cron" --scenario cron-schedules "${hf[@]}" --replicas 3
 }
@@ -47,6 +48,7 @@ servicebus_lane() {
   "$FO_SCRIPTS/sb-reset.sh"; run sb-multi --scenario multi-replica-correctness "${sb[@]}" --replicas 3 --scenario-runs 200 --concurrency 64
   "$FO_SCRIPTS/sb-reset.sh"; run sb-long-wait --scenario long-wait "${sb[@]}" --replicas 2 --scenario-runs 20 --park-interval 20s
   "$FO_SCRIPTS/sb-reset.sh"; run sb-crash --scenario crash-recovery "${sb[@]}" --replicas 3 --scenario-runs 600 --kills 6 --duration 40s
+  "$FO_SCRIPTS/sb-reset.sh"; run sb-outage --scenario store-outage "${sb[@]}" --replicas 3 --scenario-runs 60
   "$FO_SCRIPTS/sb-reset.sh"; run sb-flood --scenario signal-flood,client-disconnect "${sb[@]}" --parked 100,300 --requests 200 --concurrency 16 --settle-timeout 600
   "$FO_SCRIPTS/sb-reset.sh"; run sb-cron --scenario cron-schedules "${sb[@]}" --replicas 3
 }

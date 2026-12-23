@@ -484,7 +484,7 @@ public sealed class ServiceBusRedeliveryRecoveryTests
         public static FailingStore Create()
         {
             var proxy = Create<IFlowRunRuntimeStore, FailingStore>();
-            var store = (FailingStore)(object)proxy;
+            var store = (FailingStore)proxy;
             store.Runtime = proxy;
             return store;
         }

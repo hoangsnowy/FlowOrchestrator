@@ -58,6 +58,7 @@ var scenarios = new Dictionary<string, IScenario>(StringComparer.Ordinal)
     ["signal-flood"] = new SignalFloodScenario(),
     ["client-disconnect"] = new ClientDisconnectScenario(),
     ["crash-recovery"] = new CrashRecoveryScenario(),
+    ["store-outage"] = new StoreOutageScenario(),
     ["multi-replica-correctness"] = new MultiReplicaScenario(),
     ["long-wait"] = new LongWaitScenario(),
     ["deploy-mid-run"] = new DeployMidRunScenario(),
