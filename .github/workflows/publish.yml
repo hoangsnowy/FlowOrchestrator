@@ -40,8 +40,12 @@ jobs:
       - name: Test (Unit)
         run: dotnet test FlowOrchestrator.UnitTests.slnx --no-build --configuration Release --verbosity normal
 
-      - name: Test (Integration)
+      # One framework after the other: both at once would start twice the database containers on one runner.
+      - name: Test (Integration, net10.0)
         run: dotnet test FlowOrchestrator.IntegrationTests.slnx --no-build --configuration Release -p:TargetFramework=net10.0 --verbosity normal
+
+      - name: Test (Integration, net11.0)
+        run: dotnet test FlowOrchestrator.IntegrationTests.slnx --no-build --configuration Release -p:TargetFramework=net11.0 --verbosity normal
 
       - name: Determine version
         id: version

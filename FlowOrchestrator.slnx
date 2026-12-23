@@ -32,6 +32,9 @@
   <Folder Name="/tests/regression/">
     <Project Path="tests/regression/FlowOrchestrator.RegressionTests/FlowOrchestrator.RegressionTests.csproj" />
   </Folder>
+  <Folder Name="/tests/stress/">
+    <Project Path="tests/stress/FlowOrchestrator.StressHarness/FlowOrchestrator.StressHarness.csproj" />
+  </Folder>
   <Folder Name="/tests/unit/">
     <Project Path="tests/unit/FlowOrchestrator.Core.UnitTests/FlowOrchestrator.Core.UnitTests.csproj" />
     <Project Path="tests/unit/FlowOrchestrator.Hangfire.UnitTests/FlowOrchestrator.Hangfire.UnitTests.csproj" />

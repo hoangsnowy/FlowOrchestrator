@@ -14,6 +14,11 @@ Outside the three categories, `tests/upgrade/FlowOrchestrator.UpgradeRehearsal/`
 upgrade end to end against the released 1.34.x packages and real databases (Docker). It is a script, not a
 test project, and runs before every 2.0 release — see its [README](upgrade/FlowOrchestrator.UpgradeRehearsal/README.md).
 
+`tests/stress/FlowOrchestrator.StressHarness/` runs several replicas as separate processes against real databases and the
+Service Bus emulator: deploys with runs in flight, hard kills, signal floods, long loops. It is a console program that CI
+compiles and nobody runs implicitly. Run its `scripts/matrix-release.sh` before a release and after a change to the engine's
+continuation, loops, recovery or a runtime adapter — see its [README](stress/FlowOrchestrator.StressHarness/README.md).
+
 ## Picker
 
 When you write a new test, pick the project this way:

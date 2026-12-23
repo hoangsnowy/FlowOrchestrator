@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!--
+    Stress harness (see README.md next to this file). A console host, not a test project: it is in
+    FlowOrchestrator.slnx so CI keeps it compiling, and in no unit / integration / regression filter,
+    so nothing runs it implicitly. It measures what the test suites structurally cannot — per-step
+    engine overhead, throughput, O(n^2) trends over long ForEach runs, signal floods and client
+    disconnects against a real Kestrel socket — and writes JSON + Markdown reports under artifacts/.
+  -->
+  <PropertyGroup>
+    <TargetFramework>$(FlowOrchestratorSampleTargetFramework)</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>false</IsTestProject>
+    <!-- Production-shaped GC: what a FlowOrchestrator host normally runs with. -->
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <TieredPGO>true</TieredPGO>
+    <RootNamespace>FlowOrchestrator.StressHarness</RootNamespace>
+    <!-- Dapper.AOT analyzers (repo-wide): the harness's few ad-hoc queries are measurement
+         plumbing, not library code — DAP005 (AOT not enabled) is irrelevant here, and DAP241 fires on
+         CREATE DATABASE, which cannot take a parameter (the name is generated from [a-z0-9_] only). -->
+    <NoWarn>$(NoWarn);DAP005;DAP241</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Hangfire.AspNetCore" />
+    <PackageReference Include="Hangfire.Core" />
+    <PackageReference Include="Hangfire.InMemory" />
+    <PackageReference Include="Hangfire.PostgreSql" />
+    <PackageReference Include="Hangfire.SqlServer" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\FlowOrchestrator.Core\FlowOrchestrator.Core.csproj" />
+    <ProjectReference Include="..\..\..\src\FlowOrchestrator.InMemory\FlowOrchestrator.InMemory.csproj" />
+    <ProjectReference Include="..\..\..\src\FlowOrchestrator.Hangfire\FlowOrchestrator.Hangfire.csproj" />
+    <ProjectReference Include="..\..\..\src\FlowOrchestrator.SqlServer\FlowOrchestrator.SqlServer.csproj" />
+    <ProjectReference Include="..\..\..\src\FlowOrchestrator.PostgreSQL\FlowOrchestrator.PostgreSQL.csproj" />
+    <ProjectReference Include="..\..\..\src\FlowOrchestrator.Dashboard\FlowOrchestrator.Dashboard.csproj" />
+    <ProjectReference Include="..\..\..\src\FlowOrchestrator.ServiceBus\FlowOrchestrator.ServiceBus.csproj" />
+  </ItemGroup>
+
+</Project>

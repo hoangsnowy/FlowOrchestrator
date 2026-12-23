@@ -30,6 +30,8 @@
     <InternalsVisibleTo Include="FlowOrchestrator.PostgreSQL.IntegrationTests" />
     <!-- The run-search harness measures the shipped query text and waits for the background index build. -->
     <InternalsVisibleTo Include="FlowOrchestrator.SearchBench" />
+    <!-- The stress harness reads the stores directly to judge a run from outside the worker processes. -->
+    <InternalsVisibleTo Include="FlowOrchestrator.StressHarness" />
   </ItemGroup>
 
 </Project>
