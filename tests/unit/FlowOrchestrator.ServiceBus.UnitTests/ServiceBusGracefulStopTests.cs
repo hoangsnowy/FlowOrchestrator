@@ -38,7 +38,7 @@ public sealed class ServiceBusGracefulStopTests
     {
         // Arrange - no processor finishes stopping until all three were asked to.
         var sut = await StartAsync(flows: 3);
-        var asked = new CountdownEvent(3);
+        using var asked = new CountdownEvent(3);
         var allAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         foreach (var processor in _processors.Values)
         {
@@ -148,7 +148,7 @@ public sealed class ServiceBusGracefulStopTests
     {
         // Arrange
         var sut = await StartAsync(flows: 3);
-        var asked = new CountdownEvent(3);
+        using var asked = new CountdownEvent(3);
         var allAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         foreach (var processor in _processors.Values)
         {
