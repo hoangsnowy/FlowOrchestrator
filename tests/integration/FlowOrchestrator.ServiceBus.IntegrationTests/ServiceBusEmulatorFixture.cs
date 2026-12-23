@@ -18,7 +18,8 @@ namespace FlowOrchestrator.ServiceBus.IntegrationTests;
 /// <list type="bullet">
 ///   <item>Topic <c>flow-steps</c></item>
 ///   <item>Queue <c>flow-cron-triggers</c></item>
-///   <item>Subscription <c>flow-{<see cref="TestFlowId"/>}</c> with a SQL filter on <c>FlowId</c></item>
+///   <item>Subscription <c>flow-{<see cref="TestFlowId"/>}</c> with a SQL filter on <c>FlowId</c>, as the adapter creates it</item>
+///   <item>Subscription <c>flow-{<see cref="CronTestFlowId"/>}</c> with a correlation filter on <c>FlowId</c>, as the AppHost declares it</item>
 /// </list>
 /// Tests must use <see cref="TestFlowId"/> as the flow id. Tests requiring more flows must be
 /// rebuilt against a different fixture or extend this config.
@@ -143,7 +144,7 @@ public sealed class ServiceBusEmulatorFixture : IAsyncLifetime
                 ""Name"": ""{cronSub}"",
                 ""Properties"": {{ ""MaxDeliveryCount"": 10 }},
                 ""Rules"": [
-                  {{ ""Name"": ""flow-filter"", ""Properties"": {{ ""FilterType"": ""Sql"", ""SqlFilter"": {{ ""SqlExpression"": ""FlowId = '{cronFlowId}'"" }} }} }}
+                  {{ ""Name"": ""flow-filter"", ""Properties"": {{ ""FilterType"": ""Correlation"", ""CorrelationFilter"": {{ ""Properties"": {{ ""FlowId"": ""{cronFlowId}"" }} }} }} }}
                 ]
               }}
             ]
