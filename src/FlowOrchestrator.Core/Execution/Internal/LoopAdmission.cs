@@ -125,20 +125,14 @@ internal static class LoopAdmission
     {
         var atWork = new HashSet<int>();
         var prefix = runtimeLoopKey + ".";
-        foreach (var (key, status) in statuses)
+        foreach (var (key, _) in statuses.Where(static pair => !IsTerminal(pair.Value)))
         {
-            if (!IsTerminal(status))
-            {
-                Add(key);
-            }
+            Add(key);
         }
 
-        foreach (var key in dispatchedStepKeys)
+        foreach (var key in dispatchedStepKeys.Where(key => !statuses.ContainsKey(key)))
         {
-            if (!statuses.ContainsKey(key))
-            {
-                Add(key);
-            }
+            Add(key);
         }
 
         return atWork;

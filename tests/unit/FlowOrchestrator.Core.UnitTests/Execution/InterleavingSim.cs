@@ -211,13 +211,9 @@ internal sealed class InterleavingSim
             }
         }
 
-        foreach (var task in _tasks)
-        {
-            if (!task.IsCompletedSuccessfully)
-            {
-                Violations.Add($"operation {task.Status}: {task.Exception?.GetBaseException()}");
-            }
-        }
+        Violations.AddRange(_tasks
+            .Where(static task => !task.IsCompletedSuccessfully)
+            .Select(static task => $"operation {task.Status}: {task.Exception?.GetBaseException()}"));
     }
 
     /// <summary>The run's status.</summary>

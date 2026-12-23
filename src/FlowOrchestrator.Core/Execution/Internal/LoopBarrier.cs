@@ -59,25 +59,14 @@ internal static class LoopBarrier
     /// <returns>The version, or <see langword="null"/> for a loop started by a version that did not record one (2.0.1 or earlier).</returns>
     public static string? ReadBodyVersion(object? loopOutput)
     {
-        switch (loopOutput)
+        object? version = loopOutput switch
         {
-            case JsonElement { ValueKind: JsonValueKind.Object } element:
-                foreach (var property in element.EnumerateObject())
-                {
-                    if (property.NameEquals(BodyVersionProperty))
-                    {
-                        return property.Value.ValueKind == JsonValueKind.String ? property.Value.GetString() : null;
-                    }
-                }
+            JsonElement { ValueKind: JsonValueKind.Object } element when element.TryGetProperty(BodyVersionProperty, out var property) => property,
+            IDictionary<string, object?> dictionary when dictionary.TryGetValue(BodyVersionProperty, out var value) => value,
+            _ => null
+        };
 
-                return null;
-
-            case IDictionary<string, object?> dictionary when dictionary.TryGetValue(BodyVersionProperty, out var value):
-                return value is JsonElement { ValueKind: JsonValueKind.String } text ? text.GetString() : value as string;
-
-            default:
-                return null;
-        }
+        return version is JsonElement { ValueKind: JsonValueKind.String } text ? text.GetString() : version as string;
     }
 
     /// <summary>

@@ -86,13 +86,8 @@ internal sealed partial class FlowOrchestratorEngine
             }
 
             freedSlots = 0;
-            foreach (var index in touchedIterations)
+            foreach (var index in touchedIterations.Where(index => index < iterations))
             {
-                if (index >= iterations)
-                {
-                    continue;
-                }
-
                 if (LoopAdmission.IsIterationSettled(scoped, loopKey, index, rows))
                 {
                     freedSlots++;
@@ -153,13 +148,8 @@ internal sealed partial class FlowOrchestratorEngine
 
             var slots = Math.Max((long)freedSlots, (long)limit - atWork.Count - idle);
             var skippedHere = false;
-            foreach (var index in open)
+            foreach (var index in open.Where(index => !atWork.Contains(index)))
             {
-                if (atWork.Contains(index))
-                {
-                    continue;
-                }
-
                 if (used >= slots || atWork.Count >= limit)
                 {
                     break;
@@ -223,9 +213,9 @@ internal sealed partial class FlowOrchestratorEngine
         IExecutionContext ctx, IFlowDefinition flow, FlowGraphEvaluation due, HashSet<string>? frontier)
     {
         List<string>? skipped = null;
-        foreach (var key in due.BlockedStepKeys)
+        foreach (var key in due.BlockedStepKeys.Where(IsOurs))
         {
-            if (frontier?.Contains(key) != true && await TrySkipBlockedStepAsync(ctx, flow, key).ConfigureAwait(false))
+            if (await TrySkipBlockedStepAsync(ctx, flow, key).ConfigureAwait(false))
             {
                 (skipped ??= []).Add(key);
             }
@@ -233,13 +223,8 @@ internal sealed partial class FlowOrchestratorEngine
 
         List<string>? runnable = null;
         var takenByAnotherWorker = false;
-        foreach (var key in due.ReadyStepKeys)
+        foreach (var key in due.ReadyStepKeys.Where(IsOurs))
         {
-            if (frontier?.Contains(key) == true)
-            {
-                continue;
-            }
-
             if (await _runStore.IsStepDispatchedAsync(ctx.RunId, key).ConfigureAwait(false))
             {
                 takenByAnotherWorker = true;
@@ -283,6 +268,8 @@ internal sealed partial class FlowOrchestratorEngine
         }
 
         return new ResumedIteration(dispatched, skipped, takenByAnotherWorker);
+
+        bool IsOurs(string key) => frontier is null || !frontier.Contains(key);
     }
 
     /// <summary>What <see cref="AdvanceLoopAsync"/> did.</summary>
