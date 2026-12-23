@@ -1,4 +1,6 @@
+using System.Globalization;
 using FlowOrchestrator.Core.Abstractions;
+using FlowOrchestrator.Core.Configuration;
 using FlowOrchestrator.Core.Execution;
 using FlowOrchestrator.Core.Observability;
 using Hangfire.Server;
@@ -22,19 +24,23 @@ internal sealed class HangfireFlowOrchestrator : IHangfireFlowTrigger, IHangfire
     private readonly IFlowOrchestrator _engine;
     private readonly FlowRegistry _flows;
     private readonly FlowOrchestratorTelemetry? _telemetry;
+    private readonly string _idempotencyHeader;
 
     /// <summary>Initialises the adapter with the core execution engine, the flow registry used to resolve definitions on the worker, and an optional telemetry hub for cron-lag metrics.</summary>
     /// <param name="engine">The runtime-neutral engine every job delegates to.</param>
     /// <param name="flows">Registry used to resolve the flow named by a step job.</param>
     /// <param name="telemetry">Optional — when supplied, cron-lag is recorded for schedule-triggered jobs.</param>
+    /// <param name="runControl">Names the idempotency header; the default name when <see langword="null"/>.</param>
     public HangfireFlowOrchestrator(
         IFlowOrchestrator engine,
         FlowRegistry flows,
-        FlowOrchestratorTelemetry? telemetry = null)
+        FlowOrchestratorTelemetry? telemetry = null,
+        FlowRunControlOptions? runControl = null)
     {
         _engine = engine;
         _flows = flows;
         _telemetry = telemetry;
+        _idempotencyHeader = (runControl ?? new FlowRunControlOptions()).IdempotencyHeaderName;
     }
 
     /// <inheritdoc/>
@@ -45,6 +51,12 @@ internal sealed class HangfireFlowOrchestrator : IHangfireFlowTrigger, IHangfire
     }
 
     /// <inheritdoc/>
+    /// <remarks>
+    /// Hangfire performs the job again when starting its run failed half way or its worker died, and the engine's own scheduled
+    /// trigger starts a new run each time, leaving the first one behind. The run is therefore started under an idempotency key
+    /// made of the job's id and creation time (an id alone can come back when the job storage is recreated), like a webhook
+    /// sender's. With <see cref="FlowRunControlOptions.IdempotencyHeaderName"/> blank there is none.
+    /// </remarks>
     public ValueTask<object?> TriggerByScheduleAsync(Guid flowId, string triggerKey, PerformContext? performContext = null)
     {
         // Cron lag = wall-clock between Hangfire enqueueing the job (when the recurring scheduler
@@ -61,7 +73,27 @@ internal sealed class HangfireFlowOrchestrator : IHangfireFlowTrigger, IHangfire
                 new KeyValuePair<string, object?>("runtime", "hangfire"));
         }
 
-        return _engine.TriggerByScheduleAsync(flowId, triggerKey, performContext?.BackgroundJob?.Id);
+        if (performContext?.BackgroundJob is not { } job
+            || string.IsNullOrWhiteSpace(_idempotencyHeader)
+            || !_flows.TryGetFlow(flowId, out var flow)
+            || !flow.Manifest.Triggers.TryGetValue(triggerKey, out var trigger)
+            || trigger.Type != TriggerType.Cron)
+        {
+            // Also how a job is rejected whose flow or trigger is gone.
+            return _engine.TriggerByScheduleAsync(flowId, triggerKey, performContext?.BackgroundJob?.Id);
+        }
+
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [_idempotencyHeader] = string.Create(CultureInfo.InvariantCulture, $"hangfire:{job.Id}:{job.CreatedAt:yyyyMMddHHmmss}"),
+        };
+        return _engine.TriggerAsync(new TriggerContext
+        {
+            RunId = Guid.NewGuid(),
+            Flow = flow,
+            Trigger = new Trigger(triggerKey, "Cron", null, headers),
+            JobId = job.Id,
+        });
     }
 
     /// <inheritdoc/>
