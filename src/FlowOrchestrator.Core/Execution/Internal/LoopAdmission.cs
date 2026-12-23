@@ -1,3 +1,4 @@
+using System.Globalization;
 using FlowOrchestrator.Core.Abstractions;
 
 namespace FlowOrchestrator.Core.Execution.Internal;
@@ -92,6 +93,64 @@ internal static class LoopAdmission
         // loop did, and this runs once per (iteration, barrier check), not per step.
         return scoped.Steps.Keys.All(childKey =>
             statuses.TryGetValue(prefix + childKey, out var status) && IsTerminal(status));
+    }
+
+    /// <summary>Returns whether any direct child of iteration <paramref name="index"/> has a row. O(|body|) lookups.</summary>
+    /// <param name="scoped">The scope whose body defines the child keys.</param>
+    /// <param name="runtimeLoopKey">Runtime key of the scope step.</param>
+    /// <param name="index">The zero-based iteration index.</param>
+    /// <param name="statuses">Current runtime status map for the run.</param>
+    public static bool HasAnyRow(IScopedStep scoped, string runtimeLoopKey, int index, IReadOnlyDictionary<string, StepStatus> statuses)
+    {
+        var prefix = $"{runtimeLoopKey}.{index}.";
+        return scoped.Steps.Keys.Any(childKey => statuses.ContainsKey(prefix + childKey));
+    }
+
+    /// <summary>
+    /// Returns the iterations of a loop that hold a concurrency slot for certain: a direct child is Running or Pending, or is
+    /// dispatched and has no row yet.
+    /// </summary>
+    /// <param name="runtimeLoopKey">Runtime key of the loop step.</param>
+    /// <param name="statuses">Every status row of the run.</param>
+    /// <param name="dispatchedStepKeys">Every key with a dispatch-ledger row in the run.</param>
+    /// <returns>The iteration indices; the caller may add to the set.</returns>
+    /// <remarks>
+    /// Direct children only: a nested loop is Running for as long as its own steps are at work. A step still queued below a
+    /// nested loop that is over does not count, because its completion advances that loop and never this one. An iteration
+    /// between two steps — one recorded, the next not dispatched yet — is not in the set. O(steps in the run):
+    /// for startup recovery and for loops whose body a deploy changed, never for the regular step completion.
+    /// </remarks>
+    public static HashSet<int> IterationsAtWork(
+        string runtimeLoopKey, IReadOnlyDictionary<string, StepStatus> statuses, IEnumerable<string> dispatchedStepKeys)
+    {
+        var atWork = new HashSet<int>();
+        var prefix = runtimeLoopKey + ".";
+        foreach (var (key, _) in statuses.Where(static pair => !IsTerminal(pair.Value)))
+        {
+            Add(key);
+        }
+
+        foreach (var key in dispatchedStepKeys.Where(key => !statuses.ContainsKey(key)))
+        {
+            Add(key);
+        }
+
+        return atWork;
+
+        void Add(string key)
+        {
+            if (!key.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            var rest = key.AsSpan(prefix.Length);
+            var dot = rest.IndexOf('.');
+            if (dot > 0 && !rest[(dot + 1)..].Contains('.') && int.TryParse(rest[..dot], NumberStyles.None, CultureInfo.InvariantCulture, out var index))
+            {
+                atWork.Add(index);
+            }
+        }
     }
 
     /// <summary>

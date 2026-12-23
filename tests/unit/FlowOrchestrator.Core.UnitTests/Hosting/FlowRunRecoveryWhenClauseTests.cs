@@ -14,7 +14,7 @@ namespace FlowOrchestrator.Core.Tests.Hosting;
 /// </summary>
 /// <remarks>
 /// <c>When</c> is evaluated only at SCHEDULE time — in <c>TriggerAsync</c> for entry steps and in the graph
-/// continuation for successors (<c>TryEvaluateWhenAndSkipAsync</c>). <c>RunStepAsync</c> never evaluates it.
+/// continuation for successors (<c>EvaluateWhenAsync</c>). <c>RunStepAsync</c> never evaluates it.
 /// Recovery classifies a step Ready from statuses alone and dispatches it straight to the runtime, so when the
 /// host dies between a parent's completion write and its continuation, the restarted host executes a child
 /// whose <c>When</c> is false: a "refund only when amount &gt; 100" step runs for an amount of 5.

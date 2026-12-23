@@ -97,6 +97,10 @@ internal sealed class RunRecoverer
         var ctx = await BuildContextAsync(run).ConfigureAwait(false);
         var recovered = 0;
         var failedDispatches = 0;
+
+        // Whether a row was written after the last step this pass dispatched. That step may already be over, and its own
+        // continuation left the run open because of a claim without a row — one of the skips recorded below.
+        var wroteSinceDispatch = false;
         FlowGraphEvaluation evaluation;
 
         // A non-durable runtime (the in-process channel) lost every queued and delayed step with the process
@@ -129,11 +133,15 @@ internal sealed class RunRecoverer
 
             if (settledLoops.Count > 0)
             {
+                wroteSinceDispatch = true;
                 HostingLog.RecoverySettledLoops(_logger, settledLoops.Count, run.Id, string.Join(", ", settledLoops));
                 statuses = await _runtimeStore.GetStepStatusesAsync(run.Id).ConfigureAwait(false);
             }
 
             evaluation = _graphPlanner.Evaluate(flow, statuses);
+
+            // Per loop, the iterations holding a concurrency slot: shared by the admission and the ready steps below.
+            var iterationsAtWork = new Dictionary<string, HashSet<int>>(StringComparer.Ordinal);
 
             // Throttled loops: the host can have died between an iteration settling and the
             // continuation admitting the next one. Nothing else recovers that — the loop step is
@@ -141,14 +149,16 @@ internal sealed class RunRecoverer
             // has no status row (so it is never classified Ready). Re-running the admission gate here
             // is idempotent: it re-derives the same window from the ledger + status map. An admitted
             // entry step has no in-scope RunAfter, so — exactly as in the engine — no When clause applies.
-            var admission = await AdmitLoopIterationsAsync(ctx, flow, run, statuses, dispatched, ct).ConfigureAwait(false);
+            var admission = await AdmitLoopIterationsAsync(ctx, flow, run, statuses, dispatched, iterationsAtWork, ct).ConfigureAwait(false);
             recovered += admission.Dispatched;
             failedDispatches += admission.Failed;
+            wroteSinceDispatch &= admission.Dispatched == 0;
 
             // Loops a deploy removed while the run was inside them. The engine closes such a loop when one of its
             // steps is delivered; this covers a run with none left to deliver, including one stranded by an
             // earlier version.
             var wroteStatus = await SkipRemovedLoopsAsync(flow, run.Id, statuses, dispatched).ConfigureAwait(false);
+            wroteSinceDispatch |= wroteStatus;
 
             // Blocked steps — a prerequisite finished in a status the clause does not accept and the host
             // died before the continuation recorded the dependent skipped (or a When-skip in the previous
@@ -158,7 +168,7 @@ internal sealed class RunRecoverer
                 var blockedMetadata = flow.Manifest.Steps.FindStep(blockedKey);
                 if (await _whenGate.TrySkipBlockedAsync(run.Id, blockedKey, blockedMetadata?.Type ?? "Unknown").ConfigureAwait(false))
                 {
-                    wroteStatus = true;
+                    wroteStatus = wroteSinceDispatch = true;
                     HostingLog.RecoverySkippedBlockedStep(_logger, blockedKey, run.Id);
                 }
             }
@@ -182,8 +192,16 @@ internal sealed class RunRecoverer
                 // parent's completion and its continuation runs a child whose When is false on restart.
                 if (await _whenGate.IsFalseAndSkippedAsync(ctx, flow, stepKey, metadata).ConfigureAwait(false))
                 {
-                    wroteStatus = true;
+                    wroteStatus = wroteSinceDispatch = true;
                     HostingLog.RecoverySkippedWhenFalse(_logger, stepKey, run.Id);
+                    continue;
+                }
+
+                // A step a deploy added to a loop body is ready in every iteration that had finished without it, all
+                // at once. The engine resumes one of them for each iteration that settles, so start only what the
+                // loop's ConcurrencyLimit has room for. After the When clause, because a skipped step needs no slot.
+                if (!TryTakeLoopSlot(flow, stepKey, statuses, dispatched, iterationsAtWork))
+                {
                     continue;
                 }
 
@@ -199,6 +217,7 @@ internal sealed class RunRecoverer
                     case DispatchOutcome.Dispatched:
                         dispatched.Add(stepKey);
                         recovered++;
+                        wroteSinceDispatch = false;
                         HostingLog.RecoveryRedispatchedReadyStep(_logger, stepKey, run.Id);
                         break;
                     case DispatchOutcome.Failed:
@@ -207,9 +226,16 @@ internal sealed class RunRecoverer
                 }
             }
 
-            if (!wroteStatus || ++sweeps > flow.Manifest.Steps.Count + 4)
+            if (!wroteStatus)
             {
                 break;
+            }
+
+            if (++sweeps > flow.Manifest.Steps.Count + 4)
+            {
+                // Not converged: the statuses in hand predate the last writes, so take no decision to close the run on them.
+                HostingLog.RecoveryNothingOrphaned(_logger, run.Id);
+                return;
             }
 
             statuses = await _runtimeStore.GetStepStatusesAsync(run.Id).ConfigureAwait(false);
@@ -222,7 +248,7 @@ internal sealed class RunRecoverer
         // classified Ready and is recovered by the pass above; a polling step keeps its own status
         // row, so it is never classified Waiting in the first place.
 
-        if (recovered > 0 || failedDispatches > 0)
+        if (failedDispatches > 0 || (recovered > 0 && !wroteSinceDispatch))
         {
             // A failed dispatch released its ledger row, so its step is still Ready: the run is not a zombie,
             // and the next recovery pass dispatches it again.
@@ -248,13 +274,65 @@ internal sealed class RunRecoverer
         var terminalStatus = RunTerminationClassifier.ComputeTerminalStatus(flow, statuses);
         try
         {
-            await _runStore.CompleteRunAsync(run.Id, terminalStatus).ConfigureAwait(false);
-            HostingLog.RecoveryClosedZombieRun(_logger, run.Id, terminalStatus);
+            // Only if it is still Running: the last step's own continuation can be closing it at the same time.
+            if (await _runStore.CompleteRunIfActiveAsync(run.Id, terminalStatus).ConfigureAwait(false))
+            {
+                HostingLog.RecoveryClosedZombieRun(_logger, run.Id, terminalStatus);
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             HostingLog.RecoveryZombieCloseFailed(_logger, ex, run.Id);
         }
+    }
+
+    /// <summary>
+    /// Returns whether <paramref name="stepKey"/> may start now under the <see cref="LoopStepMetadata.ConcurrencyLimit"/>
+    /// of the loop it belongs to: its iteration is already at work, or the loop has a free slot, which it then takes.
+    /// </summary>
+    /// <param name="flow">The flow being recovered.</param>
+    /// <param name="stepKey">A ready step.</param>
+    /// <param name="statuses">Status map read by the current sweep.</param>
+    /// <param name="dispatched">Dispatch-ledger keys, including those this pass added.</param>
+    /// <param name="iterationsAtWork">Per loop, the iterations holding a slot; filled on first use and updated here.</param>
+    /// <returns><see langword="true"/> for a step outside any parked loop, and for one that fits the limit.</returns>
+    /// <remarks>
+    /// An iteration is at work when a step anywhere below it is Running or Pending, or is dispatched and has no row
+    /// yet. A step held back is not lost: with every slot taken, an iteration is at work, and the continuation of its
+    /// last step picks up the next one. O(steps in the run) once per loop, at startup only.
+    /// </remarks>
+    private static bool TryTakeLoopSlot(
+        IFlowDefinition flow,
+        string stepKey,
+        IReadOnlyDictionary<string, StepStatus> statuses,
+        HashSet<string> dispatched,
+        Dictionary<string, HashSet<int>> iterationsAtWork)
+    {
+        if (!RuntimeStepKey.TryGetInnermostScope(stepKey, out var scope)
+            || !statuses.TryGetValue(scope.ScopeKey, out var loopStatus)
+            || loopStatus != StepStatus.Running
+            || flow.Manifest.Steps.FindStep(scope.ScopeKey) is not LoopStepMetadata loop)
+        {
+            return true;
+        }
+
+        if (!iterationsAtWork.TryGetValue(scope.ScopeKey, out var atWork))
+        {
+            iterationsAtWork[scope.ScopeKey] = atWork = LoopAdmission.IterationsAtWork(scope.ScopeKey, statuses, dispatched);
+        }
+
+        if (atWork.Contains(scope.Index))
+        {
+            return true;
+        }
+
+        if (atWork.Count >= LoopAdmission.ConcurrencyLimitOf(loop))
+        {
+            return false;
+        }
+
+        atWork.Add(scope.Index);
+        return true;
     }
 
     /// <summary>Records every removed loop that nothing in flight can finish as <see cref="StepStatus.Skipped"/>.</summary>
@@ -304,6 +382,7 @@ internal sealed class RunRecoverer
     /// <param name="run">The active run record being recovered.</param>
     /// <param name="statuses">Status map read after the barrier settle pass.</param>
     /// <param name="dispatched">Keys with a dispatch-ledger row for the run; extended with every key this pass dispatches.</param>
+    /// <param name="iterationsAtWork">Per loop, the iterations holding a concurrency slot.</param>
     /// <param name="ct">Cancellation token from the host's <c>StartAsync</c>.</param>
     /// <returns>The number of loop-body entry steps this pass enqueued, and the number whose dispatch failed.</returns>
     private async Task<(int Dispatched, int Failed)> AdmitLoopIterationsAsync(
@@ -312,6 +391,7 @@ internal sealed class RunRecoverer
         FlowRunRecord run,
         IReadOnlyDictionary<string, StepStatus> statuses,
         HashSet<string> dispatched,
+        Dictionary<string, HashSet<int>> iterationsAtWork,
         CancellationToken ct)
     {
         var admitted = 0;
@@ -320,7 +400,7 @@ internal sealed class RunRecoverer
         foreach (var loopKey in LoopBarrier.RunningLoopKeys(flow, statuses))
         {
             var loopMetadata = flow.Manifest.Steps.FindStep(loopKey);
-            if (loopMetadata is not IScopedStep)
+            if (loopMetadata is not IScopedStep scoped)
             {
                 continue;
             }
@@ -331,9 +411,24 @@ internal sealed class RunRecoverer
                 continue;
             }
 
+            // Everything this pass dispatches in the loop belongs to this version's body. A replica of the version that
+            // started the loop must know, or it takes an iteration started here for one with its own entry steps.
+            var bodyVersion = LoopBarrier.ReadBodyVersion(output);
+            if (!string.Equals(bodyVersion, LoopBodyVersion.Of(scoped.Steps), StringComparison.Ordinal))
+            {
+                await LoopBarrier.MarkMixedAsync(ctx, flow, loopKey, iterations, bodyVersion, _outputsRepository, _logger).ConfigureAwait(false);
+            }
+
             var requests = LoopAdmission.NextAdmissions(loopMetadata, loopKey, iterations, statuses, dispatched);
             foreach (var request in requests)
             {
+                // The gate finds unstarted iterations by their entry steps, which a deploy may have changed: an iteration
+                // it takes for unstarted can be at work already, or finished without the new entry step.
+                if (!TryTakeLoopSlot(flow, request.RuntimeStepKey, statuses, dispatched, iterationsAtWork))
+                {
+                    continue;
+                }
+
                 var step = new StepInstance(request.RuntimeStepKey, request.Metadata.Type)
                 {
                     RunId = run.Id,

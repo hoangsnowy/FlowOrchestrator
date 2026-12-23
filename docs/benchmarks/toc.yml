@@ -48,3 +48,6 @@
 
 - name: "ForEach items keep exact numbers (2026-12-23)"
   href: foreach-exact-numbers-2026-12-23.md
+
+- name: "ForEach: a loop body that a deploy changed (2026-12-23)"
+  href: foreach-added-body-step-2026-12-23.md

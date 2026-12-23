@@ -5,7 +5,16 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
+    <!-- The interleaving search runs all of its seeds here; the unit suite runs a tenth of them. -->
+    <DefineConstants>$(DefineConstants);FULL_INTERLEAVING_SEARCH</DefineConstants>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\shared\StoreEngineRig.cs" Link="Shared\StoreEngineRig.cs" />
+    <Compile Include="..\..\unit\FlowOrchestrator.Core.UnitTests\Execution\ManifestDeployHarness.cs" Link="Shared\ManifestDeployHarness.cs" />
+    <Compile Include="..\..\unit\FlowOrchestrator.Core.UnitTests\Execution\InterleavingSim.cs" Link="Shared\InterleavingSim.cs" />
+    <Compile Include="..\..\unit\FlowOrchestrator.Core.UnitTests\Execution\EngineInterleavingTests.cs" Link="Execution\EngineInterleavingTests.cs" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" />

@@ -6,6 +6,42 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed — changing a `ForEach` body could leave the runs inside the loop Running
+
+When a deploy added a step to the body of a loop, an iteration that had already started waited for that step, but
+nothing dispatched it: only startup recovery did, and only for the iterations that had a recorded step when the host
+started. An iteration that was still queued at that moment, or that a replica of the old version ran afterwards, waited
+until the next restart, and the run with it. A deploy that starts the new replicas before it stops the old ones, the
+default in Kubernetes, stranded every run inside such a loop in our tests. It did not matter where in the body the step
+was added, and renaming a body step had the same effect. This affected every runtime and store.
+
+A loop now records the version of its body when it starts, and the engine runs the missing steps when the version differs
+(Information 3024), including after a rollback. Runs already waiting are continued by startup recovery on the first start
+of this version.
+
+- The output of a `ForEach` step has a new property `bodyVersion` next to `iterations`.
+- The older version must run 2.0.2 or later to take part. If you upgrade from 2.0.1 and change a loop body in the same
+  rolling deploy, a loop that starts while both versions are running can still wait until the next restart.
+
+### Fixed — startup recovery ignored `ConcurrencyLimit` for a step added to a `ForEach` body
+
+Recovery started the new step in all finished iterations at once, so a loop limited to 2 could run hundreds of iterations at
+the same time. On Hangfire the burst also filled the delayed-job queue and slowed the shutdown of the old replicas. It now
+starts only what the limit has room for, and the engine resumes the next iteration each time one ends.
+
+### Fixed — a run could stay Running after its last step, when steps were skipped at the same time
+
+With more than one worker, a run whose step failed could stay `Running` although every step was over. The worker that
+recorded the skipped steps had already started the error branch, and left closing the run to it; the error branch finished
+first, saw the skips in progress, and left it to the worker. The more steps the failure skipped, the more likely it was. The
+same could happen between startup recovery and a worker, and when two workers evaluated the same false `When` clause.
+
+### Fixed — cancelling or timing out a run inside a `ForEach` could leave it Running
+
+When a cancel or the run timeout landed while a step was running and the loop body had another step after it, the loop was
+never closed, and the run stayed `Running` until the next restart. The loop is now closed when that step ends, and the
+periodic timeout sweep also closes runs that were already left this way.
+
 ### Fixed — a signal for a step the receiving replica does not know was accepted but woke nothing
 
 When a deploy removed or renamed a `WaitForSignal` step that a run was parked on, a signal sent to it was stored and

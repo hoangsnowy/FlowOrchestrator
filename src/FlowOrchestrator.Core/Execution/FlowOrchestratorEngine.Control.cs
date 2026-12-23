@@ -495,12 +495,14 @@ internal sealed partial class FlowOrchestratorEngine
             }
         }
 
-        // Nothing is waiting on a wake-up timer, so this is not the stuck-forever shape: leave the run
-        // to the ordinary in-flight guard rather than force-closing work that can still complete.
-        if (parked is null)
+        // No open row: whatever is in flight is only claimed or queued. Leave the run to the ordinary guard. A loop alone is
+        // enough to go on: with nothing claimed or queued below, no later step completion closes it.
+        if (parked is null && runningKeys is null)
         {
             return false;
         }
+
+        parked ??= [];
 
         // A claimed or dispatched key with no status row is a worker that is about to record one.
         var claimed = await _runtimeStore.GetClaimedStepKeysAsync(run.Id).ConfigureAwait(false);
