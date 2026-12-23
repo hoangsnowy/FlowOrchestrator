@@ -34,6 +34,11 @@ internal sealed partial class FlowOrchestratorEngine
     /// The steps whose rows were written, when that is not <paramref name="step"/> itself — the trigger path
     /// passes the entry steps it When-skipped. <see langword="null"/> means <paramref name="step"/>.
     /// </param>
+    /// <param name="redelivered">
+    /// <see langword="true"/> to finish what an earlier continuation from <paramref name="step"/> may have left half done
+    /// (<see cref="ContinueAfterRedeliveryAsync"/>): a skip that one claimed but did not record is recorded, and a loop slot it
+    /// may have given away is not given away again.
+    /// </param>
     /// <remarks>
     /// <para>
     /// <b>Frontier, not the run (#189 P0-1, RFC 2.0 §3.5).</b> A step's classification is a function of its own
@@ -77,7 +82,8 @@ internal sealed partial class FlowOrchestratorEngine
         IFlowDefinition flow,
         IStepInstance step,
         IStepResult result,
-        IReadOnlyList<string>? changedStepKeys = null)
+        IReadOnlyList<string>? changedStepKeys = null,
+        bool redelivered = false)
     {
         var runId = ctx.RunId;
 
@@ -114,7 +120,7 @@ internal sealed partial class FlowOrchestratorEngine
             // or settles the loop. A settled loop is a change of its own, evaluated next pass.
             if (changed.Count > 0 || selfLoopKey is not null)
             {
-                var advance = await AdvanceLoopsAsync(ctx, flow, changed, selfLoopKey).ConfigureAwait(false);
+                var advance = await AdvanceLoopsAsync(ctx, flow, changed, selfLoopKey, redelivered).ConfigureAwait(false);
                 selfLoopKey = null;
                 enqueued += advance.Admitted;
                 wroteSinceEnqueue = advance.Wrote || (wroteSinceEnqueue && advance.Admitted == 0);
@@ -138,7 +144,7 @@ internal sealed partial class FlowOrchestratorEngine
 
             if (evaluation.BlockedStepKeys.Count > 0)
             {
-                wroteSinceEnqueue |= await SkipBlockedStepsAsync(ctx, flow, evaluation.BlockedStepKeys, next ??= []).ConfigureAwait(false);
+                wroteSinceEnqueue |= await SkipBlockedStepsAsync(ctx, flow, evaluation.BlockedStepKeys, next ??= [], redelivered).ConfigureAwait(false);
             }
 
             if (!terminationResolved)
@@ -157,7 +163,7 @@ internal sealed partial class FlowOrchestratorEngine
                         continue;
                     }
 
-                    switch (await EvaluateWhenAsync(ctx, flow, readyStepKey).ConfigureAwait(false))
+                    switch (await EvaluateWhenAsync(ctx, flow, readyStepKey, redelivered).ConfigureAwait(false))
                     {
                         case WhenOutcome.Skipped:
                             (next ??= []).Add(readyStepKey);
@@ -258,6 +264,169 @@ internal sealed partial class FlowOrchestratorEngine
             await CompleteActiveRunAsync(runId, termination).ConfigureAwait(false);
             return;
         }
+    }
+
+    /// <summary>
+    /// Continues the run from a step that has finished already, for a delivery of its message that lost the execution claim.
+    /// </summary>
+    /// <param name="ctx">Execution context of the run.</param>
+    /// <param name="flow">The flow being executed.</param>
+    /// <param name="step">The step whose message was delivered again.</param>
+    /// <remarks>
+    /// <para>
+    /// A step's outcome is recorded before the run is continued from it. When the continuation then failed (the store or the
+    /// runtime's queue was unavailable for a moment), the runtime delivered the message again, and that delivery found the
+    /// step claimed and ended. Nothing else continues the run from there, so it stayed Running until a host restarted. This
+    /// delivery now does the rest.
+    /// </para>
+    /// <para>
+    /// It can run next to the first worker's continuation or repeat a finished one: every dispatch goes through the ledger
+    /// and every skip through a claim. A run that is over is left alone, because a newer version of the flow may have steps
+    /// that would be ready in it. A delay the step asked for (<see cref="IStepResult.DelayNextStep"/>) is not recorded
+    /// anywhere and is lost.
+    /// </para>
+    /// <para>
+    /// Only a delivery that lost the claim gets here, never a normal step completion. One keyed read of one row when the
+    /// step is still running elsewhere; otherwise <see cref="CollectRowsWrittenFromAsync"/> and a continuation, plus
+    /// <see cref="CompleteFanOutAsync"/> for every loop around the step.
+    /// </para>
+    /// </remarks>
+    private async Task ContinueAfterRedeliveryAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step)
+    {
+        var statuses = await _runtimeStore.GetStepStatusesAsync(ctx.RunId, [step.Key]).ConfigureAwait(false);
+        if (!statuses.TryGetValue(step.Key, out var status))
+        {
+            return;
+        }
+
+        // A loop is Running from its fan-out until its last iteration, and no worker is busy with it in between. Its output,
+        // written at the fan-out, tells it from a step that is being executed, also when a deploy removed it from the manifest.
+        var isParkedLoop = status == StepStatus.Running
+            && LoopBarrier.TryReadIterationCount(await _outputsRepository.GetStepOutputAsync(ctx.RunId, step.Key).ConfigureAwait(false), out _);
+        if (IsInFlight(status) && !isParkedLoop)
+        {
+            return;
+        }
+
+        if (await _runtimeStore.GetRunStatusAsync(ctx.RunId).ConfigureAwait(false) != StepStatus.Running.ToString())
+        {
+            return;
+        }
+
+        EngineLog.ContinuedAfterRedelivery(_logger, step.Key, ctx.RunId);
+        if (isParkedLoop && flow.Manifest.Steps.FindStep(step.Key) is not IScopedStep)
+        {
+            // No loop in this manifest. A newer version may have made it one: then the message is for a replica that runs it.
+            if (await TryHandBackStepUnknownToManifestAsync(ctx, flow, step).ConfigureAwait(false))
+            {
+                return;
+            }
+
+            // A deploy removed it, and no step of it may be left whose end would close it.
+            _ = await SkipRemovedLoopAsync(ctx.RunId, step.Key).ConfigureAwait(false);
+            status = StepStatus.Skipped;
+        }
+        else if (isParkedLoop)
+        {
+            await CompleteFanOutAsync(ctx, flow, step.Key).ConfigureAwait(false);
+        }
+
+        for (var key = step.Key; RuntimeStepKey.TryGetInnermostScope(key, out var scope); key = scope.ScopeKey)
+        {
+            await CompleteFanOutAsync(ctx, flow, scope.ScopeKey).ConfigureAwait(false);
+        }
+
+        var changed = await CollectRowsWrittenFromAsync(flow, ctx.RunId, step.Key).ConfigureAwait(false);
+        await RunGraphContinuationAsync(ctx, flow, step, new StepResult { Key = step.Key, Status = status }, changed, redelivered: true).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Returns <paramref name="stepKey"/> and every step whose row a continuation from it may have written: the skips that
+    /// follow from it, the loops it settled, and what follows from those.
+    /// </summary>
+    /// <param name="flow">The flow being executed.</param>
+    /// <param name="runId">The run.</param>
+    /// <param name="stepKey">The step that finished.</param>
+    /// <returns>The keys to continue from; the step itself first.</returns>
+    /// <remarks>
+    /// The failed continuation may have stopped at any of them, and a step that has a row does not lead to its dependents
+    /// again. Steps that were executed are not followed: their own message continues the run. Not a full evaluation of the
+    /// graph instead: that finds steps of iterations that have not started, and would dispatch them past the loop's
+    /// concurrency limit. One keyed read per level of the cascade.
+    /// </remarks>
+    private async Task<List<string>> CollectRowsWrittenFromAsync(IFlowDefinition flow, Guid runId, string stepKey)
+    {
+        var topology = FlowTopology.For(flow);
+        List<string> written = [stepKey];
+        var seen = new HashSet<string>(StringComparer.Ordinal) { stepKey };
+        var enclosingLoops = new HashSet<string>(StringComparer.Ordinal);
+        for (var from = 0; from < written.Count;)
+        {
+            var candidates = new HashSet<string>(StringComparer.Ordinal);
+            for (; from < written.Count; from++)
+            {
+                _ = topology.TryAddDependents(flow.Manifest.Steps, written[from], candidates);
+                if (RuntimeStepKey.TryGetInnermostScope(written[from], out var scope))
+                {
+                    // By its place in the key, not by the manifest: a deploy may have removed the loop since it was settled.
+                    enclosingLoops.Add(scope.ScopeKey);
+                    candidates.Add(scope.ScopeKey);
+                }
+            }
+
+            candidates.ExceptWith(seen);
+            if (candidates.Count == 0)
+            {
+                break;
+            }
+
+            seen.UnionWith(candidates);
+            var statuses = await _runtimeStore.GetStepStatusesAsync(runId, candidates).ConfigureAwait(false);
+            written.AddRange(statuses
+                .Where(row => row.Value == StepStatus.Skipped
+                    || (row.Value == StepStatus.Succeeded
+                        && (enclosingLoops.Contains(row.Key) || flow.Manifest.Steps.FindStep(row.Key) is IScopedStep)))
+                .Select(row => row.Key));
+        }
+
+        return written;
+    }
+
+    /// <summary>
+    /// Dispatches the entry steps that a loop's started iterations, and those its concurrency limit has room for, are missing
+    /// because the worker that was dispatching them failed half way.
+    /// </summary>
+    /// <param name="ctx">Execution context of the run.</param>
+    /// <param name="flow">The flow being executed.</param>
+    /// <param name="loopKey">Runtime key of the loop step.</param>
+    /// <remarks>
+    /// <see cref="AdvanceLoopAsync"/> takes an unlimited loop as completely fanned out and an iteration with one entry step as
+    /// started, which holds unless a dispatch failed. O(iterations up to the end of the window), and only for a message that
+    /// was delivered again. A loop that is mixed is left to <see cref="CatchUpLoopAsync"/>, which looks at every step anyway.
+    /// </remarks>
+    private async Task CompleteFanOutAsync(IExecutionContext ctx, IFlowDefinition flow, string loopKey)
+    {
+        if (flow.Manifest.Steps.FindStep(loopKey) is not IScopedStep { Steps.Count: > 0 } scoped)
+        {
+            return;
+        }
+
+        var output = await _outputsRepository.GetStepOutputAsync(ctx.RunId, loopKey).ConfigureAwait(false);
+        if (!LoopBarrier.TryReadIterationCount(output, out var iterations)
+            || !string.Equals(LoopBarrier.ReadBodyVersion(output), LoopBodyVersion.Of(scoped.Steps), StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        var loop = await _runtimeStore.GetStepStatusesAsync(ctx.RunId, [loopKey]).ConfigureAwait(false);
+        if (!loop.TryGetValue(loopKey, out var status) || status != StepStatus.Running)
+        {
+            return;
+        }
+
+        var settled = await CountSettledIterationsAsync(ctx.RunId, loopKey, iterations, scoped).ConfigureAwait(false);
+        var window = (int)Math.Min(iterations, (long)settled + LoopAdmission.ConcurrencyLimitOf(scoped as StepMetadata));
+        await AdmitWindowAsync(ctx, flow, loopKey, LoopAdmission.EntrySteps(scoped), iterations, settled: 0, limit: window).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -363,14 +532,15 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="flow">The flow being executed.</param>
     /// <param name="blockedStepKeys">Steps whose dependencies reached a terminal status they do not accept.</param>
     /// <param name="skipped">Receives the key of every step this call skipped, for the next pass's frontier.</param>
+    /// <param name="redelivered">See <see cref="TryClaimForSkipAsync"/>.</param>
     /// <returns><see langword="true"/> when this call skipped a step.</returns>
     /// <remarks>O(1) store calls per blocked step: a claim, plus a skip write when the claim is won.</remarks>
-    private async Task<bool> SkipBlockedStepsAsync(IExecutionContext ctx, IFlowDefinition flow, IReadOnlyList<string> blockedStepKeys, List<string> skipped)
+    private async Task<bool> SkipBlockedStepsAsync(IExecutionContext ctx, IFlowDefinition flow, IReadOnlyList<string> blockedStepKeys, List<string> skipped, bool redelivered)
     {
         var any = false;
         foreach (var blockedStepKey in blockedStepKeys)
         {
-            var recorded = await TrySkipBlockedStepAsync(ctx, flow, blockedStepKey).ConfigureAwait(false);
+            var recorded = await TrySkipBlockedStepAsync(ctx, flow, blockedStepKey, redelivered).ConfigureAwait(false);
             if (recorded)
             {
                 skipped.Add(blockedStepKey);
@@ -388,20 +558,17 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="ctx">Execution context of the run.</param>
     /// <param name="flow">The flow being executed.</param>
     /// <param name="blockedStepKey">The step whose dependencies reached a terminal status it does not accept.</param>
+    /// <param name="redelivered">See <see cref="TryClaimForSkipAsync"/>.</param>
     /// <returns><see langword="true"/> when this call recorded the skip.</returns>
-    private async Task<bool> TrySkipBlockedStepAsync(IExecutionContext ctx, IFlowDefinition flow, string blockedStepKey)
+    private async Task<bool> TrySkipBlockedStepAsync(IExecutionContext ctx, IFlowDefinition flow, string blockedStepKey, bool redelivered = false)
     {
-        if (!await _runtimeStore.TryClaimStepAsync(ctx.RunId, blockedStepKey).ConfigureAwait(false))
+        if (!await TryClaimForSkipAsync(ctx.RunId, blockedStepKey, redelivered).ConfigureAwait(false))
         {
             return false;
         }
 
         var metadata = flow.Manifest.Steps.FindStep(blockedStepKey);
-        await _runtimeStore.RecordSkippedStepAsync(
-            ctx.RunId,
-            blockedStepKey,
-            metadata?.Type ?? "Unknown",
-            StepSkipReasons.PrerequisitesUnmet).ConfigureAwait(false);
+        await RecordClaimedSkipAsync(ctx.RunId, blockedStepKey, metadata?.Type ?? "Unknown", StepSkipReasons.PrerequisitesUnmet, traceJson: null).ConfigureAwait(false);
 
         if (_observabilityOptions.EnableOpenTelemetry)
         {
@@ -417,6 +584,61 @@ internal sealed partial class FlowOrchestratorEngine
         return true;
     }
 
+    /// <summary>Claims a step that is about to be recorded Skipped.</summary>
+    /// <param name="runId">The run.</param>
+    /// <param name="stepKey">The step to skip.</param>
+    /// <param name="redelivered">Whether an earlier continuation may have claimed the step and then failed to record the skip.</param>
+    /// <returns><see langword="true"/> when the caller must record the skip.</returns>
+    /// <remarks>
+    /// No worker executes a step that is to be skipped, so its claim belongs to one that is recording the skip, or failed while
+    /// doing so. That claim never expires and is indistinguishable from work in flight: it kept the run open for ever. A
+    /// repeated continuation therefore records the skip itself while the step has no row. Two workers doing so write the same
+    /// row. O(1): one claim, and one keyed read when a repeated continuation loses it.
+    /// </remarks>
+    private async Task<bool> TryClaimForSkipAsync(Guid runId, string stepKey, bool redelivered)
+    {
+        if (await _runtimeStore.TryClaimStepAsync(runId, stepKey).ConfigureAwait(false))
+        {
+            return true;
+        }
+
+        return redelivered
+            && !(await _runtimeStore.GetStepStatusesAsync(runId, [stepKey]).ConfigureAwait(false)).ContainsKey(stepKey);
+    }
+
+    /// <summary>
+    /// Records the skip of a step this call claimed. When that fails, the claim is released before the failure propagates, as
+    /// after a failed start write: a claim without a row reads as work in flight.
+    /// </summary>
+    /// <param name="runId">The run.</param>
+    /// <param name="stepKey">The claimed step.</param>
+    /// <param name="stepType">Its handler type.</param>
+    /// <param name="reason">Why it is skipped.</param>
+    /// <param name="traceJson">The evaluated <c>When</c> clause, or <see langword="null"/>.</param>
+    private async Task RecordClaimedSkipAsync(Guid runId, string stepKey, string stepType, string reason, string? traceJson)
+    {
+        try
+        {
+            await (traceJson is null
+                ? _runtimeStore.RecordSkippedStepAsync(runId, stepKey, stepType, reason)
+                : _runtimeStore.RecordSkippedStepAsync(runId, stepKey, stepType, reason, traceJson)).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Catch-all-and-rethrow: never swallowed.
+            try
+            {
+                await _runtimeStore.ReleaseStepClaimAsync(runId, stepKey).ConfigureAwait(false);
+            }
+            catch (Exception releaseFailure) when (releaseFailure is not OperationCanceledException)
+            {
+                EngineLog.StepSkipTrackingFailed(_logger, releaseFailure, stepKey);
+            }
+
+            throw;
+        }
+    }
+
     /// <summary>
     /// Advances the loops that the rows in <paramref name="changed"/> belong to — the innermost loop enclosing
     /// each key — plus <paramref name="selfLoopKey"/> when it is a loop step: admits the iterations a freed
@@ -426,6 +648,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="flow">The flow being executed.</param>
     /// <param name="changed">Steps whose rows were written since the previous pass.</param>
     /// <param name="selfLoopKey">The completed step itself, considered when it is a scoped step; otherwise <see langword="null"/>.</param>
+    /// <param name="redelivered">Whether an earlier continuation may have advanced the loops for the same rows already.</param>
     /// <returns>
     /// The number of steps enqueued, the steps whose dependents the next pass has to look at (the loops this call moved to a
     /// terminal status, and body steps it skipped), and whether any row was written.
@@ -448,7 +671,8 @@ internal sealed partial class FlowOrchestratorEngine
         IExecutionContext ctx,
         IFlowDefinition flow,
         List<string> changed,
-        string? selfLoopKey)
+        string? selfLoopKey,
+        bool redelivered)
     {
         // Loop key → the iterations of it that a changed key belongs to; null means "consider the loop as a
         // whole" (the completed step is the loop itself).
@@ -483,7 +707,7 @@ internal sealed partial class FlowOrchestratorEngine
         List<string>? written = null;
         foreach (var (loopKey, touched) in loops)
         {
-            var advance = await AdvanceLoopAsync(ctx, flow, loopKey, touched, changed).ConfigureAwait(false);
+            var advance = await AdvanceLoopAsync(ctx, flow, loopKey, touched, changed, redelivered).ConfigureAwait(false);
             admitted += advance.Admitted;
             wrote |= advance.Wrote || advance.Settled;
             if (advance.Settled)
@@ -511,6 +735,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// The iterations a changed row belongs to, or <see langword="null"/> when the loop step itself completed.
     /// </param>
     /// <param name="changed">The changed rows themselves.</param>
+    /// <param name="redelivered">Whether an earlier continuation may have advanced the loop for the same rows already.</param>
     /// <returns>The entry steps enqueued, and whether the loop is now terminal (settled by this or another worker).</returns>
     /// <remarks>
     /// <para>
@@ -553,7 +778,8 @@ internal sealed partial class FlowOrchestratorEngine
         IFlowDefinition flow,
         string loopKey,
         HashSet<int>? touchedIterations,
-        List<string> changed)
+        List<string> changed,
+        bool redelivered)
     {
         var metadata = flow.Manifest.Steps.FindStep(loopKey);
         if (metadata is not IScopedStep { Steps.Count: > 0 } scoped)
@@ -573,7 +799,7 @@ internal sealed partial class FlowOrchestratorEngine
         var bodyVersion = LoopBarrier.ReadBodyVersion(output);
         if (!string.Equals(bodyVersion, LoopBodyVersion.Of(scoped.Steps), StringComparison.Ordinal))
         {
-            return await CatchUpLoopAsync(ctx, flow, loopKey, scoped, iterations, bodyVersion, touchedIterations, changed).ConfigureAwait(false);
+            return await CatchUpLoopAsync(ctx, flow, loopKey, scoped, iterations, bodyVersion, touchedIterations, changed, redelivered).ConfigureAwait(false);
         }
 
         var last = iterations - 1;
@@ -690,10 +916,12 @@ internal sealed partial class FlowOrchestratorEngine
     }
 
     /// <summary>
-    /// Dispatches the entry steps of every iteration in <c>[settled, min(iterations, settled + limit))</c> that
-    /// has no entry status row, and returns how many dispatches this call won.
+    /// Dispatches the entry steps without a status row of every iteration in
+    /// <c>[settled, min(iterations, settled + limit))</c>, and returns how many dispatches this call won.
     /// </summary>
     /// <remarks>
+    /// Each entry step on its own: an iteration can have one of them and miss another when the worker that was starting it
+    /// failed between the two.
     /// One keyed read of at most <c>limit · |entries|</c> rows, then one ledger insert per entry step of each
     /// iteration without a row — which absorbs the iterations already dispatched but not yet started, and a
     /// concurrent admission of the same iteration on another worker. Template inputs only:
@@ -731,23 +959,13 @@ internal sealed partial class FlowOrchestratorEngine
         for (var index = settled; index < end; index++)
         {
             var offset = (index - settled) * entries.Count;
-            var started = false;
             for (var i = 0; i < entries.Count; i++)
             {
                 if (statuses.ContainsKey(keys[offset + i]))
                 {
-                    started = true;
-                    break;
+                    continue;
                 }
-            }
 
-            if (started)
-            {
-                continue;
-            }
-
-            for (var i = 0; i < entries.Count; i++)
-            {
                 var childStep = new StepInstance(keys[offset + i], entries[i].Value.Type)
                 {
                     RunId = ctx.RunId,
@@ -855,7 +1073,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// and persists the evaluation trace for dashboard display.
     /// </summary>
     /// <returns>Whether the step may be dispatched, was skipped here, or is being skipped by another worker.</returns>
-    private async Task<WhenOutcome> EvaluateWhenAsync(IExecutionContext ctx, IFlowDefinition flow, string stepKey)
+    private async Task<WhenOutcome> EvaluateWhenAsync(IExecutionContext ctx, IFlowDefinition flow, string stepKey, bool redelivered = false)
     {
         var metadata = flow.Manifest.Steps.FindStep(stepKey);
         if (metadata is null || metadata.RunAfter.Count == 0)
@@ -901,14 +1119,14 @@ internal sealed partial class FlowOrchestratorEngine
             return WhenOutcome.Run;
         }
 
-        if (!await _runtimeStore.TryClaimStepAsync(ctx.RunId, stepKey).ConfigureAwait(false))
+        if (!await TryClaimForSkipAsync(ctx.RunId, stepKey, redelivered).ConfigureAwait(false))
         {
             return WhenOutcome.TakenByAnotherWorker;
         }
 
         var traceJson = JsonSerializer.Serialize(trace, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         var reason = $"When clause '{trace.Expression}' evaluated to false ({trace.Resolved}).";
-        await _runtimeStore.RecordSkippedStepAsync(ctx.RunId, stepKey, metadata.Type, reason, traceJson).ConfigureAwait(false);
+        await RecordClaimedSkipAsync(ctx.RunId, stepKey, metadata.Type, reason, traceJson).ConfigureAwait(false);
 
         whenActivity?.SetTag("flow.when.expression", trace.Expression);
         whenActivity?.SetTag("flow.when.resolved", trace.Resolved);

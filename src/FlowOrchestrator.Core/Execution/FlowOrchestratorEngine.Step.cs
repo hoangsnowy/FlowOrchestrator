@@ -102,6 +102,7 @@ internal sealed partial class FlowOrchestratorEngine
                         new KeyValuePair<string, object?>("step_key", MetricStepKey.For(step.Key)));
                 }
 
+                await ContinueAfterRedeliveryAsync(ctx, flow, step).ConfigureAwait(false);
                 return null;
             }
 
@@ -456,7 +457,17 @@ internal sealed partial class FlowOrchestratorEngine
                 }
             }
 
-            await RunGraphContinuationAsync(ctx, flow, step, result).ConfigureAwait(false);
+            if (lease is { Fence: > 1 })
+            {
+                // An earlier attempt whose outcome could not be written may have continued the run from this step already, and
+                // stopped half way. Only for a step that was taken over or started again; see ContinueAfterRedeliveryAsync.
+                var written = await CollectRowsWrittenFromAsync(flow, ctx.RunId, step.Key).ConfigureAwait(false);
+                await RunGraphContinuationAsync(ctx, flow, step, result, written, redelivered: true).ConfigureAwait(false);
+            }
+            else
+            {
+                await RunGraphContinuationAsync(ctx, flow, step, result).ConfigureAwait(false);
+            }
 
             if (result.ReThrow)
             {

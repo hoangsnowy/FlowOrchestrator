@@ -97,6 +97,9 @@ internal static partial class EngineLog
     [LoggerMessage(EventId = 3025, Level = LogLevel.Debug, Message = "Dispatched step {StepKey} of run {RunId} in a loop whose body changed while the run was inside it.")]
     public static partial void MissingLoopStepDispatched(ILogger logger, string stepKey, Guid runId);
 
+    [LoggerMessage(EventId = 3026, Level = LogLevel.Debug, Message = "Step {StepKey} of run {RunId} was delivered again after it had finished; continuing the run from it in case the first delivery could not.")]
+    public static partial void ContinuedAfterRedelivery(ILogger logger, string stepKey, Guid runId);
+
     [LoggerMessage(EventId = 3030, Level = LogLevel.Warning, Message = "Took over the expired execution lease of step {StepKey} (fence {Fence}); the worker that held it stopped renewing it, so the step runs again here.")]
     public static partial void StepLeaseTakenOver(ILogger logger, string stepKey, long fence);
 

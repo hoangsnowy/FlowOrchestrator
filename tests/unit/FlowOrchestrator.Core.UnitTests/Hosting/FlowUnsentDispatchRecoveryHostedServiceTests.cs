@@ -68,10 +68,10 @@ public sealed class FlowUnsentDispatchRecoveryHostedServiceTests
     }
 
     [Fact]
-    public async Task A_row_for_an_unregistered_flow_or_an_undeclared_step_is_left_alone()
+    public async Task A_row_for_an_unregistered_flow_is_left_alone()
     {
         // Arrange
-        Lease([new UnsentDispatch(Guid.NewGuid(), Guid.NewGuid(), "a"), new UnsentDispatch(Guid.NewGuid(), _flow.Id, "gone")]);
+        Lease([new UnsentDispatch(Guid.NewGuid(), Guid.NewGuid(), "a")]);
 
         // Act
         var count = await CreateRecoverer().RecoverAsync(Timeout, CancellationToken.None);
@@ -79,7 +79,27 @@ public sealed class FlowUnsentDispatchRecoveryHostedServiceTests
         // Assert
         Assert.Equal(0, count);
         Assert.Empty(_dispatcher.ReceivedCalls());
-        Assert.Equal(2, LoggedEventIds().Count(id => id == 5042));
+        Assert.Single(LoggedEventIds(), 5042);
+    }
+
+    /// <summary>
+    /// The engine decides about it: Skipped when a deploy removed the step, back to the queue when this host is the older one.
+    /// Left alone, the row counted as work in flight and the run stayed open.
+    /// </summary>
+    [Fact]
+    public async Task A_row_for_a_step_the_manifest_does_not_contain_is_redelivered()
+    {
+        // Arrange
+        var row = new UnsentDispatch(Guid.NewGuid(), _flow.Id, "gone");
+        Lease([row]);
+
+        // Act
+        var count = await CreateRecoverer().RecoverAsync(Timeout, CancellationToken.None);
+
+        // Assert
+        Assert.Equal(1, count);
+        await _dispatcher.Received(1).EnqueueStepAsync(
+            Arg.Is<IExecutionContext>(c => c.RunId == row.RunId), _flow, Arg.Is<IStepInstance>(s => s.Key == "gone" && s.Inputs.Count == 0), CancellationToken.None);
     }
 
     [Fact]

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Execution;
+using FlowOrchestrator.Core.Storage;
 using FlowOrchestrator.InMemory;
 using FlowOrchestrator.Testing.Shared;
 using static FlowOrchestrator.Core.Tests.Execution.ManifestDeployHarness;
@@ -120,6 +121,47 @@ public sealed class EngineInterleavingTests
             if (over > limit || twice.Count > 0 || sim.Violations.Count > 0 || sim.RunStatus(runId) == "Running")
             {
                 failures.Add($"seed {seed}: limit {limit}, items {items}, peak {over}, {sim.RunStatus(runId)}, twice [{string.Join(",", twice)}], {string.Join(";", sim.Violations)}");
+            }
+        }
+
+        Report(failures, seeds);
+    }
+
+    /// <summary>
+    /// The store and the queue fail now and then while several workers finish steps. A failed message is delivered again, and
+    /// once the store is back every run must end without a restart, within the limit, and with no step repeated that had
+    /// recorded its outcome.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 0.01, 800)]
+    [InlineData(3, 0.01, 1500)]
+    [InlineData(3, 0.05, 1500)]
+    public async Task UnchangedLoop_CallsFailNowAndThen_TheRunStillEnds_WithinTheLimit(int workers, double faultRate, int seeds)
+    {
+        // Arrange
+        var failures = new List<string>();
+        foreach (var seed in Seeds(seeds))
+        {
+            var sim = new InterleavingSim(seed, faultRate: faultRate);
+            var limit = sim.Random.Next(1, 4);
+            var items = sim.Random.Next(1, 6);
+            var body = RandomBody(sim.Random, ["a", "b", "c", "d"], nested: true);
+            sim.Outcome = Failing(seed);
+            var over = 0;
+
+            // Act
+            await sim.StartReplicaAsync(0, Version("1", limit, items, body), recover: false);
+            var runId = sim.Trigger(0);
+            sim.Observe = s => over = Math.Max(over, ActiveIterations(s, runId).Count);
+            sim.Drain(workers);
+            sim.RecoverWithoutRestart(0, workers);
+
+            // Assert
+            var repeated = sim.Executions.GroupBy(e => e.Key).Where(g => g.Count() > 1 + sim.Faults.GetValueOrDefault(g.Key)).Select(g => g.Key).ToList();
+            if (over > limit || repeated.Count > 0 || sim.Violations.Count > 0 || sim.RunStatus(runId) == "Running")
+            {
+                var open = string.Join(",", sim.Statuses(runId).Where(s => s.Value is StepStatus.Running or StepStatus.Pending).Select(s => s.Key));
+                failures.Add($"seed {seed}: limit {limit}, items {items}, body {string.Join("; ", body.Select(s => $"{s.Key}<-{string.Join(",", s.Value.RunAfter.Keys)}"))}, peak {over}, {sim.RunStatus(runId)} open [{open}], repeated [{string.Join(",", repeated)}], {string.Join(";", sim.Violations)}");
             }
         }
 
@@ -320,6 +362,65 @@ public sealed class EngineInterleavingTests
                 {
                     failures.Add($"{picture}: no row for {string.Join(",", missing)}");
                 }
+            }
+        }
+
+        Report(failures, seeds);
+    }
+
+    /// <summary>
+    /// The same deploys while the store and the queue fail now and then: once the store is back the last version, alone, must
+    /// bring every run to its end.
+    /// </summary>
+    /// <remarks>
+    /// Without a restart, except for one fault: a worker claims a step to skip it, and neither the skip nor the release of the
+    /// claim can be written. A deploy that makes the step due instead of skipped leaves it claimed by nobody, which only the
+    /// recovery of the next start can tell from work in progress. <paramref name="claimsFail"/> adds that fault and one restart.
+    /// </remarks>
+    [Theory]
+    [InlineData(0.01, false, 1500)]
+    [InlineData(0.05, false, 1500)]
+    [InlineData(0.05, true, 1500)]
+    public async Task ChangedLoop_CallsFailNowAndThen_TheRunStillEnds(double faultRate, bool claimsFail, int seeds)
+    {
+        // Arrange
+        var failures = new List<string>();
+        foreach (var seed in Seeds(seeds))
+        {
+            var sim = new InterleavingSim(seed, faultRate: faultRate) 
+            {
+                NeverFails = claimsFail ? [] : [nameof(IFlowRunRuntimeStore.TryClaimStepAsync), nameof(IFlowRunRuntimeStore.ReleaseStepClaimAsync)]
+            };
+            var random = sim.Random;
+            var workers = random.Next(1, 5);
+            var items = random.Next(2, 7);
+            var versions = RandomVersions(random, items, nested: true, sameLimit: true);
+            sim.Outcome = Failing(seed);
+
+            // Act
+            await sim.StartReplicaAsync(0, versions[0], recover: false);
+            var runId = sim.Trigger(0);
+            for (var v = 1; v < versions.Count; v++)
+            {
+                Advance(sim, workers, random.Next(0, 300));
+                sim.StopReplica(v - 1);
+                sim.Drain(workers);
+                await sim.StartReplicaAsync(v, versions[v], recover: false);
+            }
+
+            sim.Drain(workers);
+            sim.RecoverWithoutRestart(versions.Count - 1, workers);
+            if (claimsFail)
+            {
+                await sim.StartReplicaAsync(versions.Count, versions[^1], recover: true);
+                sim.RecoverWithoutRestart(versions.Count, workers);
+            }
+
+            // Assert
+            if (sim.Violations.Count > 0 || sim.RunStatus(runId) == "Running")
+            {
+                var open = string.Join(",", sim.Statuses(runId).Where(s => s.Value is StepStatus.Running or StepStatus.Pending).Select(s => s.Key));
+                failures.Add($"seed {seed}: workers {workers}, items {items}, bodies {string.Join(" => ", versions.Select(Describe))}, {sim.RunStatus(runId)} open [{open}], {string.Join(";", sim.Violations)}");
             }
         }
 
