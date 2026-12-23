@@ -152,7 +152,12 @@ internal sealed partial class FlowOrchestratorEngine
                 return new LoopAdvance(admitted, await SettleLoopAsync(runId, loopKey, iterations).ConfigureAwait(false), skipped, wrote);
             }
 
-            var freed = redelivered && atWork.Count > 0 ? 0 : freedSlots;
+            // When the loop itself continues (a second fan-out, or a repeated message) or a message is repeated, nothing says that
+            // a slot is free. With no iteration at work one is given away all the same, to the first that can go on.
+            var freed = touchedIterations is not null && !redelivered ? freedSlots
+                : atWork.Count > 0 ? 0
+                : idle > 0 ? 1
+                : freedSlots;
             var slots = Math.Max((long)freed, (long)limit - atWork.Count - idle);
             var skippedHere = false;
             foreach (var index in open.Where(index => !atWork.Contains(index)))

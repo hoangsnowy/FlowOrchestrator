@@ -157,10 +157,8 @@ public sealed class EngineInterleavingTests
             sim.RecoverWithoutRestart(0, workers);
 
             // Assert
-            // A loop step that failed fans out a second time and then counts as changed, so it may be one over for a moment.
-            var allowed = sim.Faults.ContainsKey("each") ? limit + 1 : limit;
             var repeated = sim.Executions.GroupBy(e => e.Key).Where(g => g.Count() > 1 + sim.Faults.GetValueOrDefault(g.Key)).Select(g => g.Key).ToList();
-            if (over > allowed || repeated.Count > 0 || sim.Violations.Count > 0 || sim.RunStatus(runId) == "Running")
+            if (over > limit || repeated.Count > 0 || sim.Violations.Count > 0 || sim.RunStatus(runId) == "Running")
             {
                 var open = string.Join(",", sim.Statuses(runId).Where(s => s.Value is StepStatus.Running or StepStatus.Pending).Select(s => s.Key));
                 failures.Add($"seed {seed}: limit {limit}, items {items}, body {string.Join("; ", body.Select(s => $"{s.Key}<-{string.Join(",", s.Value.RunAfter.Keys)}"))}, peak {over}, {sim.RunStatus(runId)} open [{open}], repeated [{string.Join(",", repeated)}], {string.Join(";", sim.Violations)}");

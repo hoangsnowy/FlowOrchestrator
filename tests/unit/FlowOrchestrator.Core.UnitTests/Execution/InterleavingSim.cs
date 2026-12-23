@@ -37,7 +37,7 @@ internal sealed class InterleavingSim
     private readonly List<TaskCompletionSource> _suspended = [];
     private readonly List<Task> _tasks = [];
     private readonly List<(IStepInstance Step, string MessageId)> _queue = [];
-    private readonly Dictionary<string, string> _lastMessage = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (IStepInstance Step, string MessageId)> _lastMessage = new(StringComparer.Ordinal);
     private int _messages;
     private readonly Dictionary<int, (FlowOrchestratorEngine Engine, IFlowDefinition Flow)> _replicas = [];
     private readonly Dictionary<string, int> _attempts = new(StringComparer.Ordinal);
@@ -190,7 +190,11 @@ internal sealed class InterleavingSim
     /// Queues a step once more: another message for it, as a signal or a sweep sends one, or the last message sent for it again.
     /// </summary>
     public void Redeliver(Guid runId, string key, bool sameMessage = false)
-        => _queue.Add((new StepInstance(key, "Work") { RunId = runId }, sameMessage ? _lastMessage[key] : NextMessageId()));
+        => _queue.Add(sameMessage ? (Copy(_lastMessage[key].Step), _lastMessage[key].MessageId) : (new StepInstance(key, "Work") { RunId = runId }, NextMessageId()));
+
+    /// <summary>What a queue keeps of a step: the engine changes the inputs of the one it is handed.</summary>
+    private static StepInstance Copy(IStepInstance step)
+        => new(step.Key, step.Type) { RunId = step.RunId, Inputs = new Dictionary<string, object?>(step.Inputs) };
 
     private string NextMessageId() => $"m{++_messages}";
 
@@ -354,13 +358,14 @@ internal sealed class InterleavingSim
 
     private async Task RunAsync(FlowOrchestratorEngine engine, IFlowDefinition flow, IStepInstance step, string messageId)
     {
+        var message = Copy(step);
         try
         {
             await engine.RunStepAsync(new CoreExecutionContext { RunId = step.RunId, JobId = messageId }, flow, step);
         }
         catch (TimeoutException) when (_faultRate > 0)
         {
-            _queue.Add((step, messageId));
+            _queue.Add((message, messageId));
         }
         finally
         {
@@ -425,8 +430,9 @@ internal sealed class InterleavingSim
             await owner.YieldAsync().ConfigureAwait(false);
             owner.MaybeFail("Enqueue", afterEffect: false);
             owner.Trace?.Add($"{Worker.Value} QUEUE {step.Key}");
-            var messageId = owner._lastMessage[step.Key] = owner.NextMessageId();
-            owner._queue.Add((step, messageId));
+            var messageId = owner.NextMessageId();
+            owner._lastMessage[step.Key] = (Copy(step), messageId);
+            owner._queue.Add((Copy(step), messageId));
             owner.Dispatches.Add(step.Key);
             owner.MaybeFail("Enqueue", afterEffect: true);
             return messageId;

@@ -174,6 +174,8 @@ internal sealed class FlowSignalDispatcher : IFlowSignalDispatcher
         ctx.TriggerData = await _outputsRepository.GetTriggerDataAsync(runId).ConfigureAwait(false);
         ctx.TriggerHeaders = await _outputsRepository.GetTriggerHeadersAsync(runId).ConfigureAwait(false);
 
+        // The step's own scheduled check is still under way, and a second nudge may follow: the ones that come too late end at once.
+        inputs[FlowOrchestratorEngine.RecheckInput] = true;
         var mustDelay = await RequiresDelayedResumeAsync(runId, result.StepKey).ConfigureAwait(false);
 
         var step = new StepInstance(result.StepKey, stepType)

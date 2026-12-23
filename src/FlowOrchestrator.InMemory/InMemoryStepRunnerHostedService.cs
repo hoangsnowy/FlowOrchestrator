@@ -110,7 +110,7 @@ internal sealed partial class InMemoryStepRunnerHostedService : BackgroundServic
         {
             await using var scope = _scopeFactory.CreateAsyncScope();
             var engine = scope.ServiceProvider.GetRequiredService<IFlowOrchestrator>();
-            await engine.RunStepAsync(envelope.Context, envelope.Flow, envelope.Step, stoppingToken)
+            await engine.RunStepAsync(ContextOf(envelope), envelope.Flow, envelope.Step, stoppingToken)
                         .ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -122,6 +122,19 @@ internal sealed partial class InMemoryStepRunnerHostedService : BackgroundServic
             semaphore.Release();
         }
     }
+
+    /// <summary>
+    /// The envelope's context with the envelope's id as job id, by which the engine tells a late message from the one that
+    /// executed the step. A copy: the steps a continuation dispatches share one context.
+    /// </summary>
+    private static Core.Execution.ExecutionContext ContextOf(InMemoryStepEnvelope envelope) => new()
+    {
+        RunId = envelope.Context.RunId,
+        PrincipalId = envelope.Context.PrincipalId,
+        TriggerData = envelope.Context.TriggerData,
+        TriggerHeaders = envelope.Context.TriggerHeaders,
+        JobId = envelope.EnvelopeId,
+    };
 
     /// <summary>
     /// Waits for every step still running to return. Runs once the channel loop has ended (shutdown); the

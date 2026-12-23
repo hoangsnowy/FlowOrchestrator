@@ -178,7 +178,7 @@ public sealed class ServiceBusCronOutageTests
         public static IFlowRunControlStore Create(IFlowRunControlStore inner, string from, int count)
         {
             var proxy = Create<IFlowRunControlStore, ControlProxy>();
-            var self = (ControlProxy)(object)proxy;
+            var self = (ControlProxy)proxy;
             (self._inner, self._from, self._left) = (inner, from, count);
             return proxy;
         }
