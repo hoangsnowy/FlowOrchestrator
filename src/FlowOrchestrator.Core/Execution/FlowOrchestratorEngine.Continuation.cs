@@ -301,8 +301,15 @@ internal sealed partial class FlowOrchestratorEngine
 
         // A loop is Running from its fan-out until its last iteration, and no worker is busy with it in between. Its output,
         // written at the fan-out, tells it from a step that is being executed, also when a deploy removed it from the manifest.
-        var isParkedLoop = status == StepStatus.Running
-            && LoopBarrier.TryReadIterationCount(await _outputsRepository.GetStepOutputAsync(ctx.RunId, step.Key).ConfigureAwait(false), out _);
+        // Without the manifest the body version has to be there as well: a handler's own output may count iterations too.
+        var isLoop = flow.Manifest.Steps.FindStep(step.Key) is IScopedStep;
+        var isParkedLoop = false;
+        if (status == StepStatus.Running)
+        {
+            var output = await _outputsRepository.GetStepOutputAsync(ctx.RunId, step.Key).ConfigureAwait(false);
+            isParkedLoop = LoopBarrier.TryReadIterationCount(output, out _) && (isLoop || LoopBarrier.ReadBodyVersion(output) is not null);
+        }
+
         if (IsInFlight(status) && !isParkedLoop)
         {
             return;
@@ -314,7 +321,7 @@ internal sealed partial class FlowOrchestratorEngine
         }
 
         EngineLog.ContinuedAfterRedelivery(_logger, step.Key, ctx.RunId);
-        if (isParkedLoop && flow.Manifest.Steps.FindStep(step.Key) is not IScopedStep)
+        if (isParkedLoop && !isLoop)
         {
             // No loop in this manifest. A newer version may have made it one: then the message is for a replica that runs it.
             if (await TryHandBackStepUnknownToManifestAsync(ctx, flow, step).ConfigureAwait(false))

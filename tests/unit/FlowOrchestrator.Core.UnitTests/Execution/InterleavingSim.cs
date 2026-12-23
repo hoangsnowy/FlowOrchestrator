@@ -169,6 +169,23 @@ internal sealed class InterleavingSim
     /// <summary>Starts one pass of the periodic timeout and cancel sweep.</summary>
     public void Sweep(int replica) => Start(() => _replicas[replica].Engine.EnforceDueTimeoutsAsync(CancellationToken.None));
 
+    /// <summary>Queues the message of a step once more.</summary>
+    public void Redeliver(Guid runId, string key) => _queue.Add(new StepInstance(key, "Work") { RunId = runId });
+
+    /// <summary>Another worker has claimed the step and is executing it; an earlier attempt left <paramref name="outputJson"/>.</summary>
+    public async Task HoldOnAnotherWorkerAsync(Guid runId, string key, string? outputJson)
+    {
+        Assert.True(await Store.TryClaimStepAsync(runId, key));
+        await Store.RecordStepStartAsync(runId, key, "Work", null, null);
+        if (outputJson is not null)
+        {
+            var step = new StepInstance(key, "Work") { RunId = runId };
+            using var output = System.Text.Json.JsonDocument.Parse(outputJson);
+            await _outputs.SaveStepOutputAsync(
+                new CoreExecutionContext { RunId = runId }, _replicas.Values.First().Flow, step, new StepResult { Key = key, Result = output.RootElement.Clone() });
+        }
+    }
+
     /// <summary>Runs one queued step to its end, alone.</summary>
     public void RunAlone(int replica, string key)
     {
@@ -257,7 +274,7 @@ internal sealed class InterleavingSim
     /// <param name="afterEffect">Whether the call has taken effect.</param>
     internal void MaybeFail(string call, bool afterEffect)
     {
-        if (_faultRate == 0 || _faultsEnd || NeverFails.Contains(call) || Worker.Value is not { } worker || _random.NextDouble() >= _faultRate / 2)
+        if (_faultRate <= 0 || _faultsEnd || NeverFails.Contains(call) || Worker.Value is not { } worker || _random.NextDouble() >= _faultRate / 2)
         {
             return;
         }

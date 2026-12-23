@@ -91,7 +91,7 @@ public sealed class FlowStepLeaseShutdownTests
     {
         // Arrange - a host whose start failed is disposed without being stopped.
         _store.LeaseExpiredStepLeasesAsync(Arg.Any<TimeSpan>(), Arg.Any<int>()).Returns([]);
-        var sut = CreateService();
+        using var sut = CreateService();
         await sut.StartAsync(CancellationToken.None);
 
         // Act
