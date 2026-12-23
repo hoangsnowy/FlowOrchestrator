@@ -54,6 +54,7 @@ internal sealed class StoreOutageScenario : IScenario
 
         var rng = new Random(options.Seed);
         var triggered = 0;
+        DateTimeOffset? outageMinute = null;
         for (var outage = 1; outage <= Outages; outage++)
         {
             if (outage == 2)
@@ -67,12 +68,14 @@ internal sealed class StoreOutageScenario : IScenario
             var answers = await Task.WhenAll(Enumerable.Range(0, runsPerOutage).Select(i => set.TriggerAsync(flow, $"outage-{round}-{i}"))).ConfigureAwait(false);
             triggered += answers.Count(a => a is not null);
             await Task.Delay(rng.Next(100, 900), ct).ConfigureAwait(false);
-            if (outage == 2 && DateTimeOffset.UtcNow.TimeOfDay.TotalSeconds % 60 is > 3 and < 50)
+            await Databases.SetAvailableAsync(options, cs, available: false, ct).ConfigureAwait(false);
+            var gone = DateTimeOffset.UtcNow;
+            var nextMinute = new DateTimeOffset(gone.UtcDateTime.AddTicks(-(gone.Ticks % TimeSpan.TicksPerMinute)), TimeSpan.Zero).AddMinutes(1);
+            if (outage == 2 && nextMinute - gone < OutageLength)
             {
-                Console.WriteLine("    outage 2: triggering took too long, the cron tick is not covered");
+                outageMinute = nextMinute;
             }
 
-            await Databases.SetAvailableAsync(options, cs, available: false, ct).ConfigureAwait(false);
             Console.WriteLine(Inv($"    outage {outage}: database gone at {clock.Elapsed.TotalSeconds:0.0} s, {triggered} runs triggered so far"));
             await Task.Delay(OutageLength, ct).ConfigureAwait(false);
             await Databases.SetAvailableAsync(options, cs, available: true, ct).ConfigureAwait(false);
@@ -105,7 +108,8 @@ internal sealed class StoreOutageScenario : IScenario
 
         var settledAfter = sinceBack.Elapsed;
 
-        // The schedule: the first two full minutes after the last outage must each have their run.
+        // The schedule: the minute that began during the second outage and the first two full minutes after the last one must
+        // each have their run; the first of them starts late.
         var firstMinute = new DateTimeOffset(back.UtcDateTime.AddSeconds(-back.Second).AddTicks(-(back.Ticks % TimeSpan.TicksPerSecond)), TimeSpan.Zero).AddMinutes(1);
         var checkAt = firstMinute.AddMinutes(1).AddSeconds(25);
         if (checkAt > DateTimeOffset.UtcNow)
@@ -125,9 +129,10 @@ internal sealed class StoreOutageScenario : IScenario
 
         var cronStuck = cronRuns.Count(r => r.Status == "Running");
         var repeated = cronRuns.Where(r => r.BackgroundJobId is not null).GroupBy(r => r.BackgroundJobId).Where(g => g.Count(r => r.Status == "Succeeded") > 1).ToList();
-        var missedMinutes = Enumerable.Range(0, 2).Select(m => firstMinute.AddMinutes(m)).Where(m => !cronRuns.Any(r => r.StartedAt >= m && r.StartedAt < m.AddMinutes(1))).ToList();
+        var missedMinutes = Enumerable.Range(0, 2).Select(m => firstMinute.AddMinutes(m)).Concat(outageMinute is { } during ? [during] : []).Where(m => !cronRuns.Any(r => r.StartedAt >= m && r.StartedAt < m.AddMinutes(1))).ToList();
         result.Metrics["runStatuses"] = statuses;
         result.Metrics["stuckRuns"] = stuck;
+        result.Metrics["cronMinuteDuringOutage"] = outageMinute;
         result.Metrics["settledAfterSeconds"] = settledAfter.TotalSeconds;
         result.Metrics["cronRuns"] = cronRuns.OrderBy(r => r.StartedAt).Select(r => Inv($"{r.StartedAt:HH:mm:ss} {r.Status} {r.BackgroundJobId}")).ToList();
 
@@ -156,7 +161,7 @@ internal sealed class StoreOutageScenario : IScenario
         result.Check("no run left Running", running == 0, Inv($"{running} of {runs.Count} without progress for {Quiet.TotalSeconds:0} s"));
         result.Check("every triggered run exists", runs.Count >= triggered, Inv($"{runs.Count} of {triggered}"));
         result.Check("no cron run left Running", cronStuck == 0, Inv($"{cronStuck} of {cronRuns.Count}"));
-        result.Check("the cron schedule fires on after the outage", missedMinutes.Count == 0, Inv($"no run at {string.Join(", ", missedMinutes.Select(m => m.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture)))}"));
+        result.Check("the cron schedule fires for the minute of the outage and goes on afterwards", missedMinutes.Count == 0, Inv($"no run at {string.Join(", ", missedMinutes.Select(m => m.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture)))}"));
         result.Check("no cron tick completed two runs", repeated.Count == 0, Inv($"{repeated.Count}"));
     }
 }
