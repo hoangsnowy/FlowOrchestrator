@@ -1,8 +1,8 @@
-using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using FlowOrchestrator.Core.Execution;
+using FlowOrchestrator.Serialization.Internal;
 
 namespace FlowOrchestrator.Hangfire;
 
@@ -119,7 +119,7 @@ public sealed class HangfireStepEnvelope
         var inputs = new Dictionary<string, object?>(StringComparer.Ordinal);
         foreach (var property in document.RootElement.EnumerateObject())
         {
-            inputs[property.Name] = Materialize(property.Value);
+            inputs[property.Name] = JsonValueMaterializer.Materialize(property.Value);
         }
 
         step.Inputs = inputs;
@@ -153,63 +153,5 @@ public sealed class HangfireStepEnvelope
         }
 
         return Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
-    }
-
-    // long when the number is integral and fits; otherwise double — unless double would drop digits the
-    // payload carried (a decimal amount with 17+ significant digits, an integer beyond long.MaxValue), in
-    // which case the exact decimal is returned. "Would drop digits" = the double's shortest round-trip text
-    // parses to a different decimal than the payload's; (decimal)double cannot be used for this test because
-    // it rounds to 15 digits and would misclassify ordinary doubles such as 0.1 + 0.2. Allocation-free.
-    private static object MaterializeNumber(JsonElement element)
-    {
-        if (element.TryGetInt64(out var integer))
-        {
-            return integer;
-        }
-
-        var real = element.GetDouble();
-        Span<char> buffer = stackalloc char[32];
-        if (element.TryGetDecimal(out var exact)
-            && real.TryFormat(buffer, out var written, "R", CultureInfo.InvariantCulture)
-            && decimal.TryParse(buffer[..written], NumberStyles.Float, CultureInfo.InvariantCulture, out var viaDouble)
-            && viaDouble != exact)
-        {
-            return exact;
-        }
-
-        return real;
-    }
-
-    // Same value shapes ForEachSourceResolver produces for loop items, so a handler sees identical
-    // input types whether a value was materialised by the ForEach planner or by this envelope.
-    private static object? Materialize(JsonElement element)
-    {
-        switch (element.ValueKind)
-        {
-            case JsonValueKind.String:
-                return element.GetString();
-            case JsonValueKind.Number:
-                return MaterializeNumber(element);
-            case JsonValueKind.True:
-                return true;
-            case JsonValueKind.False:
-                return false;
-            case JsonValueKind.Object:
-                var map = new Dictionary<string, object?>(StringComparer.Ordinal);
-                foreach (var property in element.EnumerateObject())
-                {
-                    map[property.Name] = Materialize(property.Value);
-                }
-                return map;
-            case JsonValueKind.Array:
-                var list = new List<object?>(element.GetArrayLength());
-                foreach (var item in element.EnumerateArray())
-                {
-                    list.Add(Materialize(item));
-                }
-                return list;
-            default:
-                return null;
-        }
     }
 }

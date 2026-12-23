@@ -6,6 +6,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed — large and high-precision numbers in `ForEach` items were rounded
+
+A number inside a `ForEach` source read from JSON (for example `@triggerBody()?.orders`) was converted to
+`double` whenever it was not a 64-bit integer, so an id beyond `long.MaxValue` or an amount with more than about
+16 significant digits reached the handler rounded: `12345678901234567890` arrived as `12345678901234567000`. Such a
+value now arrives as the exact `decimal`, as it already did for ordinary step inputs on the Hangfire runtime.
+All other numbers keep their type (`long` or `double`). An untyped handler that casts `__loopItem` straight to
+`double` must accept `decimal` for these values; typed handlers are unaffected.
+
+A `ForEach` item that repeats a property name (`{"id": 1, "id": 2}`) no longer fails the loop step; the last value
+wins, as for ordinary step inputs.
+
 ### Fixed — the sample AppHost delivered every Service Bus step to every flow (#192)
 
 The Aspire AppHost declared its 23 step subscriptions without a rule, so the emulator copied each step

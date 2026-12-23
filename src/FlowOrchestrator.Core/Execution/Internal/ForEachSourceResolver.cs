@@ -1,4 +1,5 @@
 using System.Text.Json;
+using FlowOrchestrator.Serialization.Internal;
 
 namespace FlowOrchestrator.Core.Execution.Internal;
 
@@ -73,7 +74,7 @@ internal static class ForEachSourceResolver
             // failed the child job and hung the run. Plain primitives / Dictionary / List
             // round-trip through every envelope serializer and the handler input binder.
             return element.EnumerateArray()
-                .Select(MaterializeJsonValue)
+                .Select(JsonValueMaterializer.Materialize)
                 .ToList();
         }
 
@@ -124,7 +125,7 @@ internal static class ForEachSourceResolver
                 return false;
             }
 
-            item = MaterializeJsonValue(element[index]);
+            item = JsonValueMaterializer.Materialize(element[index]);
             return true;
         }
 
@@ -152,29 +153,6 @@ internal static class ForEachSourceResolver
         item = items[index];
         return true;
     }
-
-    /// <summary>
-    /// Converts a <see cref="JsonElement"/> into a plain CLR value graph
-    /// (<see langword="string"/> / <see langword="long"/> / <see langword="double"/> /
-    /// <see langword="bool"/> / <see langword="null"/>, nested <see cref="Dictionary{TKey,TValue}"/>
-    /// for objects and <see cref="List{T}"/> for arrays). Unlike a raw <see cref="JsonElement"/>,
-    /// the result round-trips through any runtime's job-envelope serializer and the handler
-    /// input binder.
-    /// </summary>
-    private static object? MaterializeJsonValue(JsonElement element) => element.ValueKind switch
-    {
-        JsonValueKind.String => element.GetString(),
-        // Cast to object so the conditional keeps long vs double — without it the ternary
-        // unifies to double and every integer item would box as 1.0 instead of 1.
-        JsonValueKind.Number => element.TryGetInt64(out var l) ? l : (object)element.GetDouble(),
-        JsonValueKind.True => true,
-        JsonValueKind.False => false,
-        JsonValueKind.Null or JsonValueKind.Undefined => null,
-        JsonValueKind.Object => element.EnumerateObject()
-            .ToDictionary(p => p.Name, p => MaterializeJsonValue(p.Value), StringComparer.Ordinal),
-        JsonValueKind.Array => element.EnumerateArray().Select(MaterializeJsonValue).ToList(),
-        _ => element.GetRawText()
-    };
 
     /// <summary>
     /// Fast-path check shared by the trigger-body and trigger-headers resolvers:

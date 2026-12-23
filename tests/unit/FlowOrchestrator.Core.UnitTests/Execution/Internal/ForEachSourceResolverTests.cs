@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using FlowOrchestrator.Core.Execution.Internal;
 
@@ -112,5 +113,89 @@ public class ForEachSourceResolverTests
 
         // Assert
         Assert.Empty(items);
+    }
+
+    [Fact]
+    public void ToItemList_NumbersDoubleWouldRound_KeepEveryDigit()
+    {
+        // Arrange — an id beyond long.MaxValue and an amount with more digits than double can hold.
+        using var doc = JsonDocument.Parse("""[12345678901234567890, 12345678901234567.89, {"amount": 98765432109876543.21}]""");
+
+        // Act
+        var items = ForEachSourceResolver.ToItemList(doc.RootElement);
+
+        // Assert
+        Assert.Equal(12345678901234567890m, Assert.IsType<decimal>(items[0]));
+        Assert.Equal(12345678901234567.89m, Assert.IsType<decimal>(items[1]));
+        var nested = Assert.IsType<Dictionary<string, object?>>(items[2]);
+        Assert.Equal(98765432109876543.21m, Assert.IsType<decimal>(nested["amount"]));
+    }
+
+    [Fact]
+    public void TryGetItemAt_NumberDoubleWouldRound_MatchesToItemList()
+    {
+        // Arrange — later loop children are given their item through this path, not through ToItemList.
+        using var doc = JsonDocument.Parse("[12345678901234567890]");
+
+        // Act
+        var found = ForEachSourceResolver.TryGetItemAt(doc.RootElement, 0, out var item);
+
+        // Assert
+        Assert.True(found);
+        Assert.Equal(12345678901234567890m, Assert.IsType<decimal>(item));
+    }
+
+    [Fact]
+    public void ToItemList_OrdinaryNumbers_KeepLongAndDouble()
+    {
+        // Arrange — only values that double would round may change type.
+        using var doc = JsonDocument.Parse("[1, 1.5, 0.30000000000000004, 1e-300]");
+
+        // Act
+        var items = ForEachSourceResolver.ToItemList(doc.RootElement);
+
+        // Assert
+        Assert.Equal(1L, Assert.IsType<long>(items[0]));
+        Assert.Equal(1.5, Assert.IsType<double>(items[1]));
+        Assert.Equal(0.1 + 0.2, Assert.IsType<double>(items[2]));
+        Assert.Equal(1e-300, Assert.IsType<double>(items[3]));
+    }
+
+    [Fact]
+    public void ToItemList_ItemRepeatingAPropertyName_KeepsTheLastValue()
+    {
+        // Arrange — legal JSON that used to throw here and fail the whole loop.
+        using var doc = JsonDocument.Parse("""[{"id": 1, "id": 2}]""");
+
+        // Act
+        var items = ForEachSourceResolver.ToItemList(doc.RootElement);
+
+        // Assert
+        var item = Assert.IsType<Dictionary<string, object?>>(Assert.Single(items));
+        Assert.Equal(2L, item["id"]);
+    }
+
+    [Theory]
+    [InlineData("12345678901234.5", false)]    // 16 characters, 15 digits: the longest text that skips the check
+    [InlineData("-1234567890123.4", false)]
+    [InlineData("1.2345678901e-20", false)]
+    [InlineData("123456789012345.6", false)]   // 17 characters: checked, and double still holds it
+    [InlineData("1234567890123456.7", true)]   // 17 digits: double would read ...456.75 and print ...456.8
+    [InlineData("12345678901234567.8", true)]
+    [InlineData("-12345678901234567.8", true)]
+    [InlineData("0.12345678901234567891", true)]
+    public void ToItemList_NumberAroundTheDigitLimit_IsNeverRounded(string number, bool needsDecimal)
+    {
+        // Arrange
+        using var doc = JsonDocument.Parse($"[{number}]");
+
+        // Act
+        var item = Assert.Single(ForEachSourceResolver.ToItemList(doc.RootElement));
+
+        // Assert
+        Assert.Equal(needsDecimal ? typeof(decimal) : typeof(double), item!.GetType());
+        var exact = decimal.Parse(number, NumberStyles.Float, CultureInfo.InvariantCulture);
+        var text = Convert.ToString(item, CultureInfo.InvariantCulture)!;
+        Assert.Equal(exact, decimal.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture));
     }
 }
