@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The correctness scenarios of the release gate, about 45 minutes: PostgreSQL + Hangfire, SQL Server + Hangfire and
+# The correctness scenarios of the release gate, about 55 minutes: PostgreSQL + Hangfire, SQL Server + Hangfire and
 # SQL Server + Service Bus (emulator) run side by side; within a lane one scenario follows the other.
 #
 # Not for performance numbers: the lanes share the machine. Use ab-performance.sh for those.
@@ -8,6 +8,7 @@
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 OUT="$FO_ARTIFACTS/release"
 rm -rf "$OUT"; mkdir -p "$OUT"
+"$FO_SCRIPTS/teardown.sh" # leftovers of an earlier run would count against the memory check
 mb=$(fo_free_mb)
 if [ "$mb" -lt "$FO_MIN_FREE_MB" ]; then
   echo "Only $mb MB of memory free; the matrix wants $FO_MIN_FREE_MB. Close something, or lower FO_MIN_FREE_MB." >&2
@@ -52,7 +53,6 @@ servicebus_lane() {
 
 lanes=("$@")
 [ ${#lanes[@]} -eq 0 ] && lanes=(pg ms sb)
-"$FO_SCRIPTS/teardown.sh"
 case " ${lanes[*]} " in *" sb "*) "$FO_SCRIPTS/containers-up.sh" servicebus ;; *) "$FO_SCRIPTS/containers-up.sh" ;; esac || exit 2
 
 for lane in "${lanes[@]}"; do

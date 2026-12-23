@@ -90,7 +90,8 @@ jobs:
           retention-days: 14
 
   regression:
-    name: Regression Tests (nightly + main + dispatch) (${{ matrix.tfm }})
+    # GitHub appends the framework by itself; spelled out, a skipped job shows the raw expression.
+    name: Regression Tests (nightly + main + dispatch)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     needs: integration

@@ -177,7 +177,7 @@ so run one matrix at a time. The scripts touch no other container.
 ```bash
 dotnet build tests/stress/FlowOrchestrator.StressHarness -c Release
 S=tests/stress/FlowOrchestrator.StressHarness/scripts
-$S/matrix-release.sh                     # every correctness scenario on three setups, about 45 min
+$S/matrix-release.sh                     # every correctness scenario on three setups, about 55 min
 $S/matrix-release.sh pg                  # one lane: pg, ms or sb
 $S/ab-performance.sh ../baseline         # this checkout against another one, about a minute
 ```

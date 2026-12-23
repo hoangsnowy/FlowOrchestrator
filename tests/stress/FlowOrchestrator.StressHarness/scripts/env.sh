@@ -5,7 +5,8 @@
 #   FO_PG_CS        PostgreSQL connection string        (default: the fo-stress-pg container)
 #   FO_SB_CS        Service Bus emulator connection     (default: the fo-stress-sb container)
 #   FO_ARTIFACTS    output, git-ignored                 (default: <repo>/artifacts/stress)
-#   FO_MIN_FREE_MB  least free host memory to start with (default: 8000)
+#   FO_MIN_FREE_MB  least free host memory to start with (default: 7000;
+#                   the three lanes together took 5.5 GB at their peak)
 #   FO_MSSQL_PORT / FO_PG_PORT / FO_SB_PORT, FO_MSSQL_PASSWORD / FO_SB_SQL_PASSWORD  container settings
 #
 # The passwords are for throw-away containers bound to the local machine.
@@ -15,7 +16,7 @@ FO_HARNESS="$(cd "$FO_SCRIPTS/.." && pwd)"
 FO_REPO="$(cd "$FO_HARNESS/../../.." && pwd)"
 FO_DLL="$FO_HARNESS/bin/Release/net11.0/FlowOrchestrator.StressHarness.dll"
 : "${FO_ARTIFACTS:=$FO_REPO/artifacts/stress}"
-: "${FO_MIN_FREE_MB:=8000}"
+: "${FO_MIN_FREE_MB:=7000}"
 : "${FO_MSSQL_PORT:=14333}"
 : "${FO_PG_PORT:=15432}"
 : "${FO_SB_PORT:=25672}"
