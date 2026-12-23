@@ -6,6 +6,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [2.0.2] - 2026-12-23
+
+Fixes runs that stayed `Running` for ever: after a deploy that changed, removed or renamed a loop or a `WaitForSignal`
+step, after a failed step whose error branch ran beside skipped steps, and after a cancel inside a loop. No public API
+change, no schema change, no manual migration step.
+
 ### Fixed — changing a `ForEach` body could leave the runs inside the loop Running
 
 When a deploy added a step to the body of a loop, an iteration that had already started waited for that step, but
