@@ -57,6 +57,16 @@ internal sealed partial class FlowOrchestratorEngine
                 var (registered, duplicateOf) = await ReserveIdempotencyKeyAsync(triggerContext, idempotencyKey).ConfigureAwait(false);
                 if (duplicateOf is { } existingRunId)
                 {
+                    // A schedule has no caller that would send the request again. Its runtime takes "duplicate" as done and drops
+                    // the tick, so the answer must not be given for a run that may never start: the reservation of an attempt
+                    // that failed half way is taken over only once it is old enough. The failure brings the tick back later.
+                    if (triggerContext.Trigger.Type == ScheduleTriggerType && !await HasStartedWorkAsync(existingRunId).ConfigureAwait(false))
+                    {
+                        throw new InvalidOperationException(
+                            $"The run of this schedule tick is reserved as {existingRunId}, which has not started a step yet. The tick has to be delivered again: "
+                            + "by then the run has started, or its reservation has expired and a new run takes its place.");
+                    }
+
                     triggerContext.RunId = existingRunId;
                     activity?.SetTag("duplicate", true);
                     return new FlowTriggerResult(existingRunId, Duplicate: true);
@@ -182,6 +192,17 @@ internal sealed partial class FlowOrchestratorEngine
             _contextAccessor.CurrentContext = null;
         }
     }
+
+    /// <summary>The <see cref="ITrigger.Type"/> of a run started by a schedule.</summary>
+    private const string ScheduleTriggerType = "Cron";
+
+    /// <summary>Whether a run has a step that was dispatched or recorded.</summary>
+    /// <param name="runId">The run; it may not exist.</param>
+    /// <returns><see langword="false"/> for a run that was reserved and never started, or is being started.</returns>
+    /// <remarks>Only for a schedule tick that is delivered again after its run was reserved. O(steps in the run).</remarks>
+    private async Task<bool> HasStartedWorkAsync(Guid runId)
+        => (await _runStore.GetDispatchedStepKeysAsync(runId).ConfigureAwait(false)).Count > 0
+            || (await _runtimeStore.GetStepStatusesAsync(runId).ConfigureAwait(false)).Count > 0;
 
     /// <summary>
     /// Reserves <paramref name="idempotencyKey"/> for the trigger's run, taking over a stale reservation whose
@@ -346,7 +367,7 @@ internal sealed partial class FlowOrchestratorEngine
         {
             RunId = Guid.NewGuid(),
             Flow = flow,
-            Trigger = new Trigger(triggerKey, "Cron", null),
+            Trigger = new Trigger(triggerKey, ScheduleTriggerType, null),
             JobId = jobId
         };
 

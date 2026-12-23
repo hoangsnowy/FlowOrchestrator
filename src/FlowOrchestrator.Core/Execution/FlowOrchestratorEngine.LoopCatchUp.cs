@@ -80,7 +80,7 @@ internal sealed partial class FlowOrchestratorEngine
             var rows = await _runtimeStore.GetStepStatusesAsync(runId, keys).ConfigureAwait(false);
             if (!rows.TryGetValue(loopKey, out var loopStatus) || loopStatus != StepStatus.Running)
             {
-                return default;
+                return IsOver(rows, loopKey) ? AlreadyOver : default;
             }
 
             var frontier = new HashSet<string>(StringComparer.Ordinal);
@@ -89,8 +89,10 @@ internal sealed partial class FlowOrchestratorEngine
                 FlowTopology.For(flow).TryAddDependents(flow.Manifest.Steps, changedKey, frontier);
             }
 
-            freedSlots = 0;
-            foreach (var index in touchedIterations.Where(index => index < iterations))
+            // A repeated message says nothing about slots: its iteration may have handed its own on long ago, also when this body
+            // finds a step missing in it. The iterations are then looked at as a whole.
+            freedSlots = redelivered ? 1 : 0;
+            foreach (var index in redelivered ? [] : touchedIterations.Where(index => index < iterations))
             {
                 if (LoopAdmission.IsIterationSettled(scoped, loopKey, index, rows))
                 {
@@ -284,7 +286,19 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="Settled">Whether the loop is now terminal.</param>
     /// <param name="Skipped">Body steps recorded Skipped whose dependents the next pass still has to look at.</param>
     /// <param name="Wrote">Whether any row was written; <paramref name="Settled"/> counts separately.</param>
-    private readonly record struct LoopAdvance(int Admitted, bool Settled, List<string>? Skipped = null, bool Wrote = false);
+    /// <param name="Repeated">Whether the loop was over before this call: another continuation may have followed from it already.</param>
+    private readonly record struct LoopAdvance(int Admitted, bool Settled, List<string>? Skipped = null, bool Wrote = false, bool Repeated = false);
+
+    /// <summary>
+    /// A step of the loop ended, and the loop was over by then. Reported as settled, so that its dependents and the loop around it
+    /// are looked at once more: whoever settled it may have failed right afterwards, and then an operator retried the step,
+    /// whose new attempt is the only one left to go on from here.
+    /// </summary>
+    private static readonly LoopAdvance AlreadyOver = new(0, Settled: true, Repeated: true);
+
+    /// <summary>Whether <paramref name="loopKey"/> has a terminal row in <paramref name="rows"/>.</summary>
+    private static bool IsOver(IReadOnlyDictionary<string, StepStatus> rows, string loopKey)
+        => rows.TryGetValue(loopKey, out var status) && !IsInFlight(status);
 
     /// <summary>What <see cref="ResumeIterationAsync"/> did.</summary>
     /// <param name="Dispatched">Steps this call enqueued.</param>

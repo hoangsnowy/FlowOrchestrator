@@ -14,6 +14,7 @@
     <Compile Include="..\..\unit\FlowOrchestrator.Core.UnitTests\Execution\ManifestDeployHarness.cs" Link="Shared\ManifestDeployHarness.cs" />
     <Compile Include="..\..\unit\FlowOrchestrator.Core.UnitTests\Execution\InterleavingSim.cs" Link="Shared\InterleavingSim.cs" />
     <Compile Include="..\..\unit\FlowOrchestrator.Core.UnitTests\Execution\EngineInterleavingTests.cs" Link="Execution\EngineInterleavingTests.cs" />
+    <Compile Include="..\..\unit\FlowOrchestrator.Core.UnitTests\Execution\DuplicateDeliveryInterleavingTests.cs" Link="Execution\DuplicateDeliveryInterleavingTests.cs" />
   </ItemGroup>
 
   <ItemGroup>

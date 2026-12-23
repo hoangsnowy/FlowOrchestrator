@@ -16,8 +16,8 @@ namespace FlowOrchestrator.Core.Tests.Execution;
 /// <remarks>
 /// <para>
 /// A failure names its seed, and the seed replays it exactly (except in the <c>RealThreads</c> tests): set
-/// <c>FO_SEED_START</c> to it and <c>FO_SEED_PERCENT</c> to 0, and give <see cref="InterleavingSim.Trace"/> a list to see
-/// every store call.
+/// <c>FO_SEED_START</c> to it and <c>FO_SEED_PERCENT</c> to 0, and <c>FO_TRACE</c> to a path to see every store call
+/// (<see cref="InterleavingSim.Trace"/>).
 /// </para>
 /// <para>
 /// The file is linked into two projects. The unit suite runs a tenth of the seeds, the regression suite all of them. To search
@@ -157,8 +157,10 @@ public sealed class EngineInterleavingTests
             sim.RecoverWithoutRestart(0, workers);
 
             // Assert
+            // A loop step that failed fans out a second time and then counts as changed, so it may be one over for a moment.
+            var allowed = sim.Faults.ContainsKey("each") ? limit + 1 : limit;
             var repeated = sim.Executions.GroupBy(e => e.Key).Where(g => g.Count() > 1 + sim.Faults.GetValueOrDefault(g.Key)).Select(g => g.Key).ToList();
-            if (over > limit || repeated.Count > 0 || sim.Violations.Count > 0 || sim.RunStatus(runId) == "Running")
+            if (over > allowed || repeated.Count > 0 || sim.Violations.Count > 0 || sim.RunStatus(runId) == "Running")
             {
                 var open = string.Join(",", sim.Statuses(runId).Where(s => s.Value is StepStatus.Running or StepStatus.Pending).Select(s => s.Key));
                 failures.Add($"seed {seed}: limit {limit}, items {items}, body {string.Join("; ", body.Select(s => $"{s.Key}<-{string.Join(",", s.Value.RunAfter.Keys)}"))}, peak {over}, {sim.RunStatus(runId)} open [{open}], repeated [{string.Join(",", repeated)}], {string.Join(";", sim.Violations)}");
@@ -374,8 +376,8 @@ public sealed class EngineInterleavingTests
     /// </summary>
     /// <remarks>
     /// Without a restart, except for one fault: a worker claims a step to skip it, and neither the skip nor the release of the
-    /// claim can be written. A deploy that makes the step due instead of skipped leaves it claimed by nobody, which only the
-    /// recovery of the next start can tell from work in progress. <paramref name="claimsFail"/> adds that fault and one restart.
+    /// claim can be written. A deploy, or an operator's retry of the step before it, that makes the step due instead of skipped
+    /// leaves it claimed by nobody, which only the recovery of the next start can tell from work in progress. <paramref name="claimsFail"/> adds that fault and one restart.
     /// </remarks>
     [Theory]
     [InlineData(0.01, false, 1500)]
@@ -1032,14 +1034,14 @@ public sealed class EngineInterleavingTests
     }
 
     /// <summary>The seeds to run: <c>FO_SEED_PERCENT</c> percent of <paramref name="count"/> (at least one), from <c>FO_SEED_START</c> on.</summary>
-    private static IEnumerable<int> Seeds(int count) => Enumerable.Range(Setting("FO_SEED_START", 0), Scaled(count));
+    internal static IEnumerable<int> Seeds(int count) => Enumerable.Range(Setting("FO_SEED_START", 0), Scaled(count));
 
     private static int Scaled(int count) => Math.Max(1, (int)((long)count * Setting("FO_SEED_PERCENT", DefaultSeedPercent) / 100));
 
     private static int Setting(string name, int fallback)
         => int.TryParse(Environment.GetEnvironmentVariable(name), out var value) ? value : fallback;
 
-    private static void Report(List<string> failures, int seeds)
+    internal static void Report(List<string> failures, int seeds)
         => Assert.True(failures.Count == 0, $"{failures.Count} of {Scaled(seeds)} failed.{Environment.NewLine}{string.Join(Environment.NewLine, failures.Take(8))}");
 
     /// <summary>A random non-empty acyclic body: failures-only edges, When clauses and, when asked, nested loops.</summary>

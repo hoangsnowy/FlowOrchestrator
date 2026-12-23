@@ -118,7 +118,7 @@ public sealed class EngineFaultSweepTests
         private readonly FlowOrchestratorEngine _engine;
         private readonly FlowRunControlOptions _options = new();
         private readonly ServiceProvider _services;
-        private readonly List<IStepInstance> _queue = [];
+        private readonly List<(IStepInstance Step, string MessageId)> _queue = [];
         private readonly Clock _clock = new();
         private readonly Guid _runId = Guid.NewGuid();
         private bool _armed;
@@ -149,7 +149,7 @@ public sealed class EngineFaultSweepTests
                 [controlStore],
                 _options,
                 new FlowObservabilityOptions { EnableOpenTelemetry = false },
-                new FlowOrchestratorTelemetry(),
+                InterleavingSim.Telemetry,
                 NullLogger<FlowOrchestratorEngine>.Instance,
                 NoopFlowEventNotifier.Instance,
                 leaseKeeper: keeper);
@@ -241,17 +241,17 @@ public sealed class EngineFaultSweepTests
             for (var deliveries = 0; _queue.Count > 0; deliveries++)
             {
                 Assert.True(deliveries < 1000, "The messages keep coming back.");
-                var step = _queue[0];
+                var (step, messageId) = _queue[0];
                 _queue.RemoveAt(0);
                 _currentStep = step.Key;
                 _outcomeRecorded = false;
                 try
                 {
-                    await _engine.RunStepAsync(new CoreExecutionContext { RunId = _runId }, _flow, step);
+                    await _engine.RunStepAsync(new CoreExecutionContext { RunId = _runId, JobId = messageId }, _flow, step);
                 }
                 catch (TimeoutException)
                 {
-                    _queue.Insert(0, step);
+                    _queue.Insert(0, (step, messageId));
                 }
             }
         }
@@ -281,12 +281,15 @@ public sealed class EngineFaultSweepTests
                 => (IStepResult)(await new ForEachStepHandler().ExecuteAsync(ctx, flow, step))!;
         }
 
-        private sealed class QueueDispatcher(List<IStepInstance> queue) : IStepDispatcher
+        private sealed class QueueDispatcher(List<(IStepInstance Step, string MessageId)> queue) : IStepDispatcher
         {
+            private int _messages;
+
             public ValueTask<string?> EnqueueStepAsync(IExecutionContext context, IFlowDefinition flow, IStepInstance step, CancellationToken ct = default)
             {
-                queue.Add(step);
-                return new ValueTask<string?>("job");
+                var messageId = $"m{++_messages}";
+                queue.Add((step, messageId));
+                return new ValueTask<string?>(messageId);
             }
 
             public ValueTask<string?> ScheduleStepAsync(IExecutionContext context, IFlowDefinition flow, IStepInstance step, TimeSpan delay, CancellationToken ct = default)

@@ -109,9 +109,10 @@ internal sealed class UnsentDispatchRecoverer
         }
 
         // A step this manifest does not contain is delivered as well: the engine records it Skipped when a deploy removed it,
-        // and hands it to a newer replica when this one is behind. Left alone, it kept its run open until the next restart.
+        // and hands it to a newer replica when this one is behind, which then fills in the type and inputs. Left alone, it kept
+        // its run open until the next restart.
         var metadata = flow.Manifest.Steps.FindStep(row.StepKey);
-        var step = new StepInstance(row.StepKey, metadata?.Type ?? "Unknown")
+        var step = new StepInstance(row.StepKey, metadata?.Type ?? FlowOrchestratorEngine.UnresolvedStepType)
         {
             RunId = row.RunId,
             TriggerData = ctx.TriggerData,
