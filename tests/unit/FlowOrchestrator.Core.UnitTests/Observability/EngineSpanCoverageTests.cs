@@ -144,7 +144,7 @@ public sealed class EngineSpanCoverageTests
         var (stopped, listener) = StartListener();
         using var _ = listener;
 
-        // Build a flow where step1 has a When that always evaluates false. Note: TryEvaluateWhenAndSkipAsync
+        // Build a flow where step1 has a When that always evaluates false. Note: EvaluateWhenAsync
         // bails out early when no IFlowRunRuntimeStore is registered, so we must register one and
         // make TryClaimStepAsync succeed.
         var flowId = Guid.NewGuid();

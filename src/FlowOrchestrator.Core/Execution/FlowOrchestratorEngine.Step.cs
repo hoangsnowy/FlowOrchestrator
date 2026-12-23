@@ -176,7 +176,10 @@ internal sealed partial class FlowOrchestratorEngine
                     return null;
                 }
 
-                await _outputsRepository.SaveStepOutputAsync(ctx, flow, step, result).ConfigureAwait(false);
+                var output = result.Status == StepStatus.Running
+                    ? await KeepMixedLoopVersionAsync(ctx.RunId, step.Key, result).ConfigureAwait(false)
+                    : result;
+                await _outputsRepository.SaveStepOutputAsync(ctx, flow, step, output).ConfigureAwait(false);
             }
             // Handler boundary: any exception (including OperationCanceledException) is captured
             // and converted to a Failed StepResult. Step execution must never propagate exceptions

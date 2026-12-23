@@ -133,7 +133,7 @@ public sealed class ContinuationFrontierTests
         var flow = FrontierFlows.Loop(items, limit: 1);
         var rig = Rig(flow, step => new ValueTask<IStepResult>(step.Key switch
         {
-            "loop" => FrontierFlows.ParkedLoop("loop", items, 1, "c0"),
+            "loop" => FrontierFlows.ParkedLoop(flow, "loop", items, 1, "c0"),
             "loop.1.c0" => new StepResult { Key = step.Key, Status = StepStatus.Failed, FailedReason = "boom" },
             _ => FrontierFlows.Succeeded(step.Key)
         }));
@@ -187,12 +187,12 @@ public sealed class ContinuationFrontierTests
             executions.AddOrUpdate(step.Key, 1, static (_, n) => n + 1);
             if (step.Key == "outer")
             {
-                return new ValueTask<IStepResult>(FrontierFlows.ParkedLoop("outer", outerItems, 2, "inner"));
+                return new ValueTask<IStepResult>(FrontierFlows.ParkedLoop(flow, "outer", outerItems, 2, "inner"));
             }
 
             if (step.Key.EndsWith(".inner", StringComparison.Ordinal))
             {
-                return new ValueTask<IStepResult>(FrontierFlows.ParkedLoop(step.Key, innerItems, 1, "x"));
+                return new ValueTask<IStepResult>(FrontierFlows.ParkedLoop(flow, step.Key, innerItems, 1, "x"));
             }
 
             return new ValueTask<IStepResult>(FrontierFlows.Succeeded(step.Key));
@@ -235,7 +235,7 @@ public sealed class ContinuationFrontierTests
             executions.AddOrUpdate(step.Key, 1, static (_, n) => n + 1);
             if (step.Key == "loop")
             {
-                return FrontierFlows.ParkedLoop("loop", items, limit, "c0");
+                return FrontierFlows.ParkedLoop(flow, "loop", items, limit, "c0");
             }
 
             if (step.Key.StartsWith("loop.", StringComparison.Ordinal))
@@ -300,11 +300,12 @@ public sealed class ContinuationFrontierTests
         var store = new InMemoryFlowRunStore();
         var counting = new CountingRuntimeStore(store);
         var executions = 0;
-        var rig = Rig(FrontierFlows.Loop(items, limit), step =>
+        var flow = FrontierFlows.Loop(items, limit);
+        var rig = Rig(flow, step =>
         {
             Interlocked.Increment(ref executions);
             return new ValueTask<IStepResult>(step.Key == "loop"
-                ? FrontierFlows.ParkedLoop("loop", items, limit, "c0")
+                ? FrontierFlows.ParkedLoop(flow, "loop", items, limit, "c0")
                 : FrontierFlows.Succeeded(step.Key));
         }, store, counting);
         var runId = await rig.TriggerAsync();

@@ -1,6 +1,7 @@
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Configuration;
 using FlowOrchestrator.Core.Execution;
+using FlowOrchestrator.Core.Execution.Internal;
 using FlowOrchestrator.Core.Notifications;
 using FlowOrchestrator.Core.Observability;
 using FlowOrchestrator.Core.Storage;
@@ -321,7 +322,20 @@ internal static class FrontierFlows
     /// What <see cref="ForEachStepHandler"/> returns for a loop: <c>Running</c>, the iteration count, and a
     /// dispatch hint for the entry children of the first <paramref name="limit"/> iterations.
     /// </summary>
+    /// <remarks>
+    /// Without a body version, like a loop that 2.0.1 started: the engine then checks every iteration for missing steps.
+    /// <see cref="ParkedLoop(IFlowDefinition, string, int, int, string[])"/> records the version, as the handler does.
+    /// </remarks>
     public static IStepResult ParkedLoop(string loopKey, int items, int limit, params string[] entryChildren)
+        => ParkedLoop(new { iterations = items }, loopKey, items, limit, entryChildren);
+
+    /// <summary>The same for the loop <paramref name="loopKey"/> of <paramref name="flow"/>, with its body version.</summary>
+    public static IStepResult ParkedLoop(IFlowDefinition flow, string loopKey, int items, int limit, params string[] entryChildren)
+        => ParkedLoop(
+            LoopBarrier.FanOutOutput(items, LoopBodyVersion.Of(((IScopedStep)flow.Manifest.Steps.FindStep(loopKey)!).Steps)),
+            loopKey, items, limit, entryChildren);
+
+    private static IStepResult ParkedLoop(object output, string loopKey, int items, int limit, string[] entryChildren)
     {
         var children = new List<StepDispatchRequest>();
         for (var index = 0; index < Math.Min(items, limit); index++)
@@ -336,7 +350,7 @@ internal static class FrontierFlows
         {
             Key = loopKey,
             Status = StepStatus.Running,
-            Result = new { iterations = items },
+            Result = output,
             DispatchHint = new StepDispatchHint(children)
         };
     }

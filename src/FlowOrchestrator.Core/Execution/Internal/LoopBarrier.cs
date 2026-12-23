@@ -1,6 +1,8 @@
 using System.Text.Json;
 using FlowOrchestrator.Core.Abstractions;
+using FlowOrchestrator.Core.Observability;
 using FlowOrchestrator.Core.Storage;
+using Microsoft.Extensions.Logging;
 
 namespace FlowOrchestrator.Core.Execution.Internal;
 
@@ -42,6 +44,80 @@ internal static class LoopBarrier
 
     /// <summary>Property name carrying the iteration count in a loop step's output.</summary>
     private const string IterationCountProperty = "iterations";
+
+    /// <summary>Property name carrying the <see cref="LoopBodyVersion"/> in a loop step's output.</summary>
+    private const string BodyVersionProperty = "bodyVersion";
+
+    /// <summary>Builds the output a loop step records when it fans out: what the engine needs to advance and settle it.</summary>
+    /// <param name="iterations">The number of iterations.</param>
+    /// <param name="bodyVersion">The version of the loop body the iterations start with.</param>
+    /// <returns>The output object, serialised by the outputs repository.</returns>
+    public static object FanOutOutput(int iterations, string bodyVersion) => new { iterations, bodyVersion };
+
+    /// <summary>Reads the loop body version a loop step recorded in its output.</summary>
+    /// <param name="loopOutput">The stored output; see <see cref="TryReadIterationCount"/>.</param>
+    /// <returns>The version, or <see langword="null"/> for a loop started by a version that did not record one (2.0.1 or earlier).</returns>
+    public static string? ReadBodyVersion(object? loopOutput)
+    {
+        switch (loopOutput)
+        {
+            case JsonElement { ValueKind: JsonValueKind.Object } element:
+                foreach (var property in element.EnumerateObject())
+                {
+                    if (property.NameEquals(BodyVersionProperty))
+                    {
+                        return property.Value.ValueKind == JsonValueKind.String ? property.Value.GetString() : null;
+                    }
+                }
+
+                return null;
+
+            case IDictionary<string, object?> dictionary when dictionary.TryGetValue(BodyVersionProperty, out var value):
+                return value is JsonElement { ValueKind: JsonValueKind.String } text ? text.GetString() : value as string;
+
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>
+    /// Records in a loop's output that two versions of its body work on it, unless that is recorded already or the loop
+    /// never had a version. The version that started the loop then checks it for missing steps as well.
+    /// </summary>
+    /// <param name="ctx">Execution context of the run.</param>
+    /// <param name="flow">The flow, in the version that is about to work on the loop.</param>
+    /// <param name="loopKey">Runtime key of the loop step.</param>
+    /// <param name="iterations">The loop's iteration count.</param>
+    /// <param name="recordedVersion">The version in the loop's output, already found to differ from the flow's.</param>
+    /// <param name="outputs">Repository the loop's output is written to.</param>
+    /// <param name="logger">Receives one entry when the mark is written.</param>
+    /// <remarks>
+    /// Must be called before this version reads the rows it decides on or dispatches a step of the loop: a worker of the other
+    /// version that completes a step later then reads the mark.
+    /// </remarks>
+    public static async ValueTask MarkMixedAsync(
+        IExecutionContext ctx,
+        IFlowDefinition flow,
+        string loopKey,
+        int iterations,
+        string? recordedVersion,
+        IOutputsRepository outputs,
+        ILogger logger)
+    {
+        if (recordedVersion is null or LoopBodyVersion.Mixed)
+        {
+            return;
+        }
+
+        EngineLog.LoopBodyChanged(logger, loopKey, ctx.RunId);
+        var loop = new StepInstance(loopKey, flow.Manifest.Steps.FindStep(loopKey)?.Type ?? "ForEach") { RunId = ctx.RunId };
+        await outputs.SaveStepOutputAsync(ctx, flow, loop, new StepResult
+        {
+            Key = loopKey,
+            Status = StepStatus.Running,
+            Result = FanOutOutput(iterations, LoopBodyVersion.Mixed)
+        }).ConfigureAwait(false);
+    }
 
     /// <summary>
     /// Returns the runtime keys of the loop steps enclosing <paramref name="runtimeStepKey"/>,

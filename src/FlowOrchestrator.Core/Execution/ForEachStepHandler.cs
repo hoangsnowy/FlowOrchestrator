@@ -78,12 +78,13 @@ public sealed class ForEachStepHandler : IStepHandler
 
         // Running arms the completion barrier (see the remarks on this type). The iteration count
         // is persisted with this result and is what LoopBarrier reads back to know how many
-        // iterations it must account for before settling the loop step.
+        // iterations it must account for before settling the loop step. The body version tells a later version of the
+        // flow that these iterations started without the steps it added.
         var result = new StepResult
         {
             Key = step.Key,
             Status = StepStatus.Running,
-            Result = new { iterations = items.Count },
+            Result = LoopBarrier.FanOutOutput(items.Count, LoopBodyVersion.Of(loopMetadata.Steps)),
             DispatchHint = new StepDispatchHint(children)
         };
 

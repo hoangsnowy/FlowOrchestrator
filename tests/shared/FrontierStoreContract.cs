@@ -427,7 +427,7 @@ public abstract class FrontierStoreContract
             executions.AddOrUpdate(step.Key, 1, static (_, n) => n + 1);
             if (step.Key == "loop")
             {
-                return FrontierFlows.ParkedLoop("loop", items, limit, "c0");
+                return FrontierFlows.ParkedLoop(flow, "loop", items, limit, "c0");
             }
 
             if (step.Key.StartsWith("loop.", StringComparison.Ordinal))
@@ -524,23 +524,27 @@ public abstract class FrontierStoreContract
     }
 
     [Theory]
-    [InlineData(1, 1)]
-    [InlineData(1, 5)]
-    [InlineData(3, 4)]
-    [InlineData(6, 9)]
-    public async Task StepAddedToALoopBodyByADeploy_runsOnceInEveryIteration_andTheRunFinishes(int limit, int stepsBeforeDeploy)
+    [InlineData(1, 1, false)]
+    [InlineData(1, 5, false)]
+    [InlineData(3, 4, false)]
+    [InlineData(6, 9, false)]
+    [InlineData(1, 5, true)]
+    [InlineData(3, 4, true)]
+    public async Task StepAddedToALoopBodyByADeploy_runsOnceInEveryIteration_andTheRunFinishes(int limit, int stepsBeforeDeploy, bool startedBy201)
     {
         // Arrange - v1 runs part of loop(6){ c0 -> c1 }; v2 adds an entry step n to the body. No recovery pass runs.
         const int items = 6;
         var stores = CreateStores();
+        var flowV1 = FrontierFlows.Loop(items, limit);
         var executions = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
         ValueTask<IStepResult> Execute(IStepInstance step)
         {
             executions.AddOrUpdate(step.Key, 1, static (_, count) => count + 1);
-            return new ValueTask<IStepResult>(step.Key == "loop" ? FrontierFlows.ParkedLoop("loop", items, limit, "c0") : FrontierFlows.Succeeded(step.Key));
+            return new ValueTask<IStepResult>(step.Key != "loop" ? FrontierFlows.Succeeded(step.Key)
+                : startedBy201 ? FrontierFlows.ParkedLoop("loop", items, limit, "c0")
+                : FrontierFlows.ParkedLoop(flowV1, "loop", items, limit, "c0"));
         }
 
-        var flowV1 = FrontierFlows.Loop(items, limit);
         var v1 = new StoreEngineRig(flowV1, stores.Run, stores.Runtime, stores.Control, stores.Outputs, Execute);
         var changed = FrontierFlows.Loop(items, limit).Manifest.Steps;
         ((LoopStepMetadata)changed["loop"]).Steps["n"] = new StepMetadata { Type = "Echo" };

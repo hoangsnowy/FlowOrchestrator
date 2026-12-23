@@ -91,8 +91,11 @@ internal static partial class EngineLog
     [LoggerMessage(EventId = 3023, Level = LogLevel.Warning, Message = "Loop {LoopKey} was removed from the flow while run {RunId} was inside it; it is recorded Skipped.")]
     public static partial void RemovedLoopSkipped(ILogger logger, string loopKey, Guid runId);
 
-    [LoggerMessage(EventId = 3024, Level = LogLevel.Information, Message = "Loop step {StepKey} of run {RunId} is due but was never dispatched, typically because a deploy added it after its iteration had started; dispatching it now.")]
-    public static partial void UndispatchedLoopStepFound(ILogger logger, string stepKey, Guid runId);
+    [LoggerMessage(EventId = 3024, Level = LogLevel.Information, Message = "The body of loop {LoopKey} changed while run {RunId} was inside it; its iterations get the steps they miss.")]
+    public static partial void LoopBodyChanged(ILogger logger, string loopKey, Guid runId);
+
+    [LoggerMessage(EventId = 3025, Level = LogLevel.Debug, Message = "Dispatched step {StepKey} of run {RunId} in a loop whose body changed while the run was inside it.")]
+    public static partial void MissingLoopStepDispatched(ILogger logger, string stepKey, Guid runId);
 
     [LoggerMessage(EventId = 3030, Level = LogLevel.Warning, Message = "Took over the expired execution lease of step {StepKey} (fence {Fence}); the worker that held it stopped renewing it, so the step runs again here.")]
     public static partial void StepLeaseTakenOver(ILogger logger, string stepKey, long fence);

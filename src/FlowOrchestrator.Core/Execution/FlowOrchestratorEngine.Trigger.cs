@@ -107,7 +107,7 @@ internal sealed partial class FlowOrchestratorEngine
 
                 foreach (var entry in entries)
                 {
-                    var skipped = await TryEvaluateWhenAndSkipAsync(triggerContext, triggerContext.Flow, entry.Key).ConfigureAwait(false);
+                    var skipped = await EvaluateWhenAsync(triggerContext, triggerContext.Flow, entry.Key).ConfigureAwait(false) != WhenOutcome.Run;
                     if (skipped)
                     {
                         anyEntrySkipped = true;

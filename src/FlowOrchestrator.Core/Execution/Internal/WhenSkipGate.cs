@@ -20,7 +20,7 @@ namespace FlowOrchestrator.Core.Execution.Internal;
 /// child whose <c>When</c> is false on restart.
 /// </para>
 /// <para>
-/// The engine still carries its own copy (<c>FlowOrchestratorEngine.TryEvaluateWhenAndSkipAsync</c>), which
+/// The engine still carries its own copy (<c>FlowOrchestratorEngine.EvaluateWhenAsync</c>), which
 /// additionally emits the <c>flow.step.when</c> span and the skip counter. The two must keep the same skip
 /// reason text and trace shape; folding the engine's copy onto this type is tracked as follow-up work.
 /// </para>
