@@ -96,14 +96,17 @@ public sealed class InFlightLoopBodyChangeTests
     }
 
     [Theory]
-    [InlineData(false, 2, 1)]
-    [InlineData(true, 2, 1)]
-    [InlineData(false, 40, 77)]
-    [InlineData(true, 40, 77)]
-    public async Task AddedStepThatMustNotRun_IsSkippedInTheStartedIterations_AndTheRunFinishes(bool falseWhen, int items, int bodyStepsBeforeDeploy)
+    [InlineData(false, 2, 1, false)]
+    [InlineData(true, 2, 1, false)]
+    [InlineData(false, 40, 77, false)]
+    [InlineData(true, 40, 77, false)]
+    [InlineData(false, 40, 77, true)]
+    [InlineData(true, 40, 77, true)]
+    public async Task AddedStepThatMustNotRun_IsSkippedInTheStartedIterations_AndTheRunFinishes(
+        bool falseWhen, int items, int bodyStepsBeforeDeploy, bool recoverWithNothingQueued)
     {
         // Arrange - n either needs a to have failed, or carries a When clause that is false for this run.
-        var harness = new ManifestDeployHarness();
+        var harness = new ManifestDeployHarness(losesQueuedStepsOnRestart: recoverWithNothingQueued);
         await harness.StartReplicaAsync(0, Version("1", limit: 1, items, new StepCollection { ["a"] = Work(), ["b"] = Work("a") }));
         var runId = await EnterLoopAsync(harness, bodyStepsBeforeDeploy);
         var added = Work();
@@ -115,7 +118,14 @@ public sealed class InFlightLoopBodyChangeTests
         };
 
         // Act
-        await harness.StartReplicaAsync(0, Version("2", limit: 1, items, new StepCollection { ["a"] = Work(), ["b"] = Work("a"), ["n"] = added }), recover: false);
+        await harness.StartReplicaAsync(0, Version("2", limit: 1, items, new StepCollection { ["a"] = Work(), ["b"] = Work("a"), ["n"] = added }), recover: recoverWithNothingQueued);
+        if (recoverWithNothingQueued)
+        {
+            // Recovery alone has to record every skip it can see: all iterations but the ones not finished yet.
+            var recovered = await harness.StepStatusesAsync(runId);
+            Assert.All(Enumerable.Range(0, items - 2), index => Assert.Equal(nameof(StepStatus.Skipped), recovered[$"each.{index}.n"]));
+        }
+
         await harness.DrainOnAsync(replica: 0);
 
         // Assert
@@ -148,15 +158,18 @@ public sealed class InFlightLoopBodyChangeTests
         Assert.Equal(4, harness.Executions.Count(e => e.StepKey.EndsWith(".n", StringComparison.Ordinal)));
     }
 
-    [Fact]
-    public async Task IterationsFinishedByTheOldReplica_AreCompleted_WithinTheConcurrencyLimit()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task IterationsFinishedByTheOldReplica_AreCompleted_WithinTheConcurrencyLimit(bool recover, bool losesQueue)
     {
-        // Arrange - the old replica finishes four of eight iterations before the new one takes over, with no recovery.
+        // Arrange - the old replica finishes four of eight iterations before the new one takes over.
         const int limit = 2;
-        var harness = new ManifestDeployHarness();
+        var harness = new ManifestDeployHarness(losesQueue);
         await harness.StartReplicaAsync(0, Version("1", limit, items: 8, new StepCollection { ["a"] = Work() }));
         var runId = await EnterLoopAsync(harness, bodySteps: 4);
-        await harness.StartReplicaAsync(0, Version("2", limit, items: 8, new StepCollection { ["a"] = Work(), ["n"] = Work() }), recover: false);
+        await harness.StartReplicaAsync(0, Version("2", limit, items: 8, new StepCollection { ["a"] = Work(), ["n"] = Work() }), recover);
 
         // Act
         var peak = 0;

@@ -1,3 +1,4 @@
+using System.Globalization;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Execution;
 using FlowOrchestrator.Core.Execution.Internal;
@@ -164,6 +165,7 @@ internal sealed class RunRecoverer
             }
 
             // Ready steps — re-enqueue if no dispatch record (crash between persist and enqueue).
+            Dictionary<string, HashSet<int>>? iterationsAtWork = null;
             foreach (var stepKey in evaluation.ReadyStepKeys)
             {
                 if (dispatched.Contains(stepKey))
@@ -184,6 +186,14 @@ internal sealed class RunRecoverer
                 {
                     wroteStatus = true;
                     HostingLog.RecoverySkippedWhenFalse(_logger, stepKey, run.Id);
+                    continue;
+                }
+
+                // A step a deploy added to a loop body is ready in every iteration that had finished without it, all
+                // at once. The engine resumes one of them for each iteration that settles, so start only what the
+                // loop's ConcurrencyLimit has room for. After the When clause, because a skipped step needs no slot.
+                if (!TryTakeLoopSlot(flow, stepKey, statuses, dispatched, ref iterationsAtWork))
+                {
                     continue;
                 }
 
@@ -255,6 +265,87 @@ internal sealed class RunRecoverer
         {
             HostingLog.RecoveryZombieCloseFailed(_logger, ex, run.Id);
         }
+    }
+
+    /// <summary>
+    /// Returns whether <paramref name="stepKey"/> may start now under the <see cref="LoopStepMetadata.ConcurrencyLimit"/>
+    /// of the loop it belongs to: its iteration is already at work, or the loop has a free slot, which it then takes.
+    /// </summary>
+    /// <param name="flow">The flow being recovered.</param>
+    /// <param name="stepKey">A ready step.</param>
+    /// <param name="statuses">Status map read by the current sweep.</param>
+    /// <param name="dispatched">Dispatch-ledger keys, including those this pass added.</param>
+    /// <param name="iterationsAtWork">Per loop, the iterations holding a slot; filled on first use and updated here.</param>
+    /// <returns><see langword="true"/> for a step outside any parked loop, and for one that fits the limit.</returns>
+    /// <remarks>
+    /// An iteration is at work when a step anywhere below it is Running or Pending, or is dispatched and has no row
+    /// yet. A step held back is not lost: with every slot taken, an iteration is at work, and the continuation of its
+    /// last step picks up the next one. O(steps in the run) once per loop, at startup only.
+    /// </remarks>
+    private static bool TryTakeLoopSlot(
+        IFlowDefinition flow,
+        string stepKey,
+        IReadOnlyDictionary<string, StepStatus> statuses,
+        HashSet<string> dispatched,
+        ref Dictionary<string, HashSet<int>>? iterationsAtWork)
+    {
+        if (!RuntimeStepKey.TryGetInnermostScope(stepKey, out var scope)
+            || !statuses.TryGetValue(scope.ScopeKey, out var loopStatus)
+            || loopStatus != StepStatus.Running
+            || flow.Manifest.Steps.FindStep(scope.ScopeKey) is not LoopStepMetadata loop)
+        {
+            return true;
+        }
+
+        iterationsAtWork ??= new Dictionary<string, HashSet<int>>(StringComparer.Ordinal);
+        if (!iterationsAtWork.TryGetValue(scope.ScopeKey, out var atWork))
+        {
+            iterationsAtWork[scope.ScopeKey] = atWork = [];
+            var prefix = scope.ScopeKey + ".";
+            foreach (var (key, status) in statuses)
+            {
+                if (status is StepStatus.Running or StepStatus.Pending)
+                {
+                    AddIteration(key);
+                }
+            }
+
+            foreach (var key in dispatched)
+            {
+                if (!statuses.ContainsKey(key))
+                {
+                    AddIteration(key);
+                }
+            }
+
+            void AddIteration(string key)
+            {
+                if (!key.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                var rest = key.AsSpan(prefix.Length);
+                var dot = rest.IndexOf('.');
+                if (dot > 0 && int.TryParse(rest[..dot], NumberStyles.None, CultureInfo.InvariantCulture, out var index))
+                {
+                    atWork.Add(index);
+                }
+            }
+        }
+
+        if (atWork.Contains(scope.Index))
+        {
+            return true;
+        }
+
+        if (atWork.Count >= LoopAdmission.ConcurrencyLimitOf(loop))
+        {
+            return false;
+        }
+
+        atWork.Add(scope.Index);
+        return true;
     }
 
     /// <summary>Records every removed loop that nothing in flight can finish as <see cref="StepStatus.Skipped"/>.</summary>

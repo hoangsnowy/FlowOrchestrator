@@ -14,9 +14,12 @@ started. An iteration that was still queued at that moment, or that a replica of
 a rolling deploy, waited until the next restart, and the run with it. It did not matter where in the body the step
 was added. This affected every runtime and store.
 
-The engine now finds such a step when the loop would otherwise stand still, and runs it (Information 3024). Iterations
-that had finished before the deploy get the new step too, as startup recovery already did, within the loop's
-`ConcurrencyLimit`. Runs already waiting are continued by startup recovery on the first start of this version.
+The engine now finds such a step when the loop would otherwise stand still, and runs it (Information 3024). Runs already
+waiting are continued by startup recovery on the first start of this version.
+
+Iterations that had finished before the deploy get the new step too, as before, but now within the loop's
+`ConcurrencyLimit`. Startup recovery used to start it in all of them at once: a loop limited to 2 could run the new step
+in hundreds of iterations at the same time.
 
 ### Fixed — a signal for a step the receiving replica does not know was accepted but woke nothing
 
