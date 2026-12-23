@@ -250,6 +250,19 @@ internal sealed class ManifestDeployHarness
     /// <summary>Builds a <c>Work</c> step that runs after every key in <paramref name="after"/> succeeded.</summary>
     public static StepMetadata Work(params string[] after) => Step(WorkType, after);
 
+    /// <summary>Builds a <c>ForEach</c> over two items with the given body, running after <paramref name="after"/> succeeded.</summary>
+    /// <param name="concurrencyLimit">Iterations admitted at a time.</param>
+    /// <param name="body">The loop body.</param>
+    /// <param name="after">The steps the loop runs after.</param>
+    public static LoopStepMetadata Loop(int concurrencyLimit, StepCollection body, params string[] after) => new()
+    {
+        Type = "ForEach",
+        ForEach = new List<object?> { 1L, 2L },
+        ConcurrencyLimit = concurrencyLimit,
+        RunAfter = Step(WorkType, after).RunAfter,
+        Steps = body
+    };
+
     /// <summary>Builds the signal-gated step that runs after every key in <paramref name="after"/> succeeded.</summary>
     public static StepMetadata Gate(params string[] after) => Step(GateType, after);
 
@@ -282,7 +295,8 @@ internal sealed class ManifestDeployHarness
         var handlers = new IStepHandlerMetadata[]
         {
             new RecordingHandler(WorkType, this, replica, () => StepStatus.Succeeded),
-            new RecordingHandler(GateType, this, replica, () => _signalled ? StepStatus.Succeeded : StepStatus.Pending)
+            new RecordingHandler(GateType, this, replica, () => _signalled ? StepStatus.Succeeded : StepStatus.Pending),
+            new LoopHandler()
         };
 
         var executor = new DefaultStepExecutor(handlers, Substitute.For<IServiceProvider>(), _outputs, Store);
@@ -311,6 +325,15 @@ internal sealed class ManifestDeployHarness
         public string Version { get; } = version;
 
         public FlowManifest Manifest { get; set; } = manifest;
+    }
+
+    /// <summary>The production <c>ForEach</c> handler.</summary>
+    private sealed class LoopHandler : IStepHandlerMetadata
+    {
+        public string Type => "ForEach";
+
+        public async ValueTask<IStepResult> ExecuteAsync(IServiceProvider sp, IExecutionContext ctx, IFlowDefinition flow, IStepInstance step)
+            => (IStepResult)(await new ForEachStepHandler().ExecuteAsync(ctx, flow, step))!;
     }
 
     private sealed class RecordingHandler(string type, ManifestDeployHarness owner, int replica, Func<StepStatus> status) : IStepHandlerMetadata

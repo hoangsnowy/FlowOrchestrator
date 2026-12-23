@@ -6,6 +6,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed — removing or renaming a `ForEach` left the runs inside it Running for ever
+
+When a deploy removed a loop, renamed it, or replaced it with an ordinary step, every run that was inside that loop
+stayed `Running`. The queued loop steps were recorded `Skipped`, but nothing finished the loop's own row, and that
+open row also stopped cancellation, the run timeout and startup recovery from closing the run. This affected every
+runtime and store.
+
+The loop is now recorded `Skipped` (reason `Loop removed from the flow definition.`, Warning 3023) and the run continues under
+the new manifest, as it already did for any other removed step. **Runs already stranded this way are finished by startup
+recovery on the first start of this version.** A step that required the loop to succeed is skipped with it.
+
 ### Fixed — large and high-precision numbers in `ForEach` items were rounded
 
 A number inside a `ForEach` source read from JSON (for example `@triggerBody()?.orders`) was converted to

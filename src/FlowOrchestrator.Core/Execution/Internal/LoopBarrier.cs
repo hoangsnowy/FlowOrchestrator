@@ -37,6 +37,9 @@ internal static class LoopBarrier
 {
     private static readonly JsonSerializerOptions _webOptions = new(JsonSerializerDefaults.Web);
 
+    /// <summary>Reason recorded on a loop step that a deploy removed while a run was inside it.</summary>
+    internal const string RemovedLoopReason = "Loop removed from the flow definition.";
+
     /// <summary>Property name carrying the iteration count in a loop step's output.</summary>
     private const string IterationCountProperty = "iterations";
 
@@ -258,6 +261,85 @@ internal static class LoopBarrier
         // Deepest scope first, mirroring EnclosingLoopKeys' ordering contract.
         running.Sort(static (left, right) => CountSegments(right).CompareTo(CountSegments(left)));
         return running;
+    }
+
+    /// <summary>
+    /// Returns the loops of a run that the manifest no longer contains and that nothing in flight can still finish:
+    /// their row is <see cref="StepStatus.Running"/>, their fan-out is recorded, and no step of any iteration is
+    /// running, pending, claimed or queued.
+    /// </summary>
+    /// <param name="flow">The flow being recovered.</param>
+    /// <param name="runId">The run being recovered.</param>
+    /// <param name="statuses">Current runtime status map for the run.</param>
+    /// <param name="inFlightKeys">Reads the dispatched and claimed step keys; called only when a candidate exists.</param>
+    /// <param name="outputs">Repository the loop's iteration count is read from.</param>
+    /// <remarks>
+    /// A loop with a step still in flight is left alone: that step's own delivery records it, and the continuation
+    /// after it closes the loop. A nested loop counts as in flight for its outer loop until it is closed, so the
+    /// caller repeats until nothing is returned. O(steps in the run), used by recovery only.
+    /// </remarks>
+    public static async Task<IReadOnlyList<string>> RemovedLoopKeysAsync(
+        IFlowDefinition flow,
+        Guid runId,
+        IReadOnlyDictionary<string, StepStatus> statuses,
+        Func<Task<IReadOnlyCollection<string>>> inFlightKeys,
+        IOutputsRepository outputs)
+    {
+        List<string>? removed = null;
+        IReadOnlyCollection<string>? inFlight = null;
+        foreach (var (stepKey, status) in statuses)
+        {
+            if (status != StepStatus.Running || flow.Manifest.Steps.FindStep(stepKey) is IScopedStep)
+            {
+                continue;
+            }
+
+            var output = await outputs.GetStepOutputAsync(runId, stepKey).ConfigureAwait(false);
+            if (!TryReadIterationCount(output, out _))
+            {
+                continue;
+            }
+
+            inFlight ??= await inFlightKeys().ConfigureAwait(false);
+            if (!HasOpenIteration(stepKey, statuses, inFlight))
+            {
+                (removed ??= []).Add(stepKey);
+            }
+        }
+
+        return removed is null ? [] : removed;
+    }
+
+    private static bool HasOpenIteration(
+        string loopKey, IReadOnlyDictionary<string, StepStatus> statuses, IReadOnlyCollection<string> inFlight)
+    {
+        var prefix = loopKey + ".";
+        var sawIteration = false;
+        foreach (var (key, status) in statuses)
+        {
+            if (!key.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            sawIteration = true;
+            if (status is StepStatus.Running or StepStatus.Pending)
+            {
+                return true;
+            }
+        }
+
+        foreach (var key in inFlight)
+        {
+            if (key.StartsWith(prefix, StringComparison.Ordinal) && !statuses.ContainsKey(key))
+            {
+                return true;
+            }
+        }
+
+        // Running with an iteration count but no iteration at all: not a loop parked on its barrier (a fan-out in
+        // progress, or an ordinary step being retried whose output happens to have that shape). Leave it alone.
+        return !sawIteration;
     }
 
     private static bool TryReadFromJson(JsonElement element, out int iterations)

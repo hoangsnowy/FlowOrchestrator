@@ -133,7 +133,7 @@ internal sealed partial class FlowOrchestratorEngine
             if (controlStatus is not null)
             {
                 await RecordSkippedCurrentStepAsync(ctx, flow, step, controlStatus).ConfigureAwait(false);
-                await AbandonEnclosingLoopsAsync(ctx, flow, step, controlStatus).ConfigureAwait(false);
+                await AbandonEnclosingLoopsAsync(ctx, step, controlStatus).ConfigureAwait(false);
                 await TryCompleteRunAsync(ctx.RunId, controlStatus).ConfigureAwait(false);
                 return null;
             }
@@ -344,7 +344,7 @@ internal sealed partial class FlowOrchestratorEngine
                         EngineLog.StepSkipTrackingFailed(_logger, ex, step.Key);
                     }
 
-                    await AbandonEnclosingLoopsAsync(ctx, flow, step, controlAfterPending).ConfigureAwait(false);
+                    await AbandonEnclosingLoopsAsync(ctx, step, controlAfterPending).ConfigureAwait(false);
                     await TryCompleteRunAsync(ctx.RunId, controlAfterPending).ConfigureAwait(false);
                     return result.Result;
                 }
@@ -904,7 +904,6 @@ internal sealed partial class FlowOrchestratorEngine
     /// by run control and its iterations will never finish.
     /// </summary>
     /// <param name="ctx">Execution context of the step the termination gate just skipped.</param>
-    /// <param name="flow">The flow being executed.</param>
     /// <param name="step">The step the termination gate just skipped.</param>
     /// <param name="terminalStatus">The run-control status forcing termination (Cancelled / TimedOut).</param>
     /// <remarks>
@@ -926,7 +925,6 @@ internal sealed partial class FlowOrchestratorEngine
     /// </remarks>
     private async Task AbandonEnclosingLoopsAsync(
         IExecutionContext ctx,
-        IFlowDefinition flow,
         IStepInstance step,
         string terminalStatus)
     {
@@ -951,9 +949,9 @@ internal sealed partial class FlowOrchestratorEngine
 
         foreach (var loopKey in enclosing)
         {
-            if (!statuses.TryGetValue(loopKey, out var loopStatus)
-                || loopStatus != StepStatus.Running
-                || flow.Manifest.Steps.FindStep(loopKey) is not IScopedStep)
+            // Recognised by the key's shape alone: a loop the manifest no longer has must be closed too, or its open
+            // row keeps the cancelled run Running for ever.
+            if (!statuses.TryGetValue(loopKey, out var loopStatus) || loopStatus != StepStatus.Running)
             {
                 continue;
             }

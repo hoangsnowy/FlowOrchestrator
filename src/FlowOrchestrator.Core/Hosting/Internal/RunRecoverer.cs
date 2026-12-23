@@ -145,7 +145,10 @@ internal sealed class RunRecoverer
             recovered += admission.Dispatched;
             failedDispatches += admission.Failed;
 
-            var wroteStatus = false;
+            // Loops a deploy removed while the run was inside them. The engine closes such a loop when one of its
+            // steps is delivered; this covers a run with none left to deliver, including one stranded by an
+            // earlier version.
+            var wroteStatus = await SkipRemovedLoopsAsync(flow, run.Id, statuses, dispatched).ConfigureAwait(false);
 
             // Blocked steps — a prerequisite finished in a status the clause does not accept and the host
             // died before the continuation recorded the dependent skipped (or a When-skip in the previous
@@ -252,6 +255,36 @@ internal sealed class RunRecoverer
         {
             HostingLog.RecoveryZombieCloseFailed(_logger, ex, run.Id);
         }
+    }
+
+    /// <summary>Records every removed loop that nothing in flight can finish as <see cref="StepStatus.Skipped"/>.</summary>
+    /// <param name="flow">The flow being recovered.</param>
+    /// <param name="runId">The run being recovered.</param>
+    /// <param name="statuses">Status map read by the current sweep.</param>
+    /// <param name="dispatched">Dispatch-ledger keys, including those this pass added.</param>
+    /// <returns><see langword="true"/> when a row was written, so the caller sweeps again.</returns>
+    private async Task<bool> SkipRemovedLoopsAsync(
+        IFlowDefinition flow, Guid runId, IReadOnlyDictionary<string, StepStatus> statuses, HashSet<string> dispatched)
+    {
+        var removed = await LoopBarrier.RemovedLoopKeysAsync(
+            flow,
+            runId,
+            statuses,
+            async () => [.. dispatched, .. await _runtimeStore.GetClaimedStepKeysAsync(runId).ConfigureAwait(false)],
+            _outputsRepository).ConfigureAwait(false);
+
+        var wrote = false;
+        foreach (var loopKey in removed)
+        {
+            if (await _runStore.TryCompleteRunningStepAsync(
+                    runId, loopKey, StepStatus.Skipped.ToString(), null, LoopBarrier.RemovedLoopReason).ConfigureAwait(false))
+            {
+                wrote = true;
+                EngineLog.RemovedLoopSkipped(_logger, loopKey, runId);
+            }
+        }
+
+        return wrote;
     }
 
     /// <summary>

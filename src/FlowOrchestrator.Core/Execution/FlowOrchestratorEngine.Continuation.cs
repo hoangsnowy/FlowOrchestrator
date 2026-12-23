@@ -494,9 +494,12 @@ internal sealed partial class FlowOrchestratorEngine
         string loopKey,
         HashSet<int>? touchedIterations)
     {
-        if (flow.Manifest.Steps.FindStep(loopKey) is not IScopedStep { Steps.Count: > 0 } scoped)
+        var metadata = flow.Manifest.Steps.FindStep(loopKey);
+        if (metadata is not IScopedStep { Steps.Count: > 0 } scoped)
         {
-            return (0, false);
+            // A step of an iteration settled, yet the manifest has no such loop: a deploy removed, renamed or
+            // replaced it while the run was inside. Nothing else can ever finish its row.
+            return (0, metadata is not IScopedStep && await SkipRemovedLoopAsync(ctx.RunId, loopKey).ConfigureAwait(false));
         }
 
         var runId = ctx.RunId;
@@ -733,6 +736,48 @@ internal sealed partial class FlowOrchestratorEngine
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Records a loop that the manifest no longer contains as <see cref="StepStatus.Skipped"/>, like any other step
+    /// a deploy removed, and publishes its <see cref="StepCompletedEvent"/>.
+    /// </summary>
+    /// <param name="runId">The run that was inside the loop when it was removed.</param>
+    /// <param name="loopKey">Runtime key of the removed loop.</param>
+    /// <returns><see langword="true"/> when this call moved the row out of <see cref="StepStatus.Running"/>.</returns>
+    /// <remarks>
+    /// <para>
+    /// Without it the loop's row stays Running for ever: the barrier only settles loops the manifest declares, and an
+    /// open row makes the completion gate, cancellation, the timeout sweep and recovery all leave the run alone.
+    /// </para>
+    /// <para>
+    /// It does not wait for the loop's other iterations. Each one still queued is recorded Skipped on its own
+    /// delivery, and its dispatch-ledger row holds the run open until then. Only a worker holding the registered
+    /// manifest gets here: a stale one hands an unknown step back before it is claimed. O(1): one conditional write, and
+    /// only for a step whose loop is gone.
+    /// </para>
+    /// </remarks>
+    private async Task<bool> SkipRemovedLoopAsync(Guid runId, string loopKey)
+    {
+        var won = await _runStore.TryCompleteRunningStepAsync(
+            runId,
+            loopKey,
+            StepStatus.Skipped.ToString(),
+            null,
+            LoopBarrier.RemovedLoopReason).ConfigureAwait(false);
+
+        if (won)
+        {
+            EngineLog.RemovedLoopSkipped(_logger, loopKey, runId);
+            await PublishEventSafelyAsync(new StepCompletedEvent
+            {
+                RunId = runId,
+                StepKey = loopKey,
+                Status = StepStatus.Skipped.ToString()
+            }, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        return won;
     }
 
     private static readonly JsonSerializerOptions LoopOutputJsonOptions = new(JsonSerializerDefaults.Web);
