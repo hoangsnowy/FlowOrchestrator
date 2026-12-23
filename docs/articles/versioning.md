@@ -62,6 +62,8 @@ when v2 was deployed, and was signalled afterwards. This is the shape the stress
 | **Insert** `mid` between `wait` and `s3` (`s3` now runs after `mid`) | Runs `mid`, then `s3`, then `s4`. A run that had *already passed* `wait` when the deploy landed also runs `mid`, on the next decision taken for it, because its prerequisite is met — even though `s3` may already have run. |
 | **Rename** `s3` → `s3b` | Runs `s3b` and `s4`; `s3` never runs. If `s3` was already queued, it is recorded `Skipped` and `s3b` runs. |
 | **Remove** `s3` (`s4` now runs after `wait`) | Runs `s4` after `wait`. If `s3` was already queued, it is recorded `Skipped`. |
+| **Remove or rename a `WaitForSignal` step** the run is parked on | The step stays `Pending` until it is next delivered: when its signal arrives, or at its timeout. It is then recorded `Skipped` without running, and the run continues under the new graph. (Up to 2.0.1 the signal was accepted but did not resume the run.) |
+| **Remove, rename or replace a `ForEach`** while the run is inside it | The loop and its queued iterations are recorded `Skipped`, then the run follows the new graph. A renamed loop starts again from its first item. A step that needs the old loop to succeed is `Skipped`. (Up to 2.0.1 such a run stayed `Running` for ever.) |
 | **New `runAfter`**: `side` after the already-completed `s1`; `s4` after `s3` + `side` | Runs `side` straight away (its prerequisite completed before it existed), then `s4` once both `s3` and `side` succeeded. Ends `Succeeded`. |
 | **New entry step** `e0` | Runs `e0` in the in-flight run. Ends `Succeeded`. |
 | **New or changed `When`** on an edge | Applied to any step scheduled after the deploy; steps already scheduled or recorded are not re-judged. |

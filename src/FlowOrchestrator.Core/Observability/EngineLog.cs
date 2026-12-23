@@ -88,6 +88,9 @@ internal static partial class EngineLog
     [LoggerMessage(EventId = 3022, Level = LogLevel.Warning, Message = "Could not read the registered manifest to decide step {StepKey}, which this worker's manifest does not contain; handed it back for redelivery instead of skipping it.")]
     public static partial void UnknownStepManifestCheckFailed(ILogger logger, Exception ex, string stepKey);
 
+    [LoggerMessage(EventId = 3023, Level = LogLevel.Warning, Message = "Loop {LoopKey} was removed from the flow while run {RunId} was inside it; it is recorded Skipped.")]
+    public static partial void RemovedLoopSkipped(ILogger logger, string loopKey, Guid runId);
+
     [LoggerMessage(EventId = 3030, Level = LogLevel.Warning, Message = "Took over the expired execution lease of step {StepKey} (fence {Fence}); the worker that held it stopped renewing it, so the step runs again here.")]
     public static partial void StepLeaseTakenOver(ILogger logger, string stepKey, long fence);
 

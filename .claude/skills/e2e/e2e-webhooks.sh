@@ -10,7 +10,9 @@
 export LC_ALL=C.UTF-8
 A=(-u admin:admin)
 PY=${PYTHON:-python}
-TMP=$(mktemp -d)
+# Without its own directory every instance would write its bodies to the same files in "/", and runs in parallel
+# would then sign one body and send another.
+TMP=$(mktemp -d) && [ -d "$TMP" ] || { echo "cannot create a temporary directory (TMPDIR=${TMPDIR:-unset})" >&2; exit 2; }
 trap 'rm -rf "$TMP"' EXIT
 PORTS=("$@"); [ ${#PORTS[@]} -eq 0 ] && PORTS=(5101 5102 5103 5104)
 

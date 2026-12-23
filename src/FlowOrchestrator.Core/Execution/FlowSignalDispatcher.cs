@@ -1,7 +1,9 @@
+using System.Text.Json;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Execution.Internal;
 using FlowOrchestrator.Core.Observability;
 using FlowOrchestrator.Core.Storage;
+using FlowOrchestrator.Serialization.Internal;
 using Microsoft.Extensions.Logging;
 
 namespace FlowOrchestrator.Core.Execution;
@@ -146,8 +148,24 @@ internal sealed class FlowSignalDispatcher : IFlowSignalDispatcher
             return result;
         }
 
-        var stepMeta = flow.Manifest.Steps.FindStep(result.StepKey);
-        if (stepMeta is null)
+        string stepType;
+        IDictionary<string, object?> inputs;
+        if (flow.Manifest.Steps.FindStep(result.StepKey) is { } stepMeta)
+        {
+            stepType = stepMeta.Type;
+            inputs = new Dictionary<string, object?>(stepMeta.Inputs);
+        }
+        else if (await _runStore.GetStepAsync(runId, result.StepKey).ConfigureAwait(false) is { } parked)
+        {
+            // This replica's manifest does not have the step: a deploy removed it, or this replica has not been
+            // restarted yet. Wake it anyway, rebuilt from its own row, which holds what the parked message holds.
+            // RunStepAsync then decides: a removed step is recorded Skipped and the run moves on, an unknown one is
+            // handed to a replica that has it. Without the nudge the accepted signal changes nothing until the step's
+            // safety-net delivery, up to 24 hours later.
+            stepType = parked.StepType;
+            inputs = ReadInputs(parked.InputJson);
+        }
+        else
         {
             return result;
         }
@@ -158,11 +176,11 @@ internal sealed class FlowSignalDispatcher : IFlowSignalDispatcher
 
         var mustDelay = await RequiresDelayedResumeAsync(runId, result.StepKey).ConfigureAwait(false);
 
-        var step = new StepInstance(result.StepKey, stepMeta.Type)
+        var step = new StepInstance(result.StepKey, stepType)
         {
             RunId = runId,
             ScheduledTime = mustDelay ? DateTimeOffset.UtcNow + ResumeDelay : DateTimeOffset.UtcNow,
-            Inputs = new Dictionary<string, object?>(stepMeta.Inputs)
+            Inputs = inputs
         };
 
         // The nudge deliberately runs with CancellationToken.None rather than the caller's token.
@@ -196,6 +214,20 @@ internal sealed class FlowSignalDispatcher : IFlowSignalDispatcher
         }
 
         return result;
+    }
+
+    /// <summary>Reads the inputs recorded on a step row back into the shapes a handler receives.</summary>
+    /// <param name="inputJson">The row's input JSON, or <see langword="null"/>.</param>
+    /// <returns>The inputs; empty when the row recorded none or something other than an object.</returns>
+    private static IDictionary<string, object?> ReadInputs(string? inputJson)
+    {
+        if (string.IsNullOrWhiteSpace(inputJson))
+        {
+            return new Dictionary<string, object?>();
+        }
+
+        using var document = JsonDocument.Parse(inputJson);
+        return JsonValueMaterializer.Materialize(document.RootElement) as Dictionary<string, object?> ?? [];
     }
 
     /// <summary>

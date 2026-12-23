@@ -55,6 +55,8 @@ internal sealed class StoreEngineRig
         dispatcher.ScheduleStepAsync(Arg.Any<IExecutionContext>(), Arg.Any<IFlowDefinition>(), Arg.Any<IStepInstance>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
             .Returns(call => Enqueue(call.Arg<IStepInstance>()));
 
+        Dispatcher = dispatcher;
+
         var executor = Substitute.For<IStepExecutor>();
         executor.ExecuteAsync(Arg.Any<IExecutionContext>(), Arg.Any<IFlowDefinition>(), Arg.Any<IStepInstance>())
             .Returns(call => execute(call.Arg<IStepInstance>()));
@@ -81,6 +83,12 @@ internal sealed class StoreEngineRig
             signalStore: null,
             leaseKeeper: new StepLeaseKeeper(controlOptions));
     }
+
+    /// <summary>The flow version this rig runs.</summary>
+    public IFlowDefinition Flow => _flow;
+
+    /// <summary>The runtime every dispatch of this rig goes to; also what a recovery pass for its flow must use.</summary>
+    public IStepDispatcher Dispatcher { get; }
 
     /// <summary>The engine under test.</summary>
     public FlowOrchestratorEngine Engine { get; }
@@ -119,6 +127,29 @@ internal sealed class StoreEngineRig
 
         await Engine.TriggerAsync(context);
         return context.RunId;
+    }
+
+    /// <summary>Runs one queued step.</summary>
+    /// <param name="stepKey">Key of a queued step.</param>
+    public Task RunOneAsync(string stepKey) => RunAsync(Take(stepKey));
+
+    /// <summary>
+    /// Moves everything still queued to <paramref name="successor"/>, the way a durable queue outlives a deploy.
+    /// </summary>
+    /// <param name="successor">The rig holding the next version of the flow over the same stores.</param>
+    public void HandQueueTo(StoreEngineRig successor)
+    {
+        List<IStepInstance> queued;
+        lock (_pending)
+        {
+            queued = [.. _pending];
+            _pending.Clear();
+        }
+
+        foreach (var step in queued)
+        {
+            _ = successor.Enqueue(step);
+        }
     }
 
     /// <summary>Runs the queued steps with the given keys at the same time and waits for both.</summary>
@@ -229,10 +260,12 @@ internal sealed class StoreEngineRig
 internal static class FrontierFlows
 {
     /// <summary>Builds a flow definition substitute over <paramref name="steps"/>.</summary>
-    public static IFlowDefinition Flow(StepCollection steps)
+    /// <param name="steps">The flow's steps.</param>
+    /// <param name="id">Flow id, to build a second version of one flow; a new id when omitted.</param>
+    public static IFlowDefinition Flow(StepCollection steps, Guid? id = null)
     {
         var flow = Substitute.For<IFlowDefinition>();
-        flow.Id.Returns(Guid.NewGuid());
+        flow.Id.Returns(id ?? Guid.NewGuid());
         flow.Version.Returns("1.0.0");
         flow.Manifest.Returns(new FlowManifest
         {

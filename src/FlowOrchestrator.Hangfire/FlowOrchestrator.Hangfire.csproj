@@ -24,4 +24,9 @@
     <ProjectReference Include="..\FlowOrchestrator.Core\FlowOrchestrator.Core.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Compiled into Core and the Hangfire adapter (internal per assembly): one JSON-to-CLR conversion. -->
+    <Compile Include="..\Shared\JsonValueMaterializer.cs" Link="Shared\JsonValueMaterializer.cs" />
+  </ItemGroup>
+
 </Project>

@@ -6,6 +6,37 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed — a signal for a step the receiving replica does not know was accepted but woke nothing
+
+When a deploy removed or renamed a `WaitForSignal` step that a run was parked on, a signal sent to it was stored and
+answered as delivered, but the step was not resumed. The run stayed `Running` until the step's own timeout, 24 hours
+by default. The same happened during a rolling deploy when the signal reached a replica still running a version without
+that step. The step is now resumed in both cases: a removed step is recorded `Skipped` and the run continues, and an
+unknown one is handed to a replica that has it.
+
+### Fixed — removing or renaming a `ForEach` left the runs inside it Running for ever
+
+When a deploy removed a loop, renamed it, or replaced it with an ordinary step, every run that was inside that loop
+stayed `Running`. The queued loop steps were recorded `Skipped`, but nothing finished the loop's own row, and that
+open row also stopped cancellation, the run timeout and startup recovery from closing the run. This affected every
+runtime and store.
+
+The loop is now recorded `Skipped` (reason `Loop removed from the flow definition.`, Warning 3023) and the run continues under
+the new manifest, as it already did for any other removed step. **Runs already stranded this way are finished by startup
+recovery on the first start of this version.** A step that required the loop to succeed is skipped with it.
+
+### Fixed — large and high-precision numbers in `ForEach` items were rounded
+
+A number inside a `ForEach` source read from JSON (for example `@triggerBody()?.orders`) was converted to
+`double` whenever it was not a 64-bit integer, so an id beyond `long.MaxValue` or an amount with more than about
+16 significant digits reached the handler rounded: `12345678901234567890` arrived as `12345678901234567000`. Such a
+value now arrives as the exact `decimal`, as it already did for ordinary step inputs on the Hangfire runtime.
+All other numbers keep their type (`long` or `double`). An untyped handler that casts `__loopItem` straight to
+`double` must accept `decimal` for these values; typed handlers are unaffected.
+
+A `ForEach` item that repeats a property name (`{"id": 1, "id": 2}`) no longer fails the loop step; the last value
+wins, as for ordinary step inputs.
+
 ### Fixed — the sample AppHost delivered every Service Bus step to every flow (#192)
 
 The Aspire AppHost declared its 23 step subscriptions without a rule, so the emulator copied each step

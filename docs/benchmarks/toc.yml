@@ -45,3 +45,6 @@
 
 - name: "#192 — Service Bus emulator: missing filters and throttling (2026-12-23)"
   href: issue-192-servicebus-emulator-throttling-2026-12-23.md
+
+- name: "ForEach items keep exact numbers (2026-12-23)"
+  href: foreach-exact-numbers-2026-12-23.md
