@@ -6,6 +6,25 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed — the sample AppHost delivered every Service Bus step to every flow (#192)
+
+The Aspire AppHost declared its 23 step subscriptions without a rule, so the emulator copied each step
+message to all of them and 22 of the 23 deliveries only lost the engine's claim. Each subscription now
+carries a correlation filter on `FlowId`. For 104 triggers at 32 in flight, the time until every run finished
+went from 39–60 s to 4–6 s in rounds the emulator did not throttle and about 16 s in rounds it did.
+Development set-up only: `AutoCreateTopology = true` has always created filtered subscriptions. If you
+provision the topology yourself, check that every `flow-{flowId}` subscription has a filter on `FlowId`.
+
+The remaining tail in #192 is the emulator's own throttling: a bare `ServiceBusSender` stalls for about 13 s
+after every ~1,000 messages with `ServerBusy` (50002). A real namespace is still unmeasured. Numbers:
+`docs/benchmarks/issue-192-servicebus-emulator-throttling-2026-12-23.md`.
+
+### Changed — dependency updates
+
+Aspire 17.0.2 (AppHost only), with YamlDotNet pinned to 18.1.2: Aspire.Hosting asks for 18.1.0, which carries
+[GHSA-r5w3-c3gf-w53h](https://github.com/advisories/GHSA-r5w3-c3gf-w53h) (CVE-2026-142212). No published
+package has either in its dependency graph.
+
 ## [2.0.1] - 2026-12-19
 
 Patch release (.NET 10 / 11). SQL Server hosts should upgrade: `FlowOrchestrator.SqlServer` no longer resolves a

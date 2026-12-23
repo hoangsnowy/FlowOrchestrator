@@ -130,11 +130,13 @@ For local development, the included Aspire AppHost wires the official Microsoft 
 emulator via `AddAzureServiceBus("servicebus").RunAsEmulator()` — see
 [`FlowOrchestrator.AppHost/Program.cs`](https://github.com/hoangsnowy/FlowOrchestrator/blob/main/FlowOrchestrator.AppHost/Program.cs)
 for the wiring; run `dotnet run --project ./FlowOrchestrator.AppHost` and the
-`flow-servicebus` instance comes up on port 5104. Note: Aspire's emulator integration
-cannot yet declare SQL filters on subscriptions ([dotnet/aspire#11708](https://github.com/dotnet/aspire/issues/11708)),
-so dev-mode topic broadcast is mitigated by an in-process dedup map in the SB processor —
-production with `AutoCreateTopology = true` uses real filtered subscriptions and has no
-broadcast overhead.
+`flow-servicebus` instance comes up on port 5104.
+
+If you declare the topology yourself (`AutoCreateTopology = false`, IaC or the emulator), **give every
+`flow-{flowId}` subscription a filter on the `FlowId` application property**. A subscription without a
+rule receives every flow's steps: each step still executes once, because the engine's claim guard rejects
+the extra deliveries, but one step then costs one delivery per registered flow. The AppHost declares a
+correlation filter per subscription; `AutoCreateTopology = true` creates the equivalent SQL filter.
 
 ---
 

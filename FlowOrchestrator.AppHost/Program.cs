@@ -1,4 +1,5 @@
 using Aspire.Hosting;
+using Aspire.Hosting.Azure;
 
 var builder = DistributedApplication.CreateBuilder(args);
 
@@ -27,12 +28,11 @@ var postgres = builder.AddPostgres("postgres")
 // FlowOrchestrator.ServiceBus adapter (`flow-{flowId}`) so that
 // SERVICEBUS_AUTO_CREATE_TOPOLOGY=false works out of the box.
 //
-// Caveat: Aspire does NOT yet expose programmatic SQL filters on
-// subscriptions (dotnet/aspire#11708). Without a filter every subscription
-// receives every message; the engine's claim guard still ensures each step
-// is executed exactly once, but the emulator does extra work per step.
-// Production Azure namespaces should run with AutoCreateTopology=true so the
-// adapter creates filtered subscriptions via ServiceBusAdministrationClient.
+// Every subscription carries a correlation filter on the FlowId application property, so it only
+// receives its own flow's steps. Aspire cannot declare SQL filters (dotnet/aspire#11708), but an
+// equality match does not need one. Without a rule the broker copies each step message to every
+// subscription: with 23 of them one step costs 23 deliveries, 22 of which only lose the engine's
+// claim, and that amplification saturates the emulator (#192).
 var serviceBus = builder
     .AddAzureServiceBus("servicebus")
     .RunAsEmulator();
@@ -42,7 +42,14 @@ serviceBus.AddServiceBusQueue("flow-cron-triggers");
 
 foreach (var flowId in SampleFlowIds.All)
 {
-    stepTopic.AddServiceBusSubscription($"flow-{flowId}");
+    stepTopic.AddServiceBusSubscription($"flow-{flowId}")
+             .WithProperties(subscription => subscription.Rules.Add(new AzureServiceBusRule("flow-filter")
+             {
+                 CorrelationFilter = new AzureServiceBusCorrelationFilter
+                 {
+                     Properties = { ["FlowId"] = flowId.ToString() },
+                 },
+             }));
 }
 
 // ── Instance 1: SQL Server backend ──────────────────────────────── port 5101 ─

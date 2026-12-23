@@ -32,11 +32,18 @@
     17.0.0 clears CVE-2026-118740 / CVE-2026-120006 (fixed in >= 13.6.5).
   -->
   <ItemGroup>
-    <PackageVersion Include="Aspire.Hosting.AppHost" Version="17.0.1" />
-    <PackageVersion Include="Aspire.Hosting.Dotnet" Version="17.0.1" />
-    <PackageVersion Include="Aspire.Hosting.PostgreSQL" Version="17.0.1" />
-    <PackageVersion Include="Aspire.Hosting.SqlServer" Version="17.0.1" />
-    <PackageVersion Include="Aspire.Hosting.Azure.ServiceBus" Version="17.0.1" />
+    <PackageVersion Include="Aspire.Hosting.AppHost" Version="17.0.2" />
+    <PackageVersion Include="Aspire.Hosting.Dotnet" Version="17.0.2" />
+    <PackageVersion Include="Aspire.Hosting.PostgreSQL" Version="17.0.2" />
+    <PackageVersion Include="Aspire.Hosting.SqlServer" Version="17.0.2" />
+    <PackageVersion Include="Aspire.Hosting.Azure.ServiceBus" Version="17.0.2" />
+    <!--
+      YamlDotNet is pinned (not referenced directly): Aspire.Hosting 17.0.2 asks for 18.1.0, which carries
+      GHSA-r5w3-c3gf-w53h / CVE-2026-142212 (high-severity stack exhaustion; fixed in 18.1.2).
+      CentralPackageTransitivePinningEnabled=true propagates the fixed version. AppHost only: no
+      published package has it in its graph. Drop the pin once Aspire.Hosting depends on >= 18.1.2.
+    -->
+    <PackageVersion Include="YamlDotNet" Version="18.1.2" />
   </ItemGroup>
 
   <!--
