@@ -195,9 +195,16 @@ public sealed class EngineInterleavingTests
 
         static void InterlockedMax(ref int target, int value)
         {
-            int seen;
-            while ((seen = Volatile.Read(ref target)) < value && Interlocked.CompareExchange(ref target, value, seen) != seen)
+            var seen = Volatile.Read(ref target);
+            while (seen < value)
             {
+                var prior = Interlocked.CompareExchange(ref target, value, seen);
+                if (prior == seen)
+                {
+                    break;
+                }
+
+                seen = prior;
             }
         }
     }
@@ -575,7 +582,7 @@ public sealed class EngineInterleavingTests
         {
             var sim = new InterleavingSim(seed) { DelayAfter = key => key.EndsWith(".a", StringComparison.Ordinal) ? TimeSpan.FromMinutes(5) : null };
             await sim.StartReplicaAsync(0, Version("1", limit: sim.Random.Next(1, 4), items: 5, new StepCollection { ["a"] = Work(), ["b"] = Work("a") }), recover: false);
-            var runId = sim.Trigger(0);
+            sim.Trigger(0);
 
             // Act
             sim.Drain(workers: 4);

@@ -215,7 +215,8 @@ internal sealed partial class FlowOrchestratorEngine
         List<string>? skipped = null;
         foreach (var key in due.BlockedStepKeys.Where(IsOurs))
         {
-            if (await TrySkipBlockedStepAsync(ctx, flow, key).ConfigureAwait(false))
+            var recorded = await TrySkipBlockedStepAsync(ctx, flow, key).ConfigureAwait(false);
+            if (recorded)
             {
                 (skipped ??= []).Add(key);
             }

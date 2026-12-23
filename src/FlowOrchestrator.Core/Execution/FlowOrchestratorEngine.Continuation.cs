@@ -370,7 +370,8 @@ internal sealed partial class FlowOrchestratorEngine
         var any = false;
         foreach (var blockedStepKey in blockedStepKeys)
         {
-            if (await TrySkipBlockedStepAsync(ctx, flow, blockedStepKey).ConfigureAwait(false))
+            var recorded = await TrySkipBlockedStepAsync(ctx, flow, blockedStepKey).ConfigureAwait(false);
+            if (recorded)
             {
                 skipped.Add(blockedStepKey);
                 any = true;
