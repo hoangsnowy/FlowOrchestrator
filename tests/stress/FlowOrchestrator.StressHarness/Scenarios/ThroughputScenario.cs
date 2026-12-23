@@ -112,7 +112,7 @@ internal sealed class ThroughputScenario : IScenario
 
         LogSection(result, instruments);
 
-        var expectedSteps = (long)runs * options.LinearSteps;
+        var expectedSteps = runs * options.LinearSteps;
         result.Check("every run terminal", loop.Stuck.IsEmpty, Inv($"{loop.Stuck.Count} run(s) not completed within {options.SettleTimeout.TotalSeconds:0} s"));
         result.Check("every run Succeeded", loop.Statuses.Keys.All(s => s == "Succeeded"), string.Join(", ", loop.Statuses.Select(kv => $"{kv.Key}={kv.Value}")));
         result.Check("each step executed exactly once", steps == expectedSteps && instruments.Ledger.Duplicates().Count == 0,

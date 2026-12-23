@@ -40,7 +40,7 @@ internal sealed record LinearFit(double Intercept, double Slope, double SlopeCi9
             syy += dy * dy;
         }
 
-        if (sxx == 0)
+        if (sxx <= 0)
         {
             return new LinearFit(double.NaN, double.NaN, double.NaN, double.NaN, n);
         }
@@ -54,7 +54,7 @@ internal sealed record LinearFit(double Intercept, double Slope, double SlopeCi9
             sse += r * r;
         }
 
-        var r2 = syy == 0 ? 1 : 1 - (sse / syy);
+        var r2 = syy <= 0 ? 1 : 1 - (sse / syy);
         var ci = n > 2 ? TCritical95(n - 2) * Math.Sqrt(sse / (n - 2) / sxx) : double.NaN;
         return new LinearFit(intercept, slope, ci, r2, n);
     }

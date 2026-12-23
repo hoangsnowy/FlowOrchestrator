@@ -193,14 +193,7 @@ internal sealed class ClientDisconnectScenario : IScenario
         await QuiesceAsync(instruments, options, ct).ConfigureAwait(false);
 
         var stuck = await AwaitAllAsync(host, runIds, options.SettleTimeout, ct).ConfigureAwait(false);
-        var wrongExecutions = 0;
-        foreach (var id in runIds)
-        {
-            if (instruments.Ledger.Executions(id, "a") != 1 || instruments.Ledger.Executions(id, "b") != 1)
-            {
-                wrongExecutions++;
-            }
-        }
+        var wrongExecutions = runIds.Count(id => instruments.Ledger.Executions(id, "a") != 1 || instruments.Ledger.Executions(id, "b") != 1);
 
         UnobservedFaults.Flush();
 

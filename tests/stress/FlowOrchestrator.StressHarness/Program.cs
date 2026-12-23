@@ -116,5 +116,5 @@ foreach (var name in options.Scenarios)
 }
 
 ReportWriter.WriteSummary(options.OutputDirectory, meta, results);
-Console.WriteLine($"Summary → {Path.Combine(options.OutputDirectory, "summary.md")}");
+Console.WriteLine($"Summary → {Path.Join(options.OutputDirectory, "summary.md")}");
 return crashed ? 3 : results.Exists(r => r.Verdict == "FAIL") ? 1 : 0;

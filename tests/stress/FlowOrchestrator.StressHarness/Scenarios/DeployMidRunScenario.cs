@@ -139,10 +139,8 @@ internal sealed class DeployMidRunScenario : IScenario
             var running = 0;
             foreach (var id in all)
             {
-                if ((await runStore.GetRunAsync(id).ConfigureAwait(false))?.Status is null or "Running")
-                {
-                    running++;
-                }
+                var run = await runStore.GetRunAsync(id).ConfigureAwait(false);
+                running += run?.Status is null or "Running" ? 1 : 0;
             }
 
             var steps = (await DurableLedger.ReadAllAsync(options.Backend, cs).ConfigureAwait(false)).Count;

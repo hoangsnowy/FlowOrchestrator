@@ -238,13 +238,9 @@ internal sealed class LongWaitScenario : IScenario
             invokeCounts[g] = Distribution.From(ids.Select(id => (double)Invokes(id)).ToArray(), "invocations");
             foreach (var id in ids)
             {
-                foreach (var key in new[] { "start", "finish", "post" })
-                {
-                    if (Starts(id, key) > 1)
-                    {
-                        duplicateSteps.Add(Inv($"{g}/{id}/{key}×{Starts(id, key)}"));
-                    }
-                }
+                duplicateSteps.AddRange(new[] { "start", "finish", "post" }
+                    .Where(key => Starts(id, key) > 1)
+                    .Select(key => Inv($"{g}/{id}/{key}×{Starts(id, key)}")));
 
                 postExecuted += Starts(id, "post") > 0 ? 1 : 0;
                 if (g is "A" or "C" && signalOutcomes.TryGetValue(id, out var sig) && FirstStart(id, "finish") is { } fin)

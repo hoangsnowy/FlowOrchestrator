@@ -279,7 +279,7 @@ internal sealed class HarnessOptions
         }
 
         o.OutputDirectory = Path.GetFullPath(output
-            ?? Path.Combine("artifacts", "stress", DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture)));
+            ?? Path.Join("artifacts", "stress", DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture)));
         return o;
     }
 

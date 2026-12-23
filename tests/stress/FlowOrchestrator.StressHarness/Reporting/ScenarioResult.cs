@@ -84,7 +84,7 @@ internal static class ReportWriter
     {
         Directory.CreateDirectory(directory);
         var json = JsonSerializer.Serialize(new { meta, result }, Json);
-        File.WriteAllText(Path.Combine(directory, result.Scenario + ".json"), json);
+        File.WriteAllText(Path.Join(directory, result.Scenario + ".json"), json);
 
         var md = new StringBuilder();
         md.AppendLine(CultureInfo.InvariantCulture, $"# {result.Scenario} — {result.Verdict}");
@@ -132,7 +132,7 @@ internal static class ReportWriter
             }
         }
 
-        var path = Path.Combine(directory, result.Scenario + ".md");
+        var path = Path.Join(directory, result.Scenario + ".md");
         File.WriteAllText(path, md.ToString());
         return path;
     }
@@ -156,7 +156,7 @@ internal static class ReportWriter
             md.AppendLine(CultureInfo.InvariantCulture, $"| [{r.Scenario}]({r.Scenario}.md) | {r.Verdict} | {r.ElapsedSeconds:0.0} s | {(failed.Length == 0 ? "-" : failed)} |");
         }
 
-        File.WriteAllText(Path.Combine(directory, "summary.md"), md.ToString());
+        File.WriteAllText(Path.Join(directory, "summary.md"), md.ToString());
     }
 
     private static void AppendMeta(StringBuilder md, RunMetadata meta)

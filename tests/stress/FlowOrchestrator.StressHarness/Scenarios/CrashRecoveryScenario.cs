@@ -184,7 +184,7 @@ internal sealed class CrashRecoveryScenario : IScenario
             var final = "no answer";
             if (newRunId is { } nr && nr != runId)
             {
-                var waitUntil = Stopwatch.GetTimestamp() + (long)(240 * Stopwatch.Frequency);
+                var waitUntil = Stopwatch.GetTimestamp() + (240 * Stopwatch.Frequency);
                 while (true)
                 {
                     var rerun = await runStore.GetRunAsync(nr).ConfigureAwait(false);

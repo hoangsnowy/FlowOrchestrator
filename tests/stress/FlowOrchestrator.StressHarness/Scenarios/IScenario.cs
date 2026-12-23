@@ -109,12 +109,9 @@ internal static class ScenarioSupport
         }
 
         var stuck = new List<string>();
-        foreach (var id in ids)
+        foreach (var id in ids.Where(id => !host.Instruments.Runs.Watch(id).Completion.IsCompleted))
         {
-            if (!host.Instruments.Runs.Watch(id).Completion.IsCompleted)
-            {
-                stuck.Add(await DescribeStuckRunAsync(host.Services, id).ConfigureAwait(false));
-            }
+            stuck.Add(await DescribeStuckRunAsync(host.Services, id).ConfigureAwait(false));
         }
 
         return stuck;

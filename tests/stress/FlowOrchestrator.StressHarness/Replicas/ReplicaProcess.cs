@@ -47,12 +47,7 @@ internal static class WorkerHost
         Console.Out.Flush();
 
         // Graceful stop = the coordinator closes our stdin. A kill never gets here, by design.
-        await Task.Run(() =>
-        {
-            while (Console.In.ReadLine() is not null)
-            {
-            }
-        }).ConfigureAwait(false);
+        await Task.Run(Console.In.ReadToEnd).ConfigureAwait(false);
         return 0;
     }
 }
