@@ -24,6 +24,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="touchedIterations">The iterations a changed row belongs to, or <see langword="null"/> when the loop step itself completed.</param>
     /// <param name="changed">The changed rows; their dependents are left to the frontier evaluation of the same pass.</param>
     /// <param name="redelivered">Whether an earlier continuation may have advanced the loop for the same rows already.</param>
+    /// <param name="slotMayBeGone">Whether that one may have given away the slot of a touched iteration.</param>
     /// <returns>What was enqueued and written.</returns>
     /// <remarks>
     /// <para>
@@ -61,7 +62,8 @@ internal sealed partial class FlowOrchestratorEngine
         string? recordedVersion,
         HashSet<int>? touchedIterations,
         List<string> changed,
-        bool redelivered)
+        bool redelivered,
+        bool slotMayBeGone)
     {
         var runId = ctx.RunId;
         await LoopBarrier.MarkMixedAsync(ctx, flow, loopKey, iterations, recordedVersion, _outputsRepository, _logger).ConfigureAwait(false);
@@ -91,8 +93,8 @@ internal sealed partial class FlowOrchestratorEngine
 
             // A repeated message says nothing about slots: its iteration may have handed its own on long ago, also when this body
             // finds a step missing in it. The iterations are then looked at as a whole.
-            freedSlots = redelivered ? 1 : 0;
-            foreach (var index in redelivered ? [] : touchedIterations.Where(index => index < iterations))
+            freedSlots = slotMayBeGone ? 1 : 0;
+            foreach (var index in slotMayBeGone ? [] : touchedIterations.Where(index => index < iterations))
             {
                 if (LoopAdmission.IsIterationSettled(scoped, loopKey, index, rows))
                 {
@@ -154,12 +156,18 @@ internal sealed partial class FlowOrchestratorEngine
 
             // When the loop itself continues (a second fan-out, or a repeated message) or a message is repeated, nothing says that
             // a slot is free. With no iteration at work one is given away all the same, to the first that can go on.
-            var freed = touchedIterations is not null && !redelivered ? freedSlots
+            var freed = touchedIterations is not null && !slotMayBeGone ? freedSlots
                 : atWork.Count > 0 ? 0
                 : idle > 0 ? 1
                 : freedSlots;
             var slots = Math.Max((long)freed, (long)limit - atWork.Count - idle);
             var skippedHere = false;
+            if (slotMayBeGone && touchedIterations is not null)
+            {
+                // The steps that follow from the repeated message are dispatched whatever is decided here, so the slot is theirs.
+                open = [.. open.Where(touchedIterations.Contains), .. open.Where(index => !touchedIterations.Contains(index))];
+            }
+
             foreach (var index in open.Where(index => !atWork.Contains(index)))
             {
                 if (used >= slots || atWork.Count >= limit)

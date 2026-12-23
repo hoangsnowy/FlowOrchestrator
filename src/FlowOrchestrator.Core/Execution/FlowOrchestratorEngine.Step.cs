@@ -441,6 +441,19 @@ internal sealed partial class FlowOrchestratorEngine
                 }
 
                 await ResumeIfSignalLandedWhileClaimedAsync(ctx, flow, step).ConfigureAwait(false);
+                if (isRetry && !isRecheck)
+                {
+                    try
+                    {
+                        await FinishEarlierAttemptAsync(ctx, flow, step, StepStatus.Pending).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        // Not worth another poll: the message just scheduled carries the mark, and does it when it arrives.
+                        EngineLog.FinishEarlierAttemptFailed(_logger, ex, step.Key, ctx.RunId);
+                    }
+                }
+
                 return result.Result;
             }
 
@@ -485,7 +498,7 @@ internal sealed partial class FlowOrchestratorEngine
                 // accepted: when this fails, the message is delivered again.
                 await CompleteFanOutsAsync(ctx, flow, step.Key, includeStep: false).ConfigureAwait(false);
                 var written = await CollectRowsWrittenFromAsync(flow, ctx.RunId, step.Key).ConfigureAwait(false);
-                await RunGraphContinuationAsync(ctx, flow, step, result, written, redelivered: true).ConfigureAwait(false);
+                await RunGraphContinuationAsync(ctx, flow, step, result, written, redelivered: true, holdsSlot: true).ConfigureAwait(false);
             }
             else
             {
@@ -1103,7 +1116,8 @@ internal sealed partial class FlowOrchestratorEngine
 
     /// <summary>
     /// Input that marks the messages of an attempt that runs the step again: an operator asked for it, or the worker before died.
-    /// Removed before the inputs are used.
+    /// Such a message finishes what the attempt before left half done, whether it gets to execute the step or not. A signal wakes
+    /// the step with a message that has no mark; the one with the mark arrives later. Removed before the inputs are used.
     /// </summary>
     private const string RetryInput = "__retry";
 

@@ -15,7 +15,10 @@ using CoreExecutionContext = FlowOrchestrator.Core.Execution.ExecutionContext;
 
 namespace FlowOrchestrator.Core.Tests.Execution;
 
-/// <summary>An operator retries a step of a loop, or the loop, while a call fails at an unfortunate moment.</summary>
+/// <summary>
+/// An operator retries a step of a loop, or the loop, or a deploy changes the loop's body, while a call fails at an unfortunate
+/// moment.
+/// </summary>
 public sealed class RetryInsideALoopTests
 {
     private static readonly Guid FlowId = new("5f0e0000-0000-4000-8099-0000000000be");
@@ -143,6 +146,133 @@ public sealed class RetryInsideALoopTests
         Assert.Equal("Succeeded", await rig.Store.GetRunStatusAsync(runId));
     }
 
+    /// <summary>
+    /// The repeated message of a step that a deploy removed looks at every open loop. It starts the next iteration of a nested
+    /// loop, one of the two sends fails, and the worker that ended the iteration before leaves the new one to it.
+    /// </summary>
+    [Fact]
+    public async Task RemovedStepDeliveredAgain_ItsSendFailsHalfWayThroughANestedIteration_TheNextDeliveryFinishesIt()
+    {
+        // Arrange - iteration 0 of the nested loop is about to end; then a deploy removes step a.
+        var rig = new Rig();
+        LoopStepMetadata Inner() => Items(2, Loop(1, new StepCollection { ["x"] = Work(), ["y"] = Work() }));
+        await rig.StartAsync(Flow(FlowId, "1", new StepCollection { ["each"] = Items(1, Loop(1, new StepCollection { ["a"] = Work(), ["inner"] = Inner() })) }));
+        var runId = await rig.TriggerAsync();
+        await rig.RunAsync("each");
+        var removed = rig.Queue.Single(s => s.Key == "each.0.a");
+        await rig.RunAsync("each.0.a");
+        await rig.RunAsync("each.0.inner");
+        await rig.RunAsync("each.0.inner.0.x");
+        await rig.StartAsync(Flow(FlowId, "2", new StepCollection { ["each"] = Items(1, Loop(1, new StepCollection { ["inner"] = Inner() })) }));
+
+        rig.OnExecute = key => rig.HoldStatusRead = key == "each.0.inner.0.y";
+        var worker = rig.RunAsync("each.0.inner.0.y");
+        Assert.False(worker.IsCompleted);
+        var rejected = false;
+        rig.OnSend = async step =>
+        {
+            if (step.Key == "each.0.inner.1.x" && !worker.IsCompleted)
+            {
+                rig.ReleaseRead();
+                await worker;
+            }
+            else if (step.Key == "each.0.inner.1.y" && !rejected)
+            {
+                rejected = true;
+                rig.Queue.RemoveAll(s => s.Key == "each.0.inner.1.y");
+                throw new TimeoutException("The queue is throttled.");
+            }
+        };
+
+        // Act
+        rig.Queue.Add(removed);
+        while (rig.Queue.Count > 0)
+        {
+            await rig.RunAsync(0);
+        }
+
+        // Assert
+        Assert.True(rejected);
+        Assert.Contains("each.0.inner.1.y", rig.Executed);
+        Assert.Equal("Succeeded", await rig.Store.GetRunStatusAsync(runId));
+    }
+
+    /// <summary>
+    /// The second send of iteration 2 fails, and a deploy lowers the limit before the message comes back: iteration 2 now lies
+    /// beyond the iterations that may run at once, but it has begun.
+    /// </summary>
+    [Fact]
+    public async Task IterationStartedHalfWay_ThenADeployLowersTheLimit_TheNextDeliveryFinishesIt()
+    {
+        // Arrange
+        var rig = new Rig();
+        static IFlowDefinition Version(string version, int limit)
+            => Flow(FlowId, version, new StepCollection { ["each"] = Items(3, Loop(limit, new StepCollection { ["x"] = Work(), ["y"] = Work() })) });
+        await rig.StartAsync(Version("1", limit: 2));
+        var runId = await rig.TriggerAsync();
+        await rig.RunAsync("each");
+        await rig.RunAsync("each.0.x");
+        rig.OnSend = step =>
+        {
+            if (step.Key != "each.2.y")
+            {
+                return Task.CompletedTask;
+            }
+
+            rig.OnSend = null;
+            rig.Queue.RemoveAll(s => s.Key == "each.2.y");
+            throw new TimeoutException("The queue is throttled.");
+        };
+        await rig.RunAsync("each.0.y");
+        Assert.Contains("each.2.x", rig.Queue.Select(s => s.Key));
+
+        // Act
+        await rig.StartAsync(Version("2", limit: 1));
+        await rig.RunAsync("each.0.y");
+        while (rig.Queue.Count > 0)
+        {
+            await rig.RunAsync(0);
+        }
+
+        // Assert
+        Assert.Contains("each.2.y", rig.Executed);
+        Assert.Equal("Succeeded", await rig.Store.GetRunStatusAsync(runId));
+    }
+
+    /// <summary>
+    /// Replicas of two versions. In the old one a step is to be skipped, in the new one it is due. Its message arrives while the
+    /// old replica holds the claim for the skip, and ends; then the skip cannot be recorded.
+    /// </summary>
+    [Fact]
+    public async Task SkipCannotBeRecorded_AfterANewerReplicaSentTheStep_TheStepIsSentAgain()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, _) => key == "each.0.a" ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.StartAsync(Flow(FlowId, "1", new StepCollection { ["each"] = Items(1, Loop(1, new StepCollection { ["a"] = Work(), ["d"] = Work("a") })) }));
+        var runId = await rig.TriggerAsync();
+        await rig.RunAsync("each");
+        rig.BeforeRecordingASkip = async key =>
+        {
+            Assert.Equal("each.0.d", key);
+            await rig.StartAsync(Flow(FlowId, "2", new StepCollection { ["each"] = Items(1, Loop(1, new StepCollection { ["a"] = Work(), ["d"] = Work() })) }));
+            Assert.True(await rig.Store.TryRecordDispatchAsync(runId, key));
+            rig.Queue.Add(new StepInstance(key, "Work") { RunId = runId });
+            await rig.RunAsync(key);
+            Assert.DoesNotContain(key, rig.Executed);
+            throw new TimeoutException("The store is failing over.");
+        };
+
+        // Act - the message of a comes back, to a replica of the new version.
+        while (rig.Queue.Count > 0)
+        {
+            await rig.RunAsync(0);
+        }
+
+        // Assert
+        Assert.Equal(["each.0.a", "each.0.d"], rig.Executed);
+        Assert.NotEqual("Running", await rig.Store.GetRunStatusAsync(runId));
+    }
+
     private sealed class Rig
     {
         private readonly FlowRunControlOptions _options = new();
@@ -166,6 +296,7 @@ public sealed class RetryInsideALoopTests
         private readonly TaskCompletionSource _read = new();
         private FlowRegistry _registry = null!;
         private IStepDispatcher _dispatcher = null!;
+        private readonly InMemoryOutputsRepository _savedOutputs = new();
         private IOutputsRepository _outputs = null!;
 
         public string? HeldOutput { get; set; }
@@ -180,6 +311,23 @@ public sealed class RetryInsideALoopTests
             return await read;
         }
 
+        /// <summary>Holds the next read of step statuses until <see cref="ReleaseRead"/>.</summary>
+        public bool HoldStatusRead { get; set; }
+
+        public void ReleaseRead() => _read.TrySetResult();
+
+        public async Task<IReadOnlyDictionary<string, StepStatus>> HoldAsync(Task<IReadOnlyDictionary<string, StepStatus>> read)
+        {
+            await _read.Task;
+            return await read;
+        }
+
+        /// <summary>Runs when a handler executes, with the step's key.</summary>
+        public Action<string>? OnExecute { get; set; }
+
+        /// <summary>Runs once in place of the next recording of a skip; throw from it to fail the call.</summary>
+        public Func<string, Task>? BeforeRecordingASkip { get; set; }
+
         /// <summary>One pass of both periodic sweeps, an hour later.</summary>
         public async Task SweepAsync()
         {
@@ -188,6 +336,7 @@ public sealed class RetryInsideALoopTests
             await new ExpiredStepLeaseRecoverer(Store, _registry, _dispatcher, _outputs, NullLogger.Instance).RecoverAsync(TimeSpan.FromMinutes(1), CancellationToken.None);
         }
 
+        /// <summary>Starts a host with this version of the flow; called again, a deploy that replaces the one before.</summary>
         public async Task StartAsync(IFlowDefinition flow)
         {
             _flow = flow;
@@ -198,7 +347,7 @@ public sealed class RetryInsideALoopTests
             await new FlowSyncHostedService(registry, flowStore, Substitute.For<IRecurringTriggerSync>(), new FlowGraphPlanner(), NullLogger<FlowSyncHostedService>.Instance)
                 .StartAsync(CancellationToken.None);
             var runStore = Proxy.Wrap<IFlowRunStore>(Store, this);
-            var outputs = _outputs = Proxy.Wrap<IOutputsRepository>(new InMemoryOutputsRepository(), this);
+            var outputs = _outputs = Proxy.Wrap<IOutputsRepository>(_savedOutputs, this);
             _engine = new FlowOrchestratorEngine(
                 _dispatcher, new FlowGraphPlanner(), new DefaultStepExecutor([new WorkHandler(this), new LoopHandler()], Substitute.For<IServiceProvider>(), outputs, runStore),
                 flowStore, runStore, outputs, Substitute.For<IExecutionContextAccessor>(), registry, [Proxy.Wrap<IFlowRunRuntimeStore>(Store, this)], [Store], _options,
@@ -214,6 +363,9 @@ public sealed class RetryInsideALoopTests
         }
 
         public async Task RetryAsync(Guid runId, string key) => await _engine.RetryStepAsync(_flow.Id, runId, key);
+
+        /// <summary>Delivers the message of <paramref name="key"/>.</summary>
+        public Task RunAsync(string key) => RunAsync(Queue.FindIndex(s => s.Key == key));
 
         /// <summary>Delivers the message at <paramref name="index"/>, without a message id.</summary>
         public async Task RunAsync(int index)
@@ -239,6 +391,7 @@ public sealed class RetryInsideALoopTests
             {
                 owner.Executed.Add(step.Key);
                 owner.InputsSeen.Add(string.Join(",", step.Inputs.Keys));
+                owner.OnExecute?.Invoke(step.Key);
                 var number = owner._attempts[step.Key] = owner._attempts.GetValueOrDefault(step.Key) + 1;
                 var status = owner.Outcome(step.Key, number);
                 return new ValueTask<IStepResult>(new StepResult { Key = step.Key, Status = status, DelayNextStep = status == StepStatus.Pending ? TimeSpan.FromMinutes(5) : null });
@@ -288,7 +441,19 @@ public sealed class RetryInsideALoopTests
         /// <inheritdoc/>
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
         {
+            if (_owner.BeforeRecordingASkip is { } record && targetMethod!.Name == nameof(IFlowRunRuntimeStore.RecordSkippedStepAsync))
+            {
+                _owner.BeforeRecordingASkip = null;
+                return record((string)args![1]!);
+            }
+
             var result = targetMethod!.Invoke(_target, args);
+            if (_owner.HoldStatusRead && targetMethod.Name == nameof(IFlowRunRuntimeStore.GetStepStatusesAsync))
+            {
+                _owner.HoldStatusRead = false;
+                return _owner.HoldAsync((Task<IReadOnlyDictionary<string, StepStatus>>)result!);
+            }
+
             if (_owner.HeldOutput is { } held && targetMethod.Name == nameof(IOutputsRepository.GetStepOutputAsync) && held.Equals(args![1]))
             {
                 _owner.HeldOutput = null;

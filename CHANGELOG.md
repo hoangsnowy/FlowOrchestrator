@@ -21,6 +21,9 @@ steps, completes the fan-out of a `ForEach`, and records the skips that were due
 - A step that returned `DelayNextStep` starts its dependents without the delay in this case, because the delay is not stored.
 - A step whose dispatch or execution was interrupted by a failure, and which a deploy then removed from the flow, also kept its
   run open until the next restart. It is now recorded `Skipped`, like any other removed step.
+- When you retry a failed step inside a `ForEach`, the retry also finishes the iterations that the failed attempt had only started
+  half way.
+- On the in-memory runtime, a step's `JobId` is now the id of its message, as on the other runtimes. It was empty before.
 
 ### Fixed — with Hangfire, a storage outage could lose a step for good
 

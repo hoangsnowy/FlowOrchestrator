@@ -301,19 +301,25 @@ public sealed class EngineInterleavingTests
 
     /// <summary>
     /// The old replicas stop, their steps in progress finish, then the next version works alone, without a recovery pass:
-    /// every step of the last body must have a row in every iteration, and the limit must hold.
+    /// every step of the last body must have a row in every iteration, and the limit must hold, also while calls fail and messages
+    /// come back.
     /// </summary>
     [Theory]
-    [InlineData("coverage", false, 2500)]
-    [InlineData("coverage", true, 1500)]
-    [InlineData("limit", false, 2500)]
-    public async Task ChangedLoop_LastVersionAlone_CoversEveryIteration_WithinTheLimit(string check, bool nested, int seeds)
+    [InlineData("coverage", false, 0, 2500)]
+    [InlineData("coverage", true, 0, 1500)]
+    [InlineData("limit", false, 0, 2500)]
+    [InlineData("limit", false, 0.02, 2500)]
+    public async Task ChangedLoop_LastVersionAlone_CoversEveryIteration_WithinTheLimit(string check, bool nested, double faultRate, int seeds)
     {
         // Arrange
         var failures = new List<string>();
         foreach (var seed in Seeds(seeds))
         {
-            var sim = new InterleavingSim(seed);
+            var sim = new InterleavingSim(seed, faultRate: faultRate)
+            {
+                NeverFails = [nameof(IFlowRunRuntimeStore.TryClaimStepAsync), nameof(IFlowRunRuntimeStore.ReleaseStepClaimAsync)],
+                TraceSuffix = $".{check}.{nested}.{faultRate:0.00}"
+            };
             var random = sim.Random;
             var workers = random.Next(1, 5);
             var items = random.Next(2, 9);
@@ -342,8 +348,9 @@ public sealed class EngineInterleavingTests
             if (check == "limit")
             {
                 // Exact for a limit of 1. With more, two workers that end one iteration together can both resume another
-                // while a third iteration is between two steps, so a changed loop may be one over for a moment.
-                if (loopOpen && over > (limit == 1 ? 1 : limit + 1))
+                // while a third iteration is between two steps, so a changed loop may be one over for a moment. One more when a
+                // message comes back after a failure at such a moment: were it to hold back, nobody might start the next iteration.
+                if (loopOpen && over > limit + (limit == 1 ? 0 : 1) + (faultRate > 0 ? 1 : 0))
                 {
                     failures.Add($"{picture}, peak {over}");
                 }
@@ -389,7 +396,8 @@ public sealed class EngineInterleavingTests
         {
             var sim = new InterleavingSim(seed, faultRate: faultRate) 
             {
-                NeverFails = claimsFail ? [] : [nameof(IFlowRunRuntimeStore.TryClaimStepAsync), nameof(IFlowRunRuntimeStore.ReleaseStepClaimAsync)]
+                NeverFails = claimsFail ? [] : [nameof(IFlowRunRuntimeStore.TryClaimStepAsync), nameof(IFlowRunRuntimeStore.ReleaseStepClaimAsync)],
+                TraceSuffix = $".{faultRate:0.00}.{claimsFail}"
             };
             var random = sim.Random;
             var workers = random.Next(1, 5);
