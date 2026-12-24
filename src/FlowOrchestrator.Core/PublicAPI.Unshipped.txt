@@ -1,1 +1,3 @@
 #nullable enable
+FlowOrchestrator.Core.Abstractions.FlowDefinitionExtensions
+static FlowOrchestrator.Core.Abstractions.FlowDefinitionExtensions.GetRegisteredDefinition(this FlowOrchestrator.Core.Abstractions.IFlowDefinition! flow) -> FlowOrchestrator.Core.Abstractions.IFlowDefinition!
