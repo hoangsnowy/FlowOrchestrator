@@ -317,7 +317,6 @@ public sealed class EngineInterleavingTests
         {
             var sim = new InterleavingSim(seed, faultRate: faultRate)
             {
-                NeverFails = [nameof(IFlowRunRuntimeStore.TryClaimStepAsync), nameof(IFlowRunRuntimeStore.ReleaseStepClaimAsync)],
                 TraceSuffix = $".{check}.{nested}.{faultRate:0.00}"
             };
             var random = sim.Random;
@@ -379,16 +378,11 @@ public sealed class EngineInterleavingTests
     /// The same deploys while the store and the queue fail now and then: once the store is back the last version, alone, must
     /// bring every run to its end.
     /// </summary>
-    /// <remarks>
-    /// Without a restart, except for one fault: a worker claims a step to skip it, and neither the skip nor the release of the
-    /// claim can be written. A deploy, or an operator's retry of the step before it, that makes the step due instead of skipped
-    /// leaves it claimed by nobody, which only the recovery of the next start can tell from work in progress. <paramref name="claimsFail"/> adds that fault and one restart.
-    /// </remarks>
+    /// <remarks>Without a restart, whichever call fails.</remarks>
     [Theory]
-    [InlineData(0.01, false, 1500)]
-    [InlineData(0.05, false, 1500)]
-    [InlineData(0.05, true, 1500)]
-    public async Task ChangedLoop_CallsFailNowAndThen_TheRunStillEnds(double faultRate, bool claimsFail, int seeds)
+    [InlineData(0.01, 1500)]
+    [InlineData(0.05, 3000)]
+    public async Task ChangedLoop_CallsFailNowAndThen_TheRunStillEnds(double faultRate, int seeds)
     {
         // Arrange
         var failures = new List<string>();
@@ -396,8 +390,7 @@ public sealed class EngineInterleavingTests
         {
             var sim = new InterleavingSim(seed, faultRate: faultRate) 
             {
-                NeverFails = claimsFail ? [] : [nameof(IFlowRunRuntimeStore.TryClaimStepAsync), nameof(IFlowRunRuntimeStore.ReleaseStepClaimAsync)],
-                TraceSuffix = $".{faultRate:0.00}.{claimsFail}"
+                TraceSuffix = $".{faultRate:0.00}"
             };
             var random = sim.Random;
             var workers = random.Next(1, 5);
@@ -418,11 +411,6 @@ public sealed class EngineInterleavingTests
 
             sim.Drain(workers);
             sim.RecoverWithoutRestart(versions.Count - 1, workers);
-            if (claimsFail)
-            {
-                await sim.StartReplicaAsync(versions.Count, versions[^1], recover: true);
-                sim.RecoverWithoutRestart(versions.Count, workers);
-            }
 
             // Assert
             if (sim.Violations.Count > 0 || sim.RunStatus(runId) == "Running")

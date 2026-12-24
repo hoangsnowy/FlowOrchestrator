@@ -24,6 +24,11 @@ What the engine relies on, whatever the database:
 - **Step leases (`TryAcquireStepLeaseAsync`) and claims (`TryClaimStepAsync`) are exclusive.** At most one
   worker executes a step at a time; a lease that is not renewed expires, so another worker can take a step
   whose worker died. This is what makes "execute once" hold.
+- **A run is completed, and a step is skipped, only while the reason holds** (`TryCompleteRunAsync`,
+  `TryRecordSkippedStepAsync`, since 2.1). Both must serialise with `TryRetryStepAsync` of the same run, so that an
+  operator's retry comes either before or after them.
+- **A retry is one transaction** (`TryRetryStepAsync`, since 2.1): the step, the skips that followed from its failure, and the
+  record that it is to be sent.
 - **Status writes are durable before the call returns.** The continuation reads the frontier right after a
   step completes, on any replica.
 - **Timestamps come from one clock.** Lease expiry and timeouts compare stored times; use the database
@@ -32,8 +37,8 @@ What the engine relies on, whatever the database:
   ([Observability — Retention](observability.md#data-retention)).
 
 The library's own providers pass one shared contract suite (`tests/shared` in the repository). Run the same
-scenarios against your store: concurrent dispatch of one step, two workers racing for one claim, a lease that
-expires mid-step, a 500-iteration `ForEach`, and a restart with queued work.
+scenarios against your store: concurrent dispatch of one step, two workers racing for one claim, a retry racing the
+completion of its run (`RunTransitionStoreContract`), a lease that expires mid-step, a 500-iteration `ForEach`, and a restart with queued work.
 
 ## Custom runtime
 

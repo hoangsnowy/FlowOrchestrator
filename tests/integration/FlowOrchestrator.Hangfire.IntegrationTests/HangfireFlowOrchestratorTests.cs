@@ -268,7 +268,7 @@ public class HangfireFlowOrchestratorTests
         await sut.RunStepAsync(ctx, flow.Id, step);
 
         // Assert
-        await _runStore.Received(1).CompleteRunIfActiveAsync(ctx.RunId, "Succeeded");
+        await _runStore.Received(1).TryCompleteRunAsync(Arg.Is<RunCompletion>(c => c.RunId == ctx.RunId && c.Status == "Succeeded"));
     }
 
     [Fact]
@@ -373,7 +373,7 @@ public class HangfireFlowOrchestratorTests
         await sut.RunStepAsync(ctx, flow.Id, step);
 
         // Assert
-        await _runStore.Received(1).CompleteRunIfActiveAsync(ctx.RunId, "Cancelled");
+        await _runStore.Received(1).TryCompleteRunAsync(Arg.Is<RunCompletion>(c => c.RunId == ctx.RunId && c.Status == "Cancelled"));
     }
 
     [Fact]
@@ -426,7 +426,7 @@ public class HangfireFlowOrchestratorTests
         await sut.RunStepAsync(ctx, flow.Id, step);
 
         // Assert: run must complete as Failed, not Skipped
-        await _runStore.Received(1).CompleteRunIfActiveAsync(runId, "Failed");
+        await _runStore.Received(1).TryCompleteRunAsync(Arg.Is<RunCompletion>(c => c.RunId == runId && c.Status == "Failed"));
     }
 
     [Fact]
@@ -490,7 +490,7 @@ public class HangfireFlowOrchestratorTests
         await sut.RunStepAsync(ctx, flow.Id, step);
 
         // Assert: all leaves Skipped → run = Skipped, not Succeeded
-        await _runStore.Received(1).CompleteRunIfActiveAsync(runId, "Skipped");
+        await _runStore.Received(1).TryCompleteRunAsync(Arg.Is<RunCompletion>(c => c.RunId == runId && c.Status == "Skipped"));
     }
 
     [Fact]
@@ -548,7 +548,7 @@ public class HangfireFlowOrchestratorTests
         await sut.RunStepAsync(ctx, flow.Id, step);
 
         // Assert: mixed leaves (one Succeeded, one Skipped) → run = Succeeded
-        await _runStore.Received(1).CompleteRunIfActiveAsync(runId, "Succeeded");
+        await _runStore.Received(1).TryCompleteRunAsync(Arg.Is<RunCompletion>(c => c.RunId == runId && c.Status == "Succeeded"));
     }
 
     [Fact]

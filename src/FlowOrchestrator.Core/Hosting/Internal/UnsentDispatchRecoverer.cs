@@ -124,6 +124,14 @@ internal sealed class UnsentDispatchRecoverer
         string? jobId;
         try
         {
+            // Running, and nobody has it: an operator's retry that was never sent. Its message finishes what the attempt
+            // before left half done. One point read per swept row.
+            var current = await _runStore.GetStepAsync(row.RunId, row.StepKey).ConfigureAwait(false);
+            if (string.Equals(current?.Status, nameof(StepStatus.Running), StringComparison.Ordinal))
+            {
+                step.Inputs[FlowOrchestratorEngine.RetryInput] = true;
+            }
+
             // CancellationToken.None: the lease above is a durable write. The ledger row stays in place — it
             // is the reservation this re-delivery fulfils — so no second row is recorded.
             jobId = await _dispatcher.EnqueueStepAsync(ctx, flow, step, CancellationToken.None).ConfigureAwait(false);

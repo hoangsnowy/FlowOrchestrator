@@ -110,9 +110,6 @@ internal sealed class InterleavingSim
     /// <summary>Steps during whose handling a call failed: their handler may run once more per failure.</summary>
     public Dictionary<string, int> Faults { get; } = new(StringComparer.Ordinal);
 
-    /// <summary>The store calls that never fail, for faults a test leaves out on purpose.</summary>
-    public string[] NeverFails { get; init; } = [];
-
     /// <summary>Violations noticed while running.</summary>
     public List<string> Violations { get; } = [];
 
@@ -179,9 +176,14 @@ internal sealed class InterleavingSim
         _tasks.Add(task);
     }
 
-    /// <summary>Starts a retry of a failed step.</summary>
+    /// <summary>Starts a retry of a failed step. Its calls fail now and then too; the exception then goes to the operator.</summary>
     public void Retry(int replica, Guid runId, string stepKey)
-        => Start(() => _replicas[replica].Engine.RetryStepAsync(_replicas[replica].Flow.Id, runId, stepKey).AsTask());
+    {
+        var previous = Worker.Value;
+        Worker.Value = $"operator:{stepKey}#{_tasks.Count}";
+        Start(() => _replicas[replica].Engine.RetryStepAsync(_replicas[replica].Flow.Id, runId, stepKey).AsTask());
+        Worker.Value = previous;
+    }
 
     /// <summary>Starts one pass of the periodic timeout and cancel sweep.</summary>
     public void Sweep(int replica) => Start(() => _replicas[replica].Engine.EnforceDueTimeoutsAsync(CancellationToken.None));
@@ -305,7 +307,7 @@ internal sealed class InterleavingSim
     /// <param name="afterEffect">Whether the call has taken effect.</param>
     internal void MaybeFail(string call, bool afterEffect)
     {
-        if (_faultRate <= 0 || _faultsEnd || NeverFails.Contains(call) || Worker.Value is not { } worker || _random.NextDouble() >= _faultRate / 2)
+        if (_faultRate <= 0 || _faultsEnd || Worker.Value is not { } worker || _random.NextDouble() >= _faultRate / 2)
         {
             return;
         }

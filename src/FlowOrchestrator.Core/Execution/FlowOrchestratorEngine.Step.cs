@@ -129,12 +129,17 @@ internal sealed partial class FlowOrchestratorEngine
             string? controlStatus;
             try
             {
+                if (isRetry && !isRecheck)
+                {
+                    await PrepareRetriedAttemptAsync(ctx, step.Key).ConfigureAwait(false);
+                }
+
                 controlStatus = await ResolveTerminationStatusAsync(ctx.RunId).ConfigureAwait(false);
             }
             catch (Exception)
             {
                 // Catch-all-and-rethrow: never swallowed, cancellation included.
-                await ReleaseAfterFailedStartAsync(ctx.RunId, step.Key, lease).ConfigureAwait(false);
+                await ReleaseAfterFailedStartAsync(ctx.RunId, step.Key, lease, hasRow: isRetry || isRecheck).ConfigureAwait(false);
                 throw;
             }
 
@@ -163,7 +168,7 @@ internal sealed partial class FlowOrchestratorEngine
             {
                 // Catch-all-and-rethrow, as above: logged, released, never swallowed.
                 EngineLog.StepStartTrackingFailed(_logger, ex);
-                await ReleaseAfterFailedStartAsync(ctx.RunId, step.Key, lease).ConfigureAwait(false);
+                await ReleaseAfterFailedStartAsync(ctx.RunId, step.Key, lease, hasRow: isRetry || isRecheck).ConfigureAwait(false);
                 throw;
             }
 
@@ -595,11 +600,28 @@ internal sealed partial class FlowOrchestratorEngine
         var refreshedDeadline = ResolveTimeoutAtUtc(ctx.TriggerData);
         await _runControlStore.ExtendDeadlineAsync(runId, refreshedDeadline).ConfigureAwait(false);
 
-        // The compare-and-swap: Failed → Running, claim and ledger cleared, in one transaction. Of two
+        // The compare-and-swap: Failed → Running, claim cleared, dispatch recorded, in one transaction. Of two
         // concurrent retries that both passed the read above, exactly one gets true here; the other
         // changes nothing. Before 2.0 the reset was unconditional, so the second retry deleted the first
         // one's claim and the handler ran twice at once.
-        if (!await _runStore.RetryStepAsync(runId, stepKey).ConfigureAwait(false))
+        //
+        // The same transaction clears the skips that followed from the failure (StepSkipReasons.PrerequisitesUnmet):
+        // they would keep the planner from evaluating those steps again after the retry succeeds, and a worker that
+        // saw the step reset but not them would complete the run without them.
+        StepRetryReset reset;
+        try
+        {
+            reset = await _runStore.TryRetryStepAsync(
+                new StepRetry(runId, stepKey) { Dependents = ComputeTransitiveDescendants(flow, stepKey) }).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Catch-all-and-rethrow: never swallowed.
+            await UndoHalfDoneRetryAsync(ctx, flow, stepKey, current!).ConfigureAwait(false);
+            throw;
+        }
+
+        if (reset == StepRetryReset.NotFailed)
         {
             activity?.SetTag("flow.step.retry.outcome", nameof(StepRetryOutcome.Conflict));
             return new StepRetryResult(runId, stepKey, StepRetryOutcome.Conflict);
@@ -614,17 +636,6 @@ internal sealed partial class FlowOrchestratorEngine
                 1,
                 new KeyValuePair<string, object?>("flow_id", flowId.ToString()),
                 new KeyValuePair<string, object?>("step_key", MetricStepKey.For(stepKey)));
-        }
-
-        // When the original failure of this step caused the DAG continuation to eagerly
-        // mark downstream blocked steps as Skipped (with reason
-        // StepSkipReasons.PrerequisitesUnmet), those records would prevent the planner
-        // from re-evaluating them after the retry succeeds. Clear them transitively so
-        // the post-retry continuation can re-dispatch them naturally.
-        var cascadeDescendants = ComputeTransitiveDescendants(flow, stepKey);
-        if (cascadeDescendants.Count > 0)
-        {
-            await _runStore.ResetCascadeSkippedDependentsAsync(runId, cascadeDescendants).ConfigureAwait(false);
         }
 
         await PublishEventSafelyAsync(new StepRetriedEvent
@@ -644,20 +655,26 @@ internal sealed partial class FlowOrchestratorEngine
 
         // Dispatched through the runtime like every other attempt, never executed on the caller's thread:
         // before 2.0 the dashboard ran the handler inside the HTTP request while answering "retry enqueued".
-        // The reset cleared the ledger row, so the reservation normally succeeds; if another party recorded
-        // it in between, dispatch anyway — a duplicate attempt is absorbed by the claim, a missing one would
-        // strand the step.
+        // The reset recorded the dispatch, so the retry is durable like any other step that is due: when the hand-off
+        // fails, or this process dies right here, the unsent-dispatch sweep sends the step. It is not put back to
+        // Failed then. The runtime may have accepted a message although it reported a failure, and a second retry
+        // would run the step beside it.
+        var isSweptUp = reset == StepRetryReset.ResetAndRecorded && _runControlOptions.UnsentDispatchTimeout > TimeSpan.Zero;
         try
         {
             await DisarmUndeliveredSignalWaiterAsync(runId, stepKey).ConfigureAwait(false);
-            await _runStore.TryRecordDispatchAsync(runId, stepKey, CancellationToken.None).ConfigureAwait(false);
-            await DispatchReservedStepAsync(ctx, flow, step, delay: null).ConfigureAwait(false);
+            await DispatchReservedStepAsync(ctx, flow, step, delay: null, keepsReservation: isSweptUp).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (isSweptUp)
+        {
+            // Any failure, cancellation included: no token was passed, so it is the adapter's own.
+            EngineLog.RetrySentLater(_logger, ex, stepKey, runId);
         }
         catch (Exception)
         {
             // Catch-all-and-rethrow: put the step back to Failed so the operator can retry it again, rather
             // than leave it Running with nothing queued. Never swallowed.
-            await RestoreFailedAfterUndispatchedRetryAsync(flow, runId, stepKey, current!).ConfigureAwait(false);
+            await RestoreFailedAfterUndispatchedRetryAsync(ctx, flow, stepKey, current!).ConfigureAwait(false);
             throw;
         }
 
@@ -701,34 +718,108 @@ internal sealed partial class FlowOrchestratorEngine
     }
 
     /// <summary>
-    /// Best-effort undo of an accepted retry whose dispatch threw: moves the step back from
-    /// <see cref="StepStatus.Running"/> to <see cref="StepStatus.Failed"/> with its previous output and error,
-    /// then closes the run again if nothing else is in flight.
+    /// Cleans up after the reset of a retry threw: puts the step back to <see cref="StepStatus.Failed"/> when it was left
+    /// <see cref="StepStatus.Running"/> with nobody to run it, and continues the run from its failure.
     /// </summary>
+    /// <param name="ctx">Execution context of the run.</param>
     /// <param name="flow">The flow owning the run.</param>
-    /// <param name="runId">The run whose retry could not be dispatched.</param>
-    /// <param name="stepKey">The retried step.</param>
+    /// <param name="stepKey">The step that was to be retried.</param>
     /// <param name="previous">The step row as read before the reset.</param>
     /// <remarks>
-    /// Runs on the failure path only and swallows its own failure (logged): the caller rethrows the dispatch
-    /// exception. The conditional write means a step that a duplicate delivery already started is left alone.
+    /// With the built-in stores either nothing has changed, or everything has and only the answer was lost: then the step has a
+    /// ledger row, and the unsent-dispatch sweep sends it. A store that uses the default
+    /// <see cref="IFlowRunStore.TryRetryStepAsync"/> can stop half way, with the run open and the skips after the step cleared.
+    /// A step that is still Failed is left to whoever is continuing the run from it: doing that here as well could take the next step
+    /// from that worker, and nobody repeats this when it fails. Three point reads, on the failure path only.
     /// </remarks>
-    private async Task RestoreFailedAfterUndispatchedRetryAsync(IFlowDefinition flow, Guid runId, string stepKey, FlowStepRecord previous)
+    private async Task UndoHalfDoneRetryAsync(IExecutionContext ctx, IFlowDefinition flow, string stepKey, FlowStepRecord previous)
     {
         try
         {
-            if (!await _runStore.TryCompleteRunningStepAsync(
-                    runId, stepKey, nameof(StepStatus.Failed), previous.OutputJson, previous.ErrorMessage).ConfigureAwait(false))
+            var rows = await _runtimeStore.GetStepStatusesAsync(ctx.RunId, [stepKey]).ConfigureAwait(false);
+            if (!rows.TryGetValue(stepKey, out var status) || status != StepStatus.Running
+                || await _runStore.IsStepDispatchedAsync(ctx.RunId, stepKey).ConfigureAwait(false)
+                || await _runtimeStore.IsStepClaimedAsync(ctx.RunId, stepKey).ConfigureAwait(false))
             {
                 return;
             }
-
-            var statuses = await _runtimeStore.GetStepStatusesAsync(runId).ConfigureAwait(false);
-            await TryCompleteRunAsync(runId, RunTerminationClassifier.ComputeTerminalStatus(flow, statuses)).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             EngineLog.RetryRestoreFailed(_logger, ex, stepKey);
+            return;
+        }
+
+        await RestoreFailedAfterUndispatchedRetryAsync(ctx, flow, stepKey, previous).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Best-effort undo of an accepted retry whose dispatch threw: moves the step back from
+    /// <see cref="StepStatus.Running"/> to <see cref="StepStatus.Failed"/> with its previous output and error,
+    /// then continues the run from that failure, which skips the steps after it again and closes the run.
+    /// </summary>
+    /// <param name="ctx">Execution context of the run.</param>
+    /// <param name="flow">The flow owning the run.</param>
+    /// <param name="stepKey">The retried step.</param>
+    /// <param name="previous">The step row as read before the reset.</param>
+    /// <remarks>
+    /// Runs on the failure path only and swallows its own failure (logged): the caller rethrows the dispatch
+    /// exception. The conditional write means a step that a duplicate delivery already finished is left alone.
+    /// </remarks>
+    private async Task RestoreFailedAfterUndispatchedRetryAsync(IExecutionContext ctx, IFlowDefinition flow, string stepKey, FlowStepRecord previous)
+    {
+        try
+        {
+            if (!await _runStore.TryCompleteRunningStepAsync(
+                    ctx.RunId, stepKey, nameof(StepStatus.Failed), previous.OutputJson, previous.ErrorMessage).ConfigureAwait(false))
+            {
+                return;
+            }
+
+            var step = new StepInstance(stepKey, previous.StepType) { RunId = ctx.RunId };
+            await RunGraphContinuationAsync(
+                ctx, flow, step, new StepResult { Key = stepKey, Status = StepStatus.Failed }, redelivered: true).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            EngineLog.RetryRestoreFailed(_logger, ex, stepKey);
+        }
+    }
+
+    /// <summary>
+    /// Prepares the first execution of a step that an operator retried, when its message comes late: from the sweep, because it could
+    /// not be sent at once, or after a long time in the queue.
+    /// </summary>
+    /// <param name="ctx">Execution context of the run.</param>
+    /// <param name="stepKey">The step, claimed by this worker.</param>
+    /// <remarks>
+    /// <see cref="RetryStepAsync"/> gives the run a new deadline and removes the expired wait of a <c>WaitForSignal</c>, but the deadline
+    /// may have passed again, and the process may have ended before the wait was removed. The step would be skipped as timed out, after
+    /// which it can no longer be retried, or fail at once. A cancel is left alone. Only while the step is as the reset left it, Running
+    /// and with the message of an earlier attempt on its row: an attempt whose worker died has used its time, and has a wait of its own.
+    /// Two or three point reads, for the first message of a retry only.
+    /// </remarks>
+    private async Task PrepareRetriedAttemptAsync(IExecutionContext ctx, string stepKey)
+    {
+        var row = await _runStore.GetStepAsync(ctx.RunId, stepKey).ConfigureAwait(false);
+        if (!string.Equals(row?.Status, nameof(StepStatus.Running), StringComparison.Ordinal)
+            || (ctx.JobId is not null && string.Equals(row!.JobId, ctx.JobId, StringComparison.Ordinal)))
+        {
+            return;
+        }
+
+        await DisarmUndeliveredSignalWaiterAsync(ctx.RunId, stepKey).ConfigureAwait(false);
+        var control = await _runControlStore.GetRunControlAsync(ctx.RunId).ConfigureAwait(false);
+        if (control is null)
+        {
+            return;
+        }
+
+        // The store sets CancelRequested for a timeout as well, and keeps a cancel by the user when the deadline is extended.
+        var isTimeUp = control.TimedOutAtUtc is not null || (!control.CancelRequested && control.TimeoutAtUtc <= DateTimeOffset.UtcNow);
+        if (isTimeUp)
+        {
+            await _runControlStore.ExtendDeadlineAsync(ctx.RunId, ResolveTimeoutAtUtc(ctx.TriggerData)).ConfigureAwait(false);
         }
     }
 
@@ -837,11 +928,12 @@ internal sealed partial class FlowOrchestratorEngine
     /// <summary>
     /// Best-effort release of the execution claim and the dispatch-ledger row of a step whose start
     /// (run-control read or start write) threw after the claim was won, so the step is neither claimed
-    /// nor reserved while it has no status row. O(1): two point deletes, on the failure path only.
+    /// nor reserved while it has no status row. O(1): two or three point writes, on the failure path only.
     /// </summary>
     /// <param name="runId">The run owning the step.</param>
     /// <param name="stepKey">The step whose start failed.</param>
     /// <param name="lease">The attempt's lease; <see langword="null"/> when leases are off.</param>
+    /// <param name="hasRow">Whether the step has a status row: it was retried, or waits.</param>
     /// <remarks>
     /// <para>
     /// The claim goes first. The runtime's retry of the job then claims the step again and runs it; the
@@ -850,18 +942,35 @@ internal sealed partial class FlowOrchestratorEngine
     /// runtime's own retry is still pending, is absorbed by the claim.
     /// </para>
     /// <para>
+    /// A step that has a row is never "ready", so nobody would find it without a ledger row. Its row is written anew instead,
+    /// without a job id, for the unsent-dispatch sweep. That goes first: when it fails, the lease stays and the sweep of
+    /// expired leases sends the step.
+    /// </para>
+    /// <para>
     /// Swallows its own failure (logged): it must never mask the original exception, which the caller
     /// rethrows. If the store is down hard enough that the claim release fails too, the claim is orphaned
     /// and <see cref="IFlowRunRuntimeStore.ReleaseOrphanedClaimsAsync"/> releases it once it is older than
     /// <c>FlowRunControlOptions.OrphanedClaimTimeout</c>.
     /// </para>
     /// </remarks>
-    private async Task ReleaseAfterFailedStartAsync(Guid runId, string stepKey, StepLease? lease)
+    private async Task ReleaseAfterFailedStartAsync(Guid runId, string stepKey, StepLease? lease, bool hasRow)
     {
         try
         {
+            if (hasRow && lease is not null)
+            {
+                await _runStore.ReleaseDispatchAsync(runId, stepKey, CancellationToken.None).ConfigureAwait(false);
+                await _runStore.TryRecordDispatchAsync(runId, stepKey, CancellationToken.None).ConfigureAwait(false);
+                await ReleaseClaimAsync(runId, stepKey, lease).ConfigureAwait(false);
+                return;
+            }
+
             await ReleaseClaimAsync(runId, stepKey, lease).ConfigureAwait(false);
             await _runStore.ReleaseDispatchAsync(runId, stepKey, CancellationToken.None).ConfigureAwait(false);
+            if (hasRow)
+            {
+                await _runStore.TryRecordDispatchAsync(runId, stepKey, CancellationToken.None).ConfigureAwait(false);
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -1119,7 +1228,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// half done, whether it gets to execute the step or not. A signal wakes the step with a message that has no mark; the one with
     /// the mark arrives later. Removed before the inputs are used.
     /// </summary>
-    private const string RetryInput = "__retry";
+    internal const string RetryInput = "__retry";
 
     /// <summary>
     /// Returns <paramref name="step"/> with the type and inputs of this replica's manifest when it was delivered without them;

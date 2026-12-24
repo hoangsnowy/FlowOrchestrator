@@ -6,6 +6,66 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+Retrying a failed step while something else happens to its run. Three new members in the store interfaces, each with a default
+implementation; no schema change.
+
+### Fixed — a run could end with the wrong status when a failed step was retried at that moment
+
+When the last step of a run has failed, the engine reads the steps, decides that the run is over, and completes it. If you
+retried the step between the reading and the writing, the run became `Failed` while the step was running again, and stayed so
+when the retry succeeded. After a further retry it could also stay `Running` until a host restarted. The store now completes a
+run only while its steps are exactly those the engine has read. This affected every runtime and store, and automated retries more
+than people. Cancelling a run on the dashboard no longer overwrites the status of a run that ends at that moment, either.
+
+### Fixed — a step could stay Skipped although the step before it succeeded on a retry
+
+The same moment, one step earlier: the engine had decided to skip a step because the one before it had failed, you retried that
+one, and only then the skip was recorded. A retry clears the skips that followed from the failure, but it could not clear one that
+came later. The step stayed `Skipped`, and the run ended without it. A skip is now only recorded while the step that caused it still
+has the status that caused it. A retry also resets the step and clears the skips in one transaction: a worker that saw the first
+without the second completed the run, and the steps after it never ran.
+
+Inside a `ForEach`, a retry leaves the skips that are already recorded as they are, as before.
+
+### Fixed — a retry that was interrupted could leave the step Running for ever
+
+A retry resets the step and then sends it. When the store or the queue failed in between, or the process ended, the step could stay
+`Running` with nobody to run it. It could not be retried again, because it was not `Failed`, and neither a restart nor a cancel helped.
+The reset now records that the step is to be sent, and the sweep that already looks for steps that were never sent finds it. With
+the in-memory runtime over a database, a restart while a retried step was queued had the same effect; startup recovery now sends it.
+
+- **Changed:** when the queue cannot take the step at that moment, the retry is accepted all the same (Warning 3028), and the sweep
+  sends the step 60 to 90 seconds later, or as soon after that as the queue is back (`UnsentDispatchTimeout`). The step used to go back
+  to `Failed`, and the request failed. That is still so when the sweep is turned off.
+- A retried step whose message comes only after the run's new deadline runs all the same, unless the run was cancelled.
+
+### Fixed — an error branch could run although it was to be skipped, when the store failed at that moment
+
+This is the first of the known limits of 2.0.3. Claiming a step and recording it as skipped were two writes. When the second
+failed, the step was sent once more, and could then run. The two are one write now, so that a failure leaves nothing behind and
+nothing has to be sent again. A run also no longer needs a restart when both the skip and the release of its claim failed.
+
+An error branch that is in the queue already when you retry the failed step can still run, as before: if its message arrives before
+the retried step has succeeded.
+
+### Added — `TryCompleteRunAsync`, `TryRetryStepAsync` (`IFlowRunStore`) and `TryRecordSkippedStepAsync` (`IFlowRunRuntimeStore`)
+
+- **If you wrote your own store,** it compiles unchanged, because the default implementations are the separate writes of 2.0. It does
+  not get the fixes above until you override the three members; [Storage](docs/articles/storage.md#members-with-default-implementations--override-them)
+  says what they must guarantee. One case is worse than in 2.0.3 until then: during a rolling deploy that changes a flow, a step that one
+  version has sent and the other wants to skip can be lost when the store fails between the two writes, and its run stays `Running`.
+- **If you wrap a built-in store,** forward all three. Otherwise the engine gets the defaults, not the store's own.
+- `LeaseUnsentDispatchesAsync` now also has to return a step that is `Running` and that nobody has claimed.
+
+### Known limits
+
+- A retry whose own message cannot be sent can still get lost when a worker is late in finishing what the attempt before had begun:
+  the step stays `Running`, or the rest of its loop iteration is not done. In random tests in which 8 % of all calls fail, 2 of 30,000
+  runs ended like that.
+- During a rolling deploy that changes a flow, replicas of the two versions can disagree about which steps are left. One of them
+  can complete the run while the other still has a step to send or has just sent it; that step then runs in a run that is over. As in 2.0.
+- While replicas of 2.0 are still running, they complete, skip and retry as 2.0 does.
+
 ## [2.0.3] - 2026-12-24
 
 What happens to runs and schedules when the store or the broker is unavailable for a moment, when a host stops, and when

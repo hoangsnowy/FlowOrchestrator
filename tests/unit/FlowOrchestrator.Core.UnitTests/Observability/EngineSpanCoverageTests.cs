@@ -122,7 +122,7 @@ public sealed class EngineSpanCoverageTests
         // Only a Failed step is retried, and only a won reset counts as a retry.
         _runStore.GetStepAsync(runId, "step1")
             .Returns(new FlowStepRecord { RunId = runId, StepKey = "step1", StepType = "Work", Status = "Failed" });
-        _runStore.RetryStepAsync(runId, "step1").Returns(true);
+        _runStore.TryRetryStepAsync(Arg.Is<StepRetry>(r => r.RunId == runId && r.StepKey == "step1")).Returns(StepRetryReset.ResetAndRecorded);
 
         // Act
         await CreateEngine(afterRetry).RetryStepAsync(flowId, runId, "step1");
@@ -146,10 +146,10 @@ public sealed class EngineSpanCoverageTests
 
         // Build a flow where step1 has a When that always evaluates false. Note: EvaluateWhenAsync
         // bails out early when no IFlowRunRuntimeStore is registered, so we must register one and
-        // make TryClaimStepAsync succeed.
+        // make TryRecordSkippedStepAsync succeed.
         var flowId = Guid.NewGuid();
         var runtimeStore = Substitute.For<IFlowRunRuntimeStore>();
-        runtimeStore.TryClaimStepAsync(Arg.Any<Guid>(), Arg.Any<string>())
+        runtimeStore.TryRecordSkippedStepAsync(default!)
             .ReturnsForAnyArgs(Task.FromResult(true));
         runtimeStore.GetStepStatusesAsync(Arg.Any<Guid>())
             .Returns(Task.FromResult<IReadOnlyDictionary<string, StepStatus>>(

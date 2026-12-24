@@ -376,6 +376,8 @@ public sealed class ContinuationFrontierTests
         public Task RecordSkippedStepAsync(Guid runId, string stepKey, string stepType, string? reason, string? evaluationTraceJson)
             => inner.RecordSkippedStepAsync(runId, stepKey, stepType, reason, evaluationTraceJson);
 
+        public Task<bool> TryRecordSkippedStepAsync(StepSkip skip) => inner.TryRecordSkippedStepAsync(skip);
+
         public Task<string?> GetRunStatusAsync(Guid runId) => inner.GetRunStatusAsync(runId);
 
         public Task<StepLease?> TryAcquireStepLeaseAsync(Guid runId, string stepKey, string ownerId, TimeSpan duration)

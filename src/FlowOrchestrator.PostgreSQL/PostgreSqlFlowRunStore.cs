@@ -206,6 +206,54 @@ internal sealed class PostgreSqlFlowRunStore :
         return affected > 0;
     }
 
+    /// <inheritdoc/>
+    /// <remarks>
+    /// One round trip and one transaction. The first statement takes the run gate exclusively, which serialises this with every
+    /// writer of a ledger row, a started step or a skip, and with a retry; and it locks the run's row, for the retry of a 2.0
+    /// replica, which does not take the gate. The second statement has a snapshot of its own, taken after the locks.
+    /// O(steps in the run) index reads, once per completed run.
+    /// </remarks>
+    public async Task<bool> TryCompleteRunAsync(RunCompletion completion)
+    {
+        await using var conn = new NpgsqlConnection(_connectionString);
+        await using var results = await conn.QueryMultipleAsync(
+            $"""
+            {RunGateExclusiveSql}::text;
+            SELECT 1 FROM flow_runs WHERE id = @RunId FOR UPDATE;
+
+            UPDATE flow_runs SET status = @Status, completed_at = NOW()
+            WHERE id = @RunId AND status = 'Running'
+              AND NOT EXISTS (SELECT 1 FROM flow_steps WHERE run_id = @RunId AND status IN ('Running', 'Pending'))
+              AND (@Keys::text[] IS NULL OR (
+                  (SELECT COUNT(*) FROM flow_steps WHERE run_id = @RunId) = cardinality(@Keys::text[])
+                  AND NOT EXISTS (
+                      SELECT step_key::text, status::text FROM flow_steps WHERE run_id = @RunId
+                      EXCEPT
+                      SELECT * FROM unnest(@Keys::text[], @Statuses::text[]))))
+              -- EXCEPT, not a correlated NOT EXISTS: until the tables are analysed the planner runs that as a nested loop over
+              -- every step of the run (1 500 steps: 220 ms).
+              AND (@IgnoreUnstarted OR NOT EXISTS (
+                  (SELECT step_key FROM flow_step_dispatches WHERE run_id = @RunId
+                   UNION ALL
+                   SELECT step_key FROM flow_step_claims WHERE run_id = @RunId)
+                  EXCEPT
+                  SELECT step_key FROM flow_steps WHERE run_id = @RunId))
+            RETURNING 1;
+            """,
+            new
+            {
+                completion.RunId,
+                completion.Status,
+                Keys = completion.DecidedOn?.Keys.ToArray(),
+                Statuses = completion.DecidedOn?.Values.Select(status => status.ToString()).ToArray(),
+                IgnoreUnstarted = completion.IgnoresUnstartedSteps
+            }).ConfigureAwait(false);
+
+        _ = await results.ReadAsync<string>().ConfigureAwait(false);
+        _ = await results.ReadAsync<int>().ConfigureAwait(false);
+        return (await results.ReadAsync<int>().ConfigureAwait(false)).Any();
+    }
+
     public async Task<IReadOnlyList<FlowRunRecord>> GetRunsAsync(Guid? flowId = null, int skip = 0, int take = 50)
     {
         // No total is needed here, so this must not go through GetRunsPageAsync: its COUNT(*) OVER()
@@ -496,13 +544,15 @@ internal sealed class PostgreSqlFlowRunStore :
     {
         await using var conn = new NpgsqlConnection(_connectionString);
 
-        // One statement, so one transaction. The step UPDATE's predicate is the compare-and-swap: a second
+        // One transaction, which takes the run gate first: completing the run and skipping steps because of this one's
+        // failure come either before or after it. The step UPDATE's predicate is the compare-and-swap: a second
         // concurrent retry blocks on the row lock, re-checks the committed row (no longer Failed) and changes
         // nothing — in particular it no longer deletes the first retry's claim (RFC 2.0 S4). Every other
         // sub-statement is gated on the swap having won. The claim and ledger deletes (v1.22) let the engine
         // dispatch and claim the new attempt.
-        var won = await conn.ExecuteScalarAsync<long>(
-            """
+        await using var results = await conn.QueryMultipleAsync(
+            RunGateExclusiveSql + """
+            ::text;
             WITH won AS (
                 UPDATE flow_steps
                 SET status = 'Running', output_json = NULL, error_message = NULL,
@@ -534,9 +584,10 @@ internal sealed class PostgreSqlFlowRunStore :
             )
             SELECT COUNT(*) FROM won
             """,
-            new { RunId = runId, StepKey = stepKey });
+            new { RunId = runId, StepKey = stepKey }).ConfigureAwait(false);
 
-        return won > 0;
+        _ = await results.ReadAsync<string>().ConfigureAwait(false);
+        return await results.ReadSingleAsync<long>().ConfigureAwait(false) > 0;
     }
 
     public async Task ResetCascadeSkippedDependentsAsync(Guid runId, IReadOnlyCollection<string> stepKeys)
@@ -558,9 +609,11 @@ internal sealed class PostgreSqlFlowRunStore :
         // the keys whose flow_steps row was actually the PrerequisitesUnmet skip being reset — the
         // RETURNING of the first data-modifying CTE yields exactly those. Clearing the claim of a
         // Succeeded descendant would let it be claimed and executed a second time, breaking
-        // "execute once". One statement, so all three deletes commit or roll back together.
+        // "execute once". One statement, so all three deletes commit or roll back together; it comes after the run gate, so it
+        // sees every skip that was recorded before it.
         await conn.ExecuteAsync(
-            """
+            RunGateExclusiveSql + """
+            ;
             WITH reset AS (
                 DELETE FROM flow_steps
                 WHERE run_id = @RunId
@@ -589,6 +642,76 @@ internal sealed class PostgreSqlFlowRunStore :
             WHERE fsd.run_id = @RunId AND fsd.step_key = r.step_key;
             """,
             new { RunId = runId, StepKeys = keyArray, Reason = StepSkipReasons.PrerequisitesUnmet }).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// One round trip and one transaction: the run gate, then the writes of <see cref="RetryStepAsync"/> and
+    /// <see cref="ResetCascadeSkippedDependentsAsync"/> in one statement, with the ledger row renewed instead of deleted.
+    /// </remarks>
+    public async Task<StepRetryReset> TryRetryStepAsync(StepRetry retry)
+    {
+        await using var conn = new NpgsqlConnection(_connectionString);
+        await using var results = await conn.QueryMultipleAsync(
+            RunGateExclusiveSql + """
+            ::text;
+            WITH won AS (
+                UPDATE flow_steps
+                SET status = 'Running', output_json = NULL, error_message = NULL,
+                    completed_at = NULL, started_at = NOW()
+                WHERE run_id = @RunId AND step_key = @StepKey AND status = 'Failed'
+                RETURNING step_key
+            ),
+            run_reset AS (
+                UPDATE flow_runs SET status = 'Running', completed_at = NULL
+                WHERE id = @RunId AND EXISTS (SELECT 1 FROM won)
+            ),
+            skips_cleared AS (
+                DELETE FROM flow_steps
+                WHERE run_id = @RunId
+                  AND step_key = ANY(@Dependents)
+                  AND status = 'Skipped'
+                  AND error_message = @Reason
+                  AND EXISTS (SELECT 1 FROM won)
+                RETURNING step_key
+            ),
+            changed AS (
+                SELECT step_key FROM won UNION ALL SELECT step_key FROM skips_cleared
+            ),
+            claims_cleared AS (
+                DELETE FROM flow_step_claims c USING changed
+                WHERE c.run_id = @RunId AND c.step_key = changed.step_key
+            ),
+            leases_cleared AS (
+                UPDATE flow_step_leases l SET expires_at = NULL FROM changed
+                WHERE l.run_id = @RunId AND l.step_key = changed.step_key
+            ),
+            dispatches_cleared AS (
+                DELETE FROM flow_step_dispatches d USING skips_cleared
+                WHERE d.run_id = @RunId AND d.step_key = skips_cleared.step_key
+            ),
+            dispatch_recorded AS (
+                INSERT INTO flow_step_dispatches (run_id, step_key)
+                SELECT @RunId, step_key FROM won
+                ON CONFLICT (run_id, step_key) DO UPDATE SET dispatched_at = NOW(), dispatch_job_id = NULL
+            ),
+            -- ForEach low-water marks (#302): committed atomically with the reopened row (one statement).
+            loops_invalidated AS (
+                UPDATE flow_loop_progress SET settled_prefix = 0, epoch = epoch + 1
+                WHERE run_id = @RunId AND EXISTS (SELECT 1 FROM won)
+            )
+            SELECT COUNT(*) FROM won
+            """,
+            new
+            {
+                retry.RunId,
+                retry.StepKey,
+                Dependents = retry.Dependents.ToArray(),
+                Reason = StepSkipReasons.PrerequisitesUnmet
+            }).ConfigureAwait(false);
+
+        _ = await results.ReadAsync<string>().ConfigureAwait(false);
+        return await results.ReadSingleAsync<long>().ConfigureAwait(false) > 0 ? StepRetryReset.ResetAndRecorded : StepRetryReset.NotFailed;
     }
 
     public async Task<bool> TryRecordDispatchAsync(Guid runId, string stepKey, CancellationToken ct = default)
@@ -680,7 +803,7 @@ internal sealed class PostgreSqlFlowRunStore :
                       WHERE c.run_id = d.run_id AND c.step_key = d.step_key)
                   AND NOT EXISTS (
                       SELECT 1 FROM flow_steps s
-                      WHERE s.run_id = d.run_id AND s.step_key = d.step_key AND s.status <> 'Pending')
+                      WHERE s.run_id = d.run_id AND s.step_key = d.step_key AND s.status NOT IN ('Pending', 'Running'))
                 ORDER BY d.dispatched_at
                 LIMIT @MaxCount
                 FOR UPDATE OF d SKIP LOCKED
@@ -1371,6 +1494,94 @@ internal sealed class PostgreSqlFlowRunStore :
 
         await tx.CommitAsync().ConfigureAwait(false);
     }
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// One round trip and one transaction. The first statement takes the locks of
+    /// <see cref="RecordStepStartAsync(Guid, string, string, string?, string?, string?)"/>: the run gate, shared, so that skips of
+    /// one run do not wait for each other but a retry does, and the step's own lock. The second has a snapshot taken after them.
+    /// A claim that another worker is inserting is waited for: when it commits, this one is refused.
+    /// </remarks>
+    public async Task<bool> TryRecordSkippedStepAsync(StepSkip skip)
+    {
+        await using var conn = new NpgsqlConnection(_connectionString);
+        await using var results = await conn.QueryMultipleAsync(
+            TryRecordSkippedStepSql,
+            new
+            {
+                LockKey = $"{skip.RunId:N}:{skip.StepKey}",
+                skip.RunId,
+                skip.StepKey,
+                skip.StepType,
+                skip.Reason,
+                Trace = string.IsNullOrEmpty(skip.EvaluationTraceJson) ? null : skip.EvaluationTraceJson,
+                PrerequisiteKey = skip.RuledOutBy?.StepKey,
+                PrerequisiteStatus = skip.RuledOutBy?.Status.ToString(),
+                TakeOver = skip.TakesOverAbandonedClaim
+            }).ConfigureAwait(false);
+
+        _ = await results.ReadAsync<string>().ConfigureAwait(false);
+        return await results.ReadSingleAsync<long>().ConfigureAwait(false) > 0;
+    }
+
+    private const string TryRecordSkippedStepSql = $"""
+        SELECT pg_advisory_xact_lock(hashtextextended(@LockKey, 0))::text FROM {RunGateSharedFrom};
+
+        WITH due AS (
+            SELECT 1
+            WHERE NOT EXISTS (SELECT 1 FROM flow_steps WHERE run_id = @RunId AND step_key = @StepKey)
+              AND (@PrerequisiteKey::text IS NULL OR EXISTS (
+                  SELECT 1 FROM flow_steps
+                  WHERE run_id = @RunId AND step_key = @PrerequisiteKey::text AND status = @PrerequisiteStatus::text))
+        ),
+        claimed AS (
+            INSERT INTO flow_step_claims (run_id, step_key, claimed_at)
+            SELECT @RunId, @StepKey, NOW() FROM due
+            ON CONFLICT (run_id, step_key) DO NOTHING
+            RETURNING 1
+        ),
+        -- Only a claim that this statement's snapshot has: one that was inserted while the INSERT above waited is a worker's. Locked, so
+        -- that it cannot be released and taken again meanwhile.
+        abandoned AS (
+            SELECT 1 FROM flow_step_claims c
+            WHERE @TakeOver AND c.run_id = @RunId AND c.step_key = @StepKey
+              AND EXISTS (SELECT 1 FROM due)
+              AND NOT EXISTS (SELECT 1 FROM flow_step_dispatches WHERE run_id = @RunId AND step_key = @StepKey)
+            FOR UPDATE OF c
+        ),
+        -- The worker that held an expired lease may only be slow: it must not record an outcome over the skip. When another worker is
+        -- taking the lease over, this waits for it and then finds it live.
+        lease_ended AS (
+            UPDATE flow_step_leases SET fence = fence + 1, expires_at = NULL
+            WHERE run_id = @RunId AND step_key = @StepKey AND expires_at < clock_timestamp()
+              AND EXISTS (SELECT 1 FROM abandoned)
+            RETURNING 1
+        ),
+        taken_over AS (
+            SELECT 1 FROM abandoned
+            WHERE NOT EXISTS (SELECT 1 FROM claimed)
+              AND (EXISTS (SELECT 1 FROM lease_ended)
+                   OR NOT EXISTS (
+                       SELECT 1 FROM flow_step_leases
+                       WHERE run_id = @RunId AND step_key = @StepKey AND expires_at IS NOT NULL))
+        ),
+        skipped AS (
+            SELECT 1 FROM claimed UNION ALL SELECT 1 FROM taken_over
+        ),
+        attempt AS (
+            INSERT INTO flow_step_attempts (run_id, step_key, attempt_no, step_type, status, error_message, evaluation_trace_json, started_at, completed_at)
+            SELECT @RunId, @StepKey,
+                   (SELECT COALESCE(MAX(attempt_no), 0) + 1 FROM flow_step_attempts WHERE run_id = @RunId AND step_key = @StepKey),
+                   @StepType, 'Skipped', @Reason, @Trace, NOW(), NOW()
+            FROM skipped
+        ),
+        step AS (
+            INSERT INTO flow_steps (run_id, step_key, step_type, status, error_message, started_at, completed_at, evaluation_trace_json)
+            SELECT @RunId, @StepKey, @StepType, 'Skipped', @Reason, NOW(), NOW(), @Trace
+            FROM skipped
+        )
+        SELECT COUNT(*) FROM skipped;
+        """;
 
     public async Task<string?> GetRunStatusAsync(Guid runId)
     {

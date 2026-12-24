@@ -112,6 +112,33 @@ public interface IFlowRunStore
     }
 
     /// <summary>
+    /// Completes the run only if it is still <c>Running</c> and nothing about its steps has changed since the caller decided to
+    /// complete it.
+    /// </summary>
+    /// <param name="completion">The run, its terminal status, and what must still hold.</param>
+    /// <returns>
+    /// <see langword="true"/> when this call completed the run; <see langword="false"/> when the run is over already, or a
+    /// condition no longer holds. Whoever changed the steps continues the run and completes it.
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// The conditions: no step is <see cref="StepStatus.Running"/> or <see cref="StepStatus.Pending"/>; the steps and their statuses
+    /// are those in <see cref="RunCompletion.DecidedOn"/>; and, unless <see cref="RunCompletion.IgnoresUnstartedSteps"/>, no claim and no
+    /// dispatch-ledger row belongs to a step without a status row.
+    /// </para>
+    /// <para>
+    /// The check and the write must be one atomic step that serialises with <see cref="TryRetryStepAsync"/> of the same run: a retry
+    /// that committed first is seen, and one that comes later reopens the run. The engine reads the steps, decides, and calls this;
+    /// an operator's retry in between used to leave the run completed while the retried step was running.
+    /// </para>
+    /// <para>
+    /// The default implementation checks none of this and calls <see cref="CompleteRunIfActiveAsync"/>, so that existing stores
+    /// keep compiling and behave as before 2.1. Override it.
+    /// </para>
+    /// </remarks>
+    Task<bool> TryCompleteRunAsync(RunCompletion completion) => CompleteRunIfActiveAsync(completion.RunId, completion.Status);
+
+    /// <summary>
     /// Returns a page of run records, optionally filtered by <paramref name="flowId"/>.
     /// Results are ordered by start time descending.
     /// </summary>
@@ -424,6 +451,59 @@ public interface IFlowRunStore
     Task<bool> RetryStepAsync(Guid runId, string stepKey);
 
     /// <summary>
+    /// Everything an operator's retry changes, in one atomic step: resets a <c>Failed</c> step as <see cref="RetryStepAsync"/>
+    /// does, clears the skips that followed from its failure as <see cref="ResetCascadeSkippedDependentsAsync"/> does, and records
+    /// that the step is to be dispatched.
+    /// </summary>
+    /// <param name="retry">The step, and the steps that depend on it.</param>
+    /// <returns>
+    /// Whether this call reset the step, and whether a step that the caller does not send is found again. An atomic
+    /// implementation returns <see cref="StepRetryReset.ResetAndRecorded"/>.
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// The dispatch-ledger row is written anew, without a job id, instead of deleted. When the caller goes away before it has sent
+    /// the step, <see cref="LeaseUnsentDispatchesAsync"/> finds that row, and a sweep sends the step. It therefore has to accept a
+    /// step that is <c>Running</c> and that nobody has claimed: only a retry leaves a step like that.
+    /// </para>
+    /// <para>
+    /// One transaction, so that no worker sees the step reset while the steps after it are still skipped; it would complete the
+    /// run without them. It must serialise with <see cref="TryCompleteRunAsync"/> and
+    /// <see cref="IFlowRunRuntimeStore.TryRecordSkippedStepAsync"/> of the same run.
+    /// </para>
+    /// <para>
+    /// The default implementation makes the three calls one after the other, as the engine did before 2.1, and returns
+    /// <see cref="StepRetryReset.Reset"/>: the engine then puts the step back to <c>Failed</c> when it cannot send it. Override it.
+    /// </para>
+    /// </remarks>
+    async Task<StepRetryReset> TryRetryStepAsync(StepRetry retry)
+    {
+        if (!await RetryStepAsync(retry.RunId, retry.StepKey).ConfigureAwait(false))
+        {
+            return StepRetryReset.NotFailed;
+        }
+
+        if (retry.Dependents.Count > 0)
+        {
+            await ResetCascadeSkippedDependentsAsync(retry.RunId, retry.Dependents).ConfigureAwait(false);
+        }
+
+        try
+        {
+            await TryRecordDispatchAsync(retry.RunId, retry.StepKey).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Catch-all-and-rethrow: never swallowed. The row may be there although the call failed. It would tell the engine that
+            // the step is taken care of, but this store's LeaseUnsentDispatchesAsync does not know of steps that are Running.
+            await ReleaseDispatchAsync(retry.RunId, retry.StepKey).ConfigureAwait(false);
+            throw;
+        }
+
+        return StepRetryReset.Reset;
+    }
+
+    /// <summary>
     /// Clears cascade-skip records (<see cref="StepSkipReasons.PrerequisitesUnmet"/>) for the
     /// given step keys so the DAG planner re-evaluates them after a manual retry of an
     /// upstream step. Removes the step row, claim row, and dispatch-ledger row for any
@@ -513,8 +593,9 @@ public interface IFlowRunStore
     /// <para>
     /// A row qualifies when all of these hold: it has no job id; it is older than
     /// <paramref name="minimumAge"/>; its run is <c>Running</c>; no worker claims the step; and the step has
-    /// no status row, or only a <see cref="StepStatus.Pending"/> one (a poll whose re-attempt was never
-    /// handed over). Leasing re-stamps the row's dispatch time to now, in the same atomic statement that
+    /// no status row, a <see cref="StepStatus.Pending"/> one (a poll whose re-attempt was never
+    /// handed over), or, since 2.1, a <see cref="StepStatus.Running"/> one (a retry that was never handed over; see
+    /// <see cref="TryRetryStepAsync"/>). Leasing re-stamps the row's dispatch time to now, in the same atomic statement that
     /// selects it, so concurrent callers (one per replica) never lease the same row twice inside one
     /// <paramref name="minimumAge"/> window, and a re-delivery that fails again is retried a window later.
     /// </para>

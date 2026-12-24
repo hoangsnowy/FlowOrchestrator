@@ -3,7 +3,10 @@ namespace FlowOrchestrator.Core.Execution;
 /// <summary>What happened to a manual retry requested through <see cref="IFlowOrchestrator.RetryStepAsync"/>.</summary>
 public enum StepRetryOutcome
 {
-    /// <summary>The step was reset and its new attempt was handed to the runtime; it runs asynchronously.</summary>
+    /// <summary>
+    /// The step was reset, and its new attempt runs asynchronously. It has been handed to the runtime, or will be: when the
+    /// runtime could not take it just now, it is sent again after <c>FlowRunControlOptions.UnsentDispatchTimeout</c>.
+    /// </summary>
     Accepted,
 
     /// <summary>The step has no row or is not <c>Failed</c>; only a failed step can be retried. Nothing changed.</summary>
@@ -24,11 +27,11 @@ public enum StepRetryOutcome
 /// <param name="StepKey">The retried step.</param>
 /// <param name="Outcome">The outcome.</param>
 /// <remarks>
-/// A retry is no longer executed on the caller's thread: an accepted retry has only been dispatched when the
+/// A retry is no longer executed on the caller's thread: an accepted retry has at most been dispatched when the
 /// call returns, and the step's result arrives through the run like any other attempt.
 /// </remarks>
 public sealed record StepRetryResult(Guid RunId, string StepKey, StepRetryOutcome Outcome)
 {
-    /// <summary>Whether the step was reset and dispatched.</summary>
+    /// <summary>Whether the step was reset and runs again.</summary>
     public bool Accepted => Outcome == StepRetryOutcome.Accepted;
 }

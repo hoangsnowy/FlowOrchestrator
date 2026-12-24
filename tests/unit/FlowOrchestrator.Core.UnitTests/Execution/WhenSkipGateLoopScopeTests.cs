@@ -60,6 +60,6 @@ public sealed class WhenSkipGateLoopScopeTests
 
         // Assert — the clause is true in this iteration, so recovery must dispatch the step, not skip it.
         Assert.False(skipped);
-        await runtimeStore.DidNotReceiveWithAnyArgs().RecordSkippedStepAsync(default, default!, default!, default!, default);
+        await runtimeStore.DidNotReceiveWithAnyArgs().TryRecordSkippedStepAsync(default!);
     }
 }

@@ -163,10 +163,11 @@ internal sealed class RunRecoverer
             // Blocked steps — a prerequisite finished in a status the clause does not accept and the host
             // died before the continuation recorded the dependent skipped (or a When-skip in the previous
             // sweep blocked it). Recorded exactly as the continuation's blocked-step pass does.
-            foreach (var blockedKey in evaluation.BlockedStepKeys)
+            for (var i = 0; i < evaluation.BlockedStepKeys.Count; i++)
             {
+                var blockedKey = evaluation.BlockedStepKeys[i];
                 var blockedMetadata = flow.Manifest.Steps.FindStep(blockedKey);
-                if (await _whenGate.TrySkipBlockedAsync(run.Id, blockedKey, blockedMetadata?.Type ?? "Unknown").ConfigureAwait(false))
+                if (await _whenGate.TrySkipBlockedAsync(run.Id, blockedKey, blockedMetadata?.Type ?? "Unknown", evaluation.RuledOutBy[i]).ConfigureAwait(false))
                 {
                     wroteStatus = wroteSinceDispatch = true;
                     HostingLog.RecoverySkippedBlockedStep(_logger, blockedKey, run.Id);
@@ -274,8 +275,11 @@ internal sealed class RunRecoverer
         var terminalStatus = RunTerminationClassifier.ComputeTerminalStatus(flow, statuses);
         try
         {
-            // Only if it is still Running: the last step's own continuation can be closing it at the same time.
-            if (await _runStore.CompleteRunIfActiveAsync(run.Id, terminalStatus).ConfigureAwait(false))
+            // Only if it is still Running and its steps are the ones just read: the last step's own continuation can be
+            // closing it at the same time, or an operator retrying a step. A queued or claimed step without a row does not
+            // hold it open here: this manifest does not have it, and nothing tells whether a newer version still runs it.
+            var completion = new RunCompletion(run.Id, terminalStatus) { DecidedOn = statuses, IgnoresUnstartedSteps = true };
+            if (await _runStore.TryCompleteRunAsync(completion).ConfigureAwait(false))
             {
                 HostingLog.RecoveryClosedZombieRun(_logger, run.Id, terminalStatus);
             }
@@ -458,8 +462,9 @@ internal sealed class RunRecoverer
     }
 
     /// <summary>
-    /// Re-enqueues every ledgered step that has not started — no status row, or a <see cref="StepStatus.Pending"/>
-    /// poll whose delayed re-attempt was lost — and that no worker currently claims. Only called for a runtime
+    /// Re-enqueues every ledgered step that has not started — no status row, a <see cref="StepStatus.Pending"/>
+    /// poll whose delayed re-attempt was lost, or a <see cref="StepStatus.Running"/> step that an operator retried —
+    /// and that no worker currently claims. Only called for a runtime
     /// whose queued steps do not survive a restart (<see cref="IStepDispatcher.LosesQueuedStepsOnRestart"/>).
     /// </summary>
     /// <param name="ctx">Execution context rebuilt for the run.</param>
@@ -490,9 +495,10 @@ internal sealed class RunRecoverer
 
         foreach (var stepKey in ledger)
         {
-            if (statuses.TryGetValue(stepKey, out var status) && status != StepStatus.Pending)
+            var hasRow = statuses.TryGetValue(stepKey, out var status);
+            if (hasRow && status != StepStatus.Pending && status != StepStatus.Running)
             {
-                continue;  // terminal, or Running under a claim
+                continue;  // terminal
             }
 
             if (await _runtimeStore.IsStepClaimedAsync(run.Id, stepKey).ConfigureAwait(false))
@@ -511,6 +517,11 @@ internal sealed class RunRecoverer
                 ScheduledTime = DateTimeOffset.UtcNow,
                 Inputs = metadata is null ? new Dictionary<string, object?>() : new Dictionary<string, object?>(metadata.Inputs)
             };
+            if (hasRow && status == StepStatus.Running)
+            {
+                // An operator retried it, and nobody had started it when the host went away.
+                step.Inputs[FlowOrchestratorEngine.RetryInput] = true;
+            }
 
             try
             {

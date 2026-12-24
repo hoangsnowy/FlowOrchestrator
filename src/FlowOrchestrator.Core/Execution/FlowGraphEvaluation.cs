@@ -1,3 +1,5 @@
+using FlowOrchestrator.Core.Storage;
+
 namespace FlowOrchestrator.Core.Execution;
 
 /// <summary>
@@ -16,6 +18,12 @@ internal sealed class FlowGraphEvaluation
     /// status that does not satisfy the step's <c>runAfter</c> conditions.
     /// </summary>
     public IReadOnlyList<string> BlockedStepKeys { get; init; } = [];
+
+    /// <summary>
+    /// For each of <see cref="BlockedStepKeys"/>, in the same order, the first prerequisite that rules it out. The skip is only
+    /// recorded while that prerequisite still has this status.
+    /// </summary>
+    public IReadOnlyList<StepPrerequisite> RuledOutBy { get; init; } = [];
 
     /// <summary>
     /// Step keys whose dependencies are still in-progress; evaluation should be re-run

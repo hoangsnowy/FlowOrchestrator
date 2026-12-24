@@ -32,6 +32,7 @@
     <!-- Engine-over-a-real-store rig and the frontier store contract, shared by every store's tests (#189 P0-1). -->
     <Compile Include="..\..\shared\StoreEngineRig.cs" Link="Shared\StoreEngineRig.cs" />
     <Compile Include="..\..\shared\FrontierStoreContract.cs" Link="Shared\FrontierStoreContract.cs" />
+    <Compile Include="..\..\shared\RunTransitionStoreContract.cs" Link="Shared\RunTransitionStoreContract.cs" />
   </ItemGroup>
 
 </Project>

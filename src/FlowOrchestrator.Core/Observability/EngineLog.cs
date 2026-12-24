@@ -103,6 +103,10 @@ internal static partial class EngineLog
     [LoggerMessage(EventId = 3027, Level = LogLevel.Warning, Message = "Step {StepKey} of run {RunId} waits again, but what its earlier attempt left half done could not be finished yet; the step's next message tries again.")]
     public static partial void FinishEarlierAttemptFailed(ILogger logger, Exception ex, string stepKey, Guid runId);
 
+    /// <summary>A retry was accepted, but the runtime could not take the step just now.</summary>
+    [LoggerMessage(EventId = 3028, Level = LogLevel.Warning, Message = "Step {StepKey} of run {RunId} is to run again on an operator's request, but could not be handed to the runtime; the unsent-dispatch sweep sends it.")]
+    public static partial void RetrySentLater(ILogger logger, Exception ex, string stepKey, Guid runId);
+
     [LoggerMessage(EventId = 3030, Level = LogLevel.Warning, Message = "Took over the expired execution lease of step {StepKey} (fence {Fence}); the worker that held it stopped renewing it, so the step runs again here.")]
     public static partial void StepLeaseTakenOver(ILogger logger, string stepKey, long fence);
 

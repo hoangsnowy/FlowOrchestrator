@@ -60,7 +60,7 @@ internal sealed class WhenSkipGate
     /// <remarks>
     /// A malformed expression is an authoring error and skips the step with a synthetic trace, exactly as the
     /// engine does, so the dashboard surfaces it. Cost: one evaluation (output reads per referenced step)
-    /// plus, on a false clause, one claim and one status write.
+    /// plus, on a false clause, one status write.
     /// </remarks>
     public async ValueTask<bool> IsFalseAndSkippedAsync(IExecutionContext ctx, IFlowDefinition flow, string stepKey, StepMetadata metadata)
     {
@@ -92,13 +92,12 @@ internal sealed class WhenSkipGate
             return false;
         }
 
-        if (await _runtimeStore.TryClaimStepAsync(ctx.RunId, stepKey).ConfigureAwait(false))
-        {
-            var traceJson = JsonSerializer.Serialize(trace, TraceJsonOptions);
-            var reason = $"When clause '{trace.Expression}' evaluated to false ({trace.Resolved}).";
-            await _runtimeStore.RecordSkippedStepAsync(ctx.RunId, stepKey, metadata.Type, reason, traceJson).ConfigureAwait(false);
-        }
-
+        // Refused when another worker has the step; then that one records the skip.
+        _ = await _runtimeStore.TryRecordSkippedStepAsync(
+            new StepSkip(ctx.RunId, stepKey, metadata.Type, $"When clause '{trace.Expression}' evaluated to false ({trace.Resolved}).")
+            {
+                EvaluationTraceJson = JsonSerializer.Serialize(trace, TraceJsonOptions)
+            }).ConfigureAwait(false);
         return true;
     }
 
@@ -109,17 +108,11 @@ internal sealed class WhenSkipGate
     /// <param name="runId">The run the step belongs to.</param>
     /// <param name="stepKey">The (runtime) key of the blocked step.</param>
     /// <param name="stepType">The step's handler type name, stored with the skipped row.</param>
-    /// <returns><see langword="true"/> when this call won the claim and recorded the skip.</returns>
-    public async ValueTask<bool> TrySkipBlockedAsync(Guid runId, string stepKey, string stepType)
-    {
-        if (!await _runtimeStore.TryClaimStepAsync(runId, stepKey).ConfigureAwait(false))
-        {
-            return false;
-        }
-
-        await _runtimeStore.RecordSkippedStepAsync(runId, stepKey, stepType, StepSkipReasons.PrerequisitesUnmet).ConfigureAwait(false);
-        return true;
-    }
+    /// <param name="ruledOutBy">The prerequisite that rules the step out.</param>
+    /// <returns><see langword="true"/> when this call recorded the skip.</returns>
+    public Task<bool> TrySkipBlockedAsync(Guid runId, string stepKey, string stepType, StepPrerequisite ruledOutBy)
+        => _runtimeStore.TryRecordSkippedStepAsync(
+            new StepSkip(runId, stepKey, stepType, StepSkipReasons.PrerequisitesUnmet) { RuledOutBy = ruledOutBy });
 
     // foreach rather than LINQ: RunAfter is small, but this runs once per ready step and a closure-free walk
     // allocates nothing.
