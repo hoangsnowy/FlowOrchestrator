@@ -310,13 +310,12 @@ public interface IFlowRunRuntimeStore
     /// <para>
     /// The claim, the step row and its attempt row must commit together. When the call fails, either all of them are there or
     /// none, so the step is never claimed without a row, and a worker that waits for the claim meanwhile gets it. The check of the
-    /// prerequisite must serialise with <see cref="IFlowRunStore.RetryStepAsync"/> and
-    /// <see cref="IFlowRunStore.ResetCascadeSkippedDependentsAsync"/> of the same run. Two workers that skip different steps of a
-    /// run must not wait for each other.
+    /// prerequisite must serialise with <see cref="IFlowRunStore.TryRetryStepAsync"/> of the same run.
     /// </para>
     /// <para>
-    /// The default implementation is not atomic: it claims the step, records the skip, and releases the claim when that fails. It
-    /// ignores <see cref="StepSkip.RuledOutBy"/>. It keeps existing stores compiling; override it.
+    /// The default implementation keeps existing stores compiling, but it is not atomic: it claims the step, records the skip, and
+    /// releases the claim when that fails. A message for the step that arrives in between ends at the claim and is lost; until 2.0.3
+    /// the engine sent the step again then. It also ignores <see cref="StepSkip.RuledOutBy"/>. Override it.
     /// </para>
     /// </remarks>
     async Task<bool> TryRecordSkippedStepAsync(StepSkip skip)

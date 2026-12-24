@@ -13,7 +13,7 @@ internal sealed class FaultInjectingRunStore(IFlowRunStore inner) : IFlowRunStor
     private string? _nextStartFaultKey;
 
     /// <summary>
-    /// Runs before every <see cref="RetryStepAsync"/> is forwarded; a test awaits a gate here to line two
+    /// Runs before every <see cref="TryRetryStepAsync"/> is forwarded; a test awaits a gate here to line two
     /// concurrent retries up in front of the store's conditional reset.
     /// </summary>
     public Func<Guid, string, Task>? BeforeRetryStep { get; set; }
@@ -54,6 +54,16 @@ internal sealed class FaultInjectingRunStore(IFlowRunStore inner) : IFlowRunStor
 
     public Task<bool> TryCompleteRunAsync(RunCompletion completion) => inner.TryCompleteRunAsync(completion);
 
+    public async Task<StepRetryReset> TryRetryStepAsync(StepRetry retry)
+    {
+        if (BeforeRetryStep is { } hook)
+        {
+            await hook(retry.RunId, retry.StepKey);
+        }
+
+        return await inner.TryRetryStepAsync(retry);
+    }
+
     public Task<IReadOnlyList<FlowRunRecord>> GetRunsAsync(Guid? flowId = null, int skip = 0, int take = 50)
         => inner.GetRunsAsync(flowId, skip, take);
 
@@ -79,15 +89,7 @@ internal sealed class FaultInjectingRunStore(IFlowRunStore inner) : IFlowRunStor
 
     public Task<IReadOnlyList<FlowRunRecord>> GetActiveRunsAsync() => inner.GetActiveRunsAsync();
 
-    public async Task<bool> RetryStepAsync(Guid runId, string stepKey)
-    {
-        if (BeforeRetryStep is { } hook)
-        {
-            await hook(runId, stepKey);
-        }
-
-        return await inner.RetryStepAsync(runId, stepKey);
-    }
+    public Task<bool> RetryStepAsync(Guid runId, string stepKey) => inner.RetryStepAsync(runId, stepKey);
 
     public Task ResetCascadeSkippedDependentsAsync(Guid runId, IReadOnlyCollection<string> stepKeys)
         => inner.ResetCascadeSkippedDependentsAsync(runId, stepKeys);

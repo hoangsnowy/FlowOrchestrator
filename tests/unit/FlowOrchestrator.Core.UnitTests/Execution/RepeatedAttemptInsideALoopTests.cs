@@ -530,8 +530,8 @@ public sealed partial class RepeatedAttemptInsideALoopTests
     }
 
     /// <summary>
-    /// s -> j -> k. s failed, j was skipped, the skip of k could not be recorded. The operator's retry has reset s and is about to reset
-    /// what was skipped, when the message of s comes back, wins the step, waits again, and looks at what is left to skip.
+    /// s -> j -> k. s failed, j was skipped, the skip of k could not be recorded. The operator's retry has reset s and is about to send it,
+    /// when the message of s comes back, wins the step, waits again, and looks at what is left to skip.
     /// </summary>
     [Fact]
     public async Task TopLevel_RetryResetsTheSkips_WhileTheRedeliveredMessageWaits_NothingStaysSkipped()
@@ -554,26 +554,7 @@ public sealed partial class RepeatedAttemptInsideALoopTests
         Assert.Equal("j=Skipped s=Failed", Rows(await rig.Store.GetStepStatusesAsync(runId)));
 
         // Act
-        var resetDone = false;
-        rig.Swallow = (method, _) => method == nameof(IFlowRunStore.ResetCascadeSkippedDependentsAsync) && resetDone;
-        rig.BeforeCall = async (method, args) =>
-        {
-            if (method == nameof(IFlowRunStore.ResetCascadeSkippedDependentsAsync))
-            {
-                rig.BeforeCall = async (inner, innerArgs) =>
-                {
-                    if (innerArgs is [StepSkip { StepKey: "k" }])
-                    {
-                        // The operator's thread goes on here.
-                        rig.BeforeCall = null;
-                        resetDone = true;
-                        await rig.Store.ResetCascadeSkippedDependentsAsync(runId, ["j", "k"]);
-                    }
-                };
-                await rig.RunAsync("s");
-                rig.BeforeCall = null;
-            }
-        };
+        rig.AfterReset = () => rig.RunAsync("s");
         await rig.RetryAsync(runId, "s");
         for (var i = 0; i < 100 && rig.Queue.Count > 0; i++)
         {
@@ -773,6 +754,9 @@ public sealed partial class RepeatedAttemptInsideALoopTests
 
         /// <summary>Runs before every call to the run and runtime store; throw from it to fail the call.</summary>
         public Func<string, object?[], Task>? BeforeCall { get; set; }
+
+        /// <summary>Runs once after an operator's retry has reset a step; throw from it to lose the answer.</summary>
+        public Func<Task>? AfterReset { get; set; }
 
         /// <summary>Whether a call to the store is left out.</summary>
         public Func<string, object?[], bool>? Swallow { get; set; }
@@ -1059,6 +1043,12 @@ public sealed partial class RepeatedAttemptInsideALoopTests
                 catch (TargetInvocationException ex)
                 {
                     throw ex.InnerException!;
+                }
+
+                if (args is [StepRetry] && _owner.AfterReset is { } afterReset)
+                {
+                    _owner.AfterReset = null;
+                    afterReset().GetAwaiter().GetResult();
                 }
 
                 if (result is Task<IReadOnlyDictionary<string, StepStatus>> { IsCompletedSuccessfully: true } statuses)

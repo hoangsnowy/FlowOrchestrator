@@ -281,7 +281,7 @@ internal sealed partial class FlowOrchestratorEngine
 
             // Only while the steps are still the ones just read: an operator's retry may be reopening one of them right now.
             // Whoever changed them has its own continuation and completes the run.
-            await CompleteActiveRunAsync(new RunCompletion(runId, termination) { DecidedOn = RunStepTally.Of(statuses.Values) }).ConfigureAwait(false);
+            await CompleteActiveRunAsync(new RunCompletion(runId, termination) { DecidedOn = statuses }).ConfigureAwait(false);
             return;
         }
     }

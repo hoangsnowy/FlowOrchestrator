@@ -122,7 +122,7 @@ public sealed class EngineSpanCoverageTests
         // Only a Failed step is retried, and only a won reset counts as a retry.
         _runStore.GetStepAsync(runId, "step1")
             .Returns(new FlowStepRecord { RunId = runId, StepKey = "step1", StepType = "Work", Status = "Failed" });
-        _runStore.RetryStepAsync(runId, "step1").Returns(true);
+        _runStore.TryRetryStepAsync(Arg.Is<StepRetry>(r => r.RunId == runId && r.StepKey == "step1")).Returns(StepRetryReset.ResetAndRecorded);
 
         // Act
         await CreateEngine(afterRetry).RetryStepAsync(flowId, runId, "step1");

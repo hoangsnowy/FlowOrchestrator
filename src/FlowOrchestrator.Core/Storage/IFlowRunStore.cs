@@ -122,12 +122,12 @@ public interface IFlowRunStore
     /// </returns>
     /// <remarks>
     /// <para>
-    /// The conditions: no step is <see cref="StepStatus.Running"/> or <see cref="StepStatus.Pending"/>; the terminal steps add up
-    /// to <see cref="RunCompletion.DecidedOn"/>; and, unless <see cref="RunCompletion.IgnoresUnstartedSteps"/>, no claim and no
+    /// The conditions: no step is <see cref="StepStatus.Running"/> or <see cref="StepStatus.Pending"/>; the steps and their statuses
+    /// are those in <see cref="RunCompletion.DecidedOn"/>; and, unless <see cref="RunCompletion.IgnoresUnstartedSteps"/>, no claim and no
     /// dispatch-ledger row belongs to a step without a status row.
     /// </para>
     /// <para>
-    /// The check and the write must be one atomic step that serialises with <see cref="RetryStepAsync"/> of the same run: a retry
+    /// The check and the write must be one atomic step that serialises with <see cref="TryRetryStepAsync"/> of the same run: a retry
     /// that committed first is seen, and one that comes later reopens the run. The engine reads the steps, decides, and calls this;
     /// an operator's retry in between used to leave the run completed while the retried step was running.
     /// </para>
@@ -451,6 +451,48 @@ public interface IFlowRunStore
     Task<bool> RetryStepAsync(Guid runId, string stepKey);
 
     /// <summary>
+    /// Everything an operator's retry changes, in one atomic step: resets a <c>Failed</c> step as <see cref="RetryStepAsync"/>
+    /// does, clears the skips that followed from its failure as <see cref="ResetCascadeSkippedDependentsAsync"/> does, and records
+    /// that the step is to be dispatched.
+    /// </summary>
+    /// <param name="retry">The step, and the steps that depend on it.</param>
+    /// <returns>
+    /// Whether this call reset the step, and whether a step that the caller does not send is found again. An atomic
+    /// implementation returns <see cref="StepRetryReset.ResetAndRecorded"/>.
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// The dispatch-ledger row is written anew, without a job id, instead of deleted. When the caller goes away before it has sent
+    /// the step, <see cref="LeaseUnsentDispatchesAsync"/> finds that row, and a sweep sends the step. It therefore has to accept a
+    /// step that is <c>Running</c> and that nobody has claimed: only a retry leaves a step like that.
+    /// </para>
+    /// <para>
+    /// One transaction, so that no worker sees the step reset while the steps after it are still skipped; it would complete the
+    /// run without them. It must serialise with <see cref="TryCompleteRunAsync"/> and
+    /// <see cref="IFlowRunRuntimeStore.TryRecordSkippedStepAsync"/> of the same run.
+    /// </para>
+    /// <para>
+    /// The default implementation makes the three calls one after the other, as the engine did before 2.1, and returns
+    /// <see cref="StepRetryReset.Reset"/>: the engine then puts the step back to <c>Failed</c> when it cannot send it. Override it.
+    /// </para>
+    /// </remarks>
+    async Task<StepRetryReset> TryRetryStepAsync(StepRetry retry)
+    {
+        if (!await RetryStepAsync(retry.RunId, retry.StepKey).ConfigureAwait(false))
+        {
+            return StepRetryReset.NotFailed;
+        }
+
+        if (retry.Dependents.Count > 0)
+        {
+            await ResetCascadeSkippedDependentsAsync(retry.RunId, retry.Dependents).ConfigureAwait(false);
+        }
+
+        await TryRecordDispatchAsync(retry.RunId, retry.StepKey).ConfigureAwait(false);
+        return StepRetryReset.Reset;
+    }
+
+    /// <summary>
     /// Clears cascade-skip records (<see cref="StepSkipReasons.PrerequisitesUnmet"/>) for the
     /// given step keys so the DAG planner re-evaluates them after a manual retry of an
     /// upstream step. Removes the step row, claim row, and dispatch-ledger row for any
@@ -540,8 +582,9 @@ public interface IFlowRunStore
     /// <para>
     /// A row qualifies when all of these hold: it has no job id; it is older than
     /// <paramref name="minimumAge"/>; its run is <c>Running</c>; no worker claims the step; and the step has
-    /// no status row, or only a <see cref="StepStatus.Pending"/> one (a poll whose re-attempt was never
-    /// handed over). Leasing re-stamps the row's dispatch time to now, in the same atomic statement that
+    /// no status row, a <see cref="StepStatus.Pending"/> one (a poll whose re-attempt was never
+    /// handed over), or, since 2.1, a <see cref="StepStatus.Running"/> one (a retry that was never handed over; see
+    /// <see cref="TryRetryStepAsync"/>). Leasing re-stamps the row's dispatch time to now, in the same atomic statement that
     /// selects it, so concurrent callers (one per replica) never lease the same row twice inside one
     /// <paramref name="minimumAge"/> window, and a re-delivery that fails again is retried a window later.
     /// </para>

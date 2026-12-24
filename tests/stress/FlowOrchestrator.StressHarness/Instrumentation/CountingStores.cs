@@ -76,6 +76,14 @@ internal sealed class CountingFlowRunStore(IFlowRunStore inner, StoreCallCounter
     }
 
     /// <inheritdoc/>
+    public async Task<StepRetryReset> TryRetryStepAsync(StepRetry retry)
+    {
+        var t = StoreCallCounter.Begin();
+        try { return await inner.TryRetryStepAsync(retry).ConfigureAwait(false); }
+        finally { c.End(P + nameof(TryRetryStepAsync), t); }
+    }
+
+    /// <inheritdoc/>
     public async Task<IReadOnlyList<FlowRunRecord>> GetRunsAsync(Guid? flowId = null, int skip = 0, int take = 50)
     {
         var t = StoreCallCounter.Begin();

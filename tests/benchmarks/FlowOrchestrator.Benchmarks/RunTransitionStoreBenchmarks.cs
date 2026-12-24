@@ -26,7 +26,7 @@ public class RunTransitionStoreBenchmarks
     private readonly Guid _runId = Guid.NewGuid();
     private IFlowRunStore _runs = null!;
     private IFlowRunRuntimeStore _runtime = null!;
-    private RunStepTally _tally;
+    private IReadOnlyDictionary<string, StepStatus> _steps = null!;
     private Func<Task> _reopen = null!;
     private int _next;
 
@@ -77,7 +77,7 @@ public class RunTransitionStoreBenchmarks
             await _runs.RecordStepCompleteAsync(_runId, key, i == 0 ? "Failed" : "Succeeded", null, null);
         }
 
-        _tally = new RunStepTally(Steps - 1, 1, 0);
+        _steps = await _runtime.GetStepStatusesAsync(_runId);
         _skipRun = Guid.NewGuid();
         await _runs.StartRunAsync(Guid.NewGuid(), "Transitions", _skipRun, "manual", null, null);
         await _runs.RecordStepStartAsync(_skipRun, "a", "Work", null, null);
@@ -116,7 +116,7 @@ public class RunTransitionStoreBenchmarks
     public async Task<bool> Complete_Conditional()
     {
         await _reopen();
-        return await _runs.TryCompleteRunAsync(new RunCompletion(_runId, "Failed") { DecidedOn = _tally });
+        return await _runs.TryCompleteRunAsync(new RunCompletion(_runId, "Failed") { DecidedOn = _steps });
     }
 
     private static string Setting(string name)

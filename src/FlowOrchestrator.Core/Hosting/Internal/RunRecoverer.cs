@@ -277,8 +277,8 @@ internal sealed class RunRecoverer
         {
             // Only if it is still Running and its steps are the ones just read: the last step's own continuation can be
             // closing it at the same time, or an operator retrying a step. A queued or claimed step without a row does not
-            // hold it open here: this pass has looked at every one of them.
-            var completion = new RunCompletion(run.Id, terminalStatus) { DecidedOn = RunStepTally.Of(statuses.Values), IgnoresUnstartedSteps = true };
+            // hold it open here: this manifest does not have it, and nothing tells whether a newer version still runs it.
+            var completion = new RunCompletion(run.Id, terminalStatus) { DecidedOn = statuses, IgnoresUnstartedSteps = true };
             if (await _runStore.TryCompleteRunAsync(completion).ConfigureAwait(false))
             {
                 HostingLog.RecoveryClosedZombieRun(_logger, run.Id, terminalStatus);

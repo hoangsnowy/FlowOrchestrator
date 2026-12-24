@@ -21,15 +21,18 @@ dotnet run -c Release --project tests/benchmarks/FlowOrchestrator.Benchmarks -- 
 
 | Operation | PostgreSQL before | PostgreSQL after | SQL Server before | SQL Server after |
 |---|---:|---:|---:|---:|
-| Skip a step | 7.9 ms | **4.4 ms** | 14.8 ms | **7.2 ms** |
-| Complete a run of 10 steps | 6.7 ms | 7.7 ms | 14.3 ms | 14.6 ms |
-| Complete a run of 1 500 steps | 7.0 ms | 11.3 ms | 14.9 ms | 14.5 ms |
+| Skip a step | 7.2 ms | **4.1 ms** | 11.6 ms | **5.7 ms** |
+| Complete a run of 10 steps | 6.1 ms | 7.3 ms | 11.6 ms | 11.8 ms |
+| Complete a run of 1 500 steps | 6.3 ms | 11.2 ms | 12.1 ms | 26.4 ms |
 
-Allocation per call: a skip 11.2 → 10.7 KB (PostgreSQL) and 12.0 → 8.4 KB (SQL Server); a completion 5.2 → 10.5 KB and 8.4 → 12.7 KB.
+Allocation per call: a skip 11.3 → 11.8 KB (PostgreSQL) and 12.0 → 8.7 KB (SQL Server); a completion of 10 steps 5.2 → 10.8 KB and
+8.3 → 13.4 KB, plus about 40 bytes per step on PostgreSQL.
 
 - **A skip is one transaction instead of two,** and one round trip instead of four on PostgreSQL. It is the frequent one: a failure
   skips every step behind it.
-- **A completion is O(steps in the run)**, once per run. The engine reads all of the run's statuses right before it anyway.
+- **A completion is O(steps in the run)**, once per run. The engine reads all of the run's statuses right before it anyway. The
+  store compares them one by one: PostgreSQL gets the keys and statuses as arrays, SQL Server adds up a hash per row. Comparing only how
+  many steps have each status would cost SQL Server nothing measurable, but two different states can have the same numbers.
 
 ## A plan to avoid
 

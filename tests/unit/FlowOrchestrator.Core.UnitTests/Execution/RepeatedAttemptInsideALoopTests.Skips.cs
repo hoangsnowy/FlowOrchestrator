@@ -382,6 +382,129 @@ public sealed partial class RepeatedAttemptInsideALoopTests
     }
 
     /// <summary>
+    /// s failed, j was skipped, and the skip of k failed, so s's message is due again. The operator retries s, and the old message runs it
+    /// at once, before the retry goes on. Until 2.1 it found j still skipped and completed the run; j and k never ran.
+    /// </summary>
+    [Fact]
+    public async Task OldMessageRunsTheRetriedStep_TheStepsAfterItRunToo()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, n) => key == "s" && n == 1 ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["s"] = Work(), ["j"] = Work("s"), ["k"] = Work("j") }));
+        await rig.TriggerAsync();
+        RejectSkip(rig, "k");
+        await rig.RunAsync("s");
+        Assert.Equal("j=Skipped s=Failed", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+        rig.AfterReset = () => rig.RunAsync("s");
+
+        // Act
+        await rig.RetryAsync(rig.LastRunId, "s");
+        await SettleAsync(rig);
+
+        // Assert
+        Assert.Equal("j=Succeeded k=Succeeded s=Succeeded", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+        Assert.Equal("Succeeded", await rig.Store.GetRunStatusAsync(rig.LastRunId));
+    }
+
+    /// <summary>
+    /// The store or the queue fails while an operator's retry is being carried out. Until 2.1 the step could stay Running with nobody to run
+    /// it, refuse a second retry because it was not Failed, and survive a restart and a cancel.
+    /// </summary>
+    [Theory]
+    [InlineData("before the reset", "Failed", true)]
+    [InlineData("the answer of the reset is lost", "Running", true)]
+    [InlineData("the send fails", "Running", false)]
+    [InlineData("the send fails, and then the store", "Running", false)]
+    [InlineData("the send only seems to fail", "Running", false)]
+    public async Task RetryFailsHalfWay_TheStepIsRunAfterAll_Once(string where, string expectedInBetween, bool operatorSeesIt)
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, n) => key == "s" && n == 1 ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["s"] = Work(), ["j"] = Work("s") }));
+        await rig.TriggerAsync();
+        await rig.RunAsync("s");
+        switch (where)
+        {
+            case "before the reset":
+                Before(rig, static (_, args) => args is [StepRetry], FailAsync);
+                break;
+            case "the answer of the reset is lost":
+                rig.AfterReset = FailAsync;
+                break;
+            default:
+                rig.OnSend = _ =>
+                {
+                    rig.OnSend = null;
+                    if (where != "the send only seems to fail")
+                    {
+                        rig.Queue.Clear();
+                    }
+
+                    if (where == "the send fails, and then the store")
+                    {
+                        rig.BeforeCall = static (_, _) => FailAsync();
+                    }
+
+                    return FailAsync();
+                };
+                break;
+        }
+
+        var failure = await Record.ExceptionAsync(() => rig.RetryAsync(rig.LastRunId, "s"));
+        rig.BeforeCall = null;
+        var inBetween = (await rig.Store.GetStepStatusesAsync(rig.LastRunId))["s"].ToString();
+        var runInBetween = await rig.Store.GetRunStatusAsync(rig.LastRunId);
+
+        // Act - the operator tries again, and the sweeps of a host run.
+        await rig.RetryAsync(rig.LastRunId, "s");
+        await SettleAsync(rig);
+
+        // Assert
+        Assert.Equal(operatorSeesIt, failure is TimeoutException);
+        Assert.Equal((expectedInBetween, expectedInBetween), (inBetween, runInBetween));
+        Assert.Equal("j=Succeeded s=Succeeded", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+        Assert.Equal("Succeeded", await rig.Store.GetRunStatusAsync(rig.LastRunId));
+        Assert.Equal(["s", "s", "j"], rig.Executed);
+    }
+
+    /// <summary>
+    /// a failed, h handled that, and x was skipped. A worker is about to complete the run; meanwhile a is retried and skips itself, and x
+    /// fails. One step of each status, as before, but not the same ones.
+    /// </summary>
+    [Fact]
+    public async Task OtherStepsMakeUpTheSameNumbers_TheRunEndsAsTheyDid()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, n) => key == "a" ? n == 1 ? StepStatus.Failed : StepStatus.Skipped : key == "x" ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection
+        {
+            ["a"] = Work(),
+            ["h"] = After("a", StepStatus.Failed),
+            ["x"] = After("a", StepStatus.Succeeded, StepStatus.Skipped)
+        }));
+        await rig.TriggerAsync();
+        await rig.RunAsync("a");
+        Before(rig, static (_, args) => args is [RunCompletion], async () =>
+        {
+            await rig.RetryAsync(rig.LastRunId, "a");
+            await rig.RunAsync("a");
+
+            // x's outcome is recorded, and then its worker fails.
+            Before(rig, static (method, _) => method == nameof(IFlowRunRuntimeStore.HasRunningOrPendingStepAsync), FailAsync);
+            await rig.RunAsync("x");
+            rig.BeforeCall = null;
+        });
+
+        // Act
+        await rig.RunAsync("h");
+        await SettleAsync(rig);
+
+        // Assert
+        Assert.Equal("a=Skipped h=Succeeded x=Failed", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+        Assert.Equal("Failed", await rig.Store.GetRunStatusAsync(rig.LastRunId));
+    }
+
+    /// <summary>
     /// Two versions side by side; the older one runs d, which polls, the newer one skips it. The newer one has read that d has no row.
     /// Before it records the skip, the older one handles d's first message, and d waits for its next poll with its claim released.
     /// </summary>

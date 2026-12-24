@@ -65,6 +65,14 @@ internal sealed partial class FlowOrchestratorEngine
     /// annotates the row with the runtime's job/message id. O(1) per call: one dispatcher call plus one
     /// best-effort ledger update.
     /// </summary>
+    /// <param name="ctx">Execution context of the run.</param>
+    /// <param name="flow">The flow being executed.</param>
+    /// <param name="step">The step to send.</param>
+    /// <param name="delay">When to deliver it, or <see langword="null"/> for at once.</param>
+    /// <param name="keepsReservation">
+    /// Whether the ledger row stays when the hand-off fails, for the unsent-dispatch sweep to send the step; not when the caller
+    /// or a repeated continuation dispatches it again.
+    /// </param>
     /// <remarks>
     /// <para>
     /// Split out of <see cref="TryScheduleStepAsync"/> so the Pending path can reserve the ledger row
@@ -80,7 +88,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// <see cref="Hosting.FlowUnsentDispatchRecoveryHostedService"/>.
     /// </para>
     /// </remarks>
-    private async Task DispatchReservedStepAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, TimeSpan? delay)
+    private async Task DispatchReservedStepAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, TimeSpan? delay, bool keepsReservation = false)
     {
         // O(1) per dispatch: one extra store call, and only on the failure path.
         string? jobId;
@@ -96,7 +104,7 @@ internal sealed partial class FlowOrchestratorEngine
                 jobId = await _dispatcher.EnqueueStepAsync(ctx, flow, step, CancellationToken.None).ConfigureAwait(false);
             }
         }
-        catch (Exception)
+        catch (Exception) when (!keepsReservation)
         {
             // Catch-all-and-rethrow: never swallowed. The ledger row was recorded before this call. Left in
             // place it claims "an attempt is queued" for an attempt that never reached the runtime, and
@@ -224,7 +232,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="runId">The run to complete.</param>
     /// <param name="status">The terminal run status.</param>
     /// <param name="decidedOn">See <see cref="RunCompletion.DecidedOn"/>.</param>
-    private async Task TryCompleteRunAsync(Guid runId, string status, RunStepTally? decidedOn = null)
+    private async Task TryCompleteRunAsync(Guid runId, string status, IReadOnlyDictionary<string, StepStatus>? decidedOn = null)
     {
         if (await HasInFlightWorkAsync(runId).ConfigureAwait(false))
         {

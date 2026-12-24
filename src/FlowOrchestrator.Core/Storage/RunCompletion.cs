@@ -1,3 +1,5 @@
+using FlowOrchestrator.Core.Abstractions;
+
 namespace FlowOrchestrator.Core.Storage;
 
 /// <summary>
@@ -9,10 +11,10 @@ namespace FlowOrchestrator.Core.Storage;
 public sealed record RunCompletion(Guid RunId, string Status)
 {
     /// <summary>
-    /// The steps the decision was based on, or <see langword="null"/> when <see cref="Status"/> does not depend on them, as for a
-    /// cancelled run. The run is only completed while its steps still add up to it.
+    /// Every step of the run with its status, as read for the decision, or <see langword="null"/> when <see cref="Status"/> does not
+    /// depend on them, as for a cancelled run. The run is only completed while its steps are still exactly these.
     /// </summary>
-    public RunStepTally? DecidedOn { get; init; }
+    public IReadOnlyDictionary<string, StepStatus>? DecidedOn { get; init; }
 
     /// <summary>
     /// Whether the run may be completed although a step is queued or claimed and has no status row. <see langword="true"/> for a

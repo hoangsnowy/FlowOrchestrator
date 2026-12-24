@@ -221,17 +221,15 @@ internal sealed class PostgreSqlFlowRunStore :
             {RunGateExclusiveSql}::text;
             SELECT 1 FROM flow_runs WHERE id = @RunId FOR UPDATE;
 
-            UPDATE flow_runs AS r SET status = @Status, completed_at = NOW()
-            FROM (
-                SELECT COUNT(*) FILTER (WHERE status IN ('Running', 'Pending')) AS open,
-                       COUNT(*) FILTER (WHERE status = 'Succeeded') AS succeeded,
-                       COUNT(*) FILTER (WHERE status = 'Failed') AS failed,
-                       COUNT(*) FILTER (WHERE status = 'Skipped') AS skipped
-                FROM flow_steps WHERE run_id = @RunId
-            ) AS now
-            WHERE r.id = @RunId AND r.status = 'Running'
-              AND now.open = 0
-              AND (@Succeeded::int IS NULL OR (now.succeeded = @Succeeded::int AND now.failed = @Failed::int AND now.skipped = @Skipped::int))
+            UPDATE flow_runs SET status = @Status, completed_at = NOW()
+            WHERE id = @RunId AND status = 'Running'
+              AND NOT EXISTS (SELECT 1 FROM flow_steps WHERE run_id = @RunId AND status IN ('Running', 'Pending'))
+              AND (@Keys::text[] IS NULL OR (
+                  (SELECT COUNT(*) FROM flow_steps WHERE run_id = @RunId) = cardinality(@Keys::text[])
+                  AND NOT EXISTS (
+                      SELECT step_key::text, status::text FROM flow_steps WHERE run_id = @RunId
+                      EXCEPT
+                      SELECT * FROM unnest(@Keys::text[], @Statuses::text[]))))
               -- EXCEPT, not a correlated NOT EXISTS: until the tables are analysed the planner runs that as a nested loop over
               -- every step of the run (1 500 steps: 220 ms).
               AND (@IgnoreUnstarted OR NOT EXISTS (
@@ -246,9 +244,8 @@ internal sealed class PostgreSqlFlowRunStore :
             {
                 completion.RunId,
                 completion.Status,
-                completion.DecidedOn?.Succeeded,
-                completion.DecidedOn?.Failed,
-                completion.DecidedOn?.Skipped,
+                Keys = completion.DecidedOn?.Keys.ToArray(),
+                Statuses = completion.DecidedOn?.Values.Select(status => status.ToString()).ToArray(),
                 IgnoreUnstarted = completion.IgnoresUnstartedSteps
             }).ConfigureAwait(false);
 
@@ -647,6 +644,76 @@ internal sealed class PostgreSqlFlowRunStore :
             new { RunId = runId, StepKeys = keyArray, Reason = StepSkipReasons.PrerequisitesUnmet }).ConfigureAwait(false);
     }
 
+    /// <inheritdoc/>
+    /// <remarks>
+    /// One round trip and one transaction: the run gate, then the writes of <see cref="RetryStepAsync"/> and
+    /// <see cref="ResetCascadeSkippedDependentsAsync"/> in one statement, with the ledger row renewed instead of deleted.
+    /// </remarks>
+    public async Task<StepRetryReset> TryRetryStepAsync(StepRetry retry)
+    {
+        await using var conn = new NpgsqlConnection(_connectionString);
+        await using var results = await conn.QueryMultipleAsync(
+            RunGateExclusiveSql + """
+            ::text;
+            WITH won AS (
+                UPDATE flow_steps
+                SET status = 'Running', output_json = NULL, error_message = NULL,
+                    completed_at = NULL, started_at = NOW()
+                WHERE run_id = @RunId AND step_key = @StepKey AND status = 'Failed'
+                RETURNING step_key
+            ),
+            run_reset AS (
+                UPDATE flow_runs SET status = 'Running', completed_at = NULL
+                WHERE id = @RunId AND EXISTS (SELECT 1 FROM won)
+            ),
+            skips_cleared AS (
+                DELETE FROM flow_steps
+                WHERE run_id = @RunId
+                  AND step_key = ANY(@Dependents)
+                  AND status = 'Skipped'
+                  AND error_message = @Reason
+                  AND EXISTS (SELECT 1 FROM won)
+                RETURNING step_key
+            ),
+            changed AS (
+                SELECT step_key FROM won UNION ALL SELECT step_key FROM skips_cleared
+            ),
+            claims_cleared AS (
+                DELETE FROM flow_step_claims c USING changed
+                WHERE c.run_id = @RunId AND c.step_key = changed.step_key
+            ),
+            leases_cleared AS (
+                UPDATE flow_step_leases l SET expires_at = NULL FROM changed
+                WHERE l.run_id = @RunId AND l.step_key = changed.step_key
+            ),
+            dispatches_cleared AS (
+                DELETE FROM flow_step_dispatches d USING skips_cleared
+                WHERE d.run_id = @RunId AND d.step_key = skips_cleared.step_key
+            ),
+            dispatch_recorded AS (
+                INSERT INTO flow_step_dispatches (run_id, step_key)
+                SELECT @RunId, step_key FROM won
+                ON CONFLICT (run_id, step_key) DO UPDATE SET dispatched_at = NOW(), dispatch_job_id = NULL
+            ),
+            -- ForEach low-water marks (#302): committed atomically with the reopened row (one statement).
+            loops_invalidated AS (
+                UPDATE flow_loop_progress SET settled_prefix = 0, epoch = epoch + 1
+                WHERE run_id = @RunId AND EXISTS (SELECT 1 FROM won)
+            )
+            SELECT COUNT(*) FROM won
+            """,
+            new
+            {
+                retry.RunId,
+                retry.StepKey,
+                Dependents = retry.Dependents.ToArray(),
+                Reason = StepSkipReasons.PrerequisitesUnmet
+            }).ConfigureAwait(false);
+
+        _ = await results.ReadAsync<string>().ConfigureAwait(false);
+        return await results.ReadSingleAsync<long>().ConfigureAwait(false) > 0 ? StepRetryReset.ResetAndRecorded : StepRetryReset.NotFailed;
+    }
+
     public async Task<bool> TryRecordDispatchAsync(Guid runId, string stepKey, CancellationToken ct = default)
     {
         await using var conn = new NpgsqlConnection(_connectionString);
@@ -736,7 +803,7 @@ internal sealed class PostgreSqlFlowRunStore :
                       WHERE c.run_id = d.run_id AND c.step_key = d.step_key)
                   AND NOT EXISTS (
                       SELECT 1 FROM flow_steps s
-                      WHERE s.run_id = d.run_id AND s.step_key = d.step_key AND s.status <> 'Pending')
+                      WHERE s.run_id = d.run_id AND s.step_key = d.step_key AND s.status NOT IN ('Pending', 'Running'))
                 ORDER BY d.dispatched_at
                 LIMIT @MaxCount
                 FOR UPDATE OF d SKIP LOCKED
@@ -1473,20 +1540,30 @@ internal sealed class PostgreSqlFlowRunStore :
             ON CONFLICT (run_id, step_key) DO NOTHING
             RETURNING 1
         ),
-        taken_over AS (
-            SELECT 1 FROM due
-            WHERE @TakeOver
-              AND NOT EXISTS (SELECT 1 FROM claimed)
+        -- Only a claim that this statement's snapshot has: one that was inserted while the INSERT above waited is a worker's. Locked, so
+        -- that it cannot be released and taken again meanwhile.
+        abandoned AS (
+            SELECT 1 FROM flow_step_claims c
+            WHERE @TakeOver AND c.run_id = @RunId AND c.step_key = @StepKey
+              AND EXISTS (SELECT 1 FROM due)
               AND NOT EXISTS (SELECT 1 FROM flow_step_dispatches WHERE run_id = @RunId AND step_key = @StepKey)
-              AND NOT EXISTS (
-                  SELECT 1 FROM flow_step_leases
-                  WHERE run_id = @RunId AND step_key = @StepKey AND expires_at >= clock_timestamp())
+            FOR UPDATE OF c
         ),
-        -- The worker that held an expired lease may only be slow: it must not record an outcome over the skip.
+        -- The worker that held an expired lease may only be slow: it must not record an outcome over the skip. When another worker is
+        -- taking the lease over, this waits for it and then finds it live.
         lease_ended AS (
             UPDATE flow_step_leases SET fence = fence + 1, expires_at = NULL
-            WHERE run_id = @RunId AND step_key = @StepKey AND expires_at IS NOT NULL
-              AND EXISTS (SELECT 1 FROM taken_over)
+            WHERE run_id = @RunId AND step_key = @StepKey AND expires_at < clock_timestamp()
+              AND EXISTS (SELECT 1 FROM abandoned)
+            RETURNING 1
+        ),
+        taken_over AS (
+            SELECT 1 FROM abandoned
+            WHERE NOT EXISTS (SELECT 1 FROM claimed)
+              AND (EXISTS (SELECT 1 FROM lease_ended)
+                   OR NOT EXISTS (
+                       SELECT 1 FROM flow_step_leases
+                       WHERE run_id = @RunId AND step_key = @StepKey AND expires_at IS NOT NULL))
         ),
         skipped AS (
             SELECT 1 FROM claimed UNION ALL SELECT 1 FROM taken_over

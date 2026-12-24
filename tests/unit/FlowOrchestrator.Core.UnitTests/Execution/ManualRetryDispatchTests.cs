@@ -1,4 +1,5 @@
 using FlowOrchestrator.Core.Abstractions;
+using FlowOrchestrator.Core.Configuration;
 using FlowOrchestrator.Core.Execution;
 using NSubstitute;
 
@@ -67,7 +68,7 @@ public sealed class ManualRetryDispatchTests
         }
     }
 
-    private static async Task<(LoopBarrierEngineHarness Harness, FaultInjectingRunStore Faults, FlakyHandler Handler, IFlowDefinition Flow, Guid RunId)> FailedRunAsync(bool holdRetries = false)
+    private static async Task<(LoopBarrierEngineHarness Harness, FaultInjectingRunStore Faults, FlakyHandler Handler, IFlowDefinition Flow, Guid RunId)> FailedRunAsync(bool holdRetries = false, FlowRunControlOptions? options = null)
     {
         var flow = MakeSingleStepFlow();
         var handler = new FlakyHandler();
@@ -77,7 +78,7 @@ public sealed class ManualRetryDispatchTests
         }
 
         FaultInjectingRunStore? faults = null;
-        var harness = new LoopBarrierEngineHarness(flow, handler.Run, runStore: store => faults = new FaultInjectingRunStore(store));
+        var harness = new LoopBarrierEngineHarness(flow, handler.Run, options, runStore: store => faults = new FaultInjectingRunStore(store));
         var runId = await harness.TriggerAsync();
         await harness.DrainAsync();
         Assert.Equal("Failed", await harness.RunStatusAsync(runId));
@@ -176,10 +177,10 @@ public sealed class ManualRetryDispatchTests
     }
 
     [Fact]
-    public async Task RetryWhoseDispatchThrows_putsTheStepBackToFailed_andRethrows()
+    public async Task RetryWhoseDispatchThrows_withoutTheUnsentDispatchSweep_putsTheStepBackToFailed_andRethrows()
     {
-        // Arrange
-        var (harness, _, handler, flow, runId) = await FailedRunAsync();
+        // Arrange - with the sweep the retry is accepted: see RepeatedAttemptInsideALoopTests.RetryFailsHalfWay_TheStepIsRunAfterAll_Once.
+        var (harness, _, handler, flow, runId) = await FailedRunAsync(options: new FlowRunControlOptions { UnsentDispatchTimeout = null });
         harness.FailNextDispatch(new InvalidOperationException("broker down"));
 
         // Act

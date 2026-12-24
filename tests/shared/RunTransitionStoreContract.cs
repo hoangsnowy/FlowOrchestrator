@@ -4,9 +4,10 @@ using FlowOrchestrator.Core.Storage;
 namespace FlowOrchestrator.Testing.Shared;
 
 /// <summary>
-/// The contract of the two conditional writes of 2.1, run unchanged against every built-in store: a step is skipped only while
-/// the reason holds (<see cref="IFlowRunRuntimeStore.TryRecordSkippedStepAsync"/>), and a run is completed only while its steps
-/// are the ones the decision was based on (<see cref="IFlowRunStore.TryCompleteRunAsync"/>).
+/// The contract of the conditional writes of 2.1, run unchanged against every built-in store: a step is skipped only while
+/// the reason holds (<see cref="IFlowRunRuntimeStore.TryRecordSkippedStepAsync"/>), a run is completed only while its steps
+/// are the ones the decision was based on (<see cref="IFlowRunStore.TryCompleteRunAsync"/>), and an operator's retry changes
+/// everything it has to change at once (<see cref="IFlowRunStore.TryRetryStepAsync"/>).
 /// </summary>
 public abstract class RunTransitionStoreContract
 {
@@ -43,6 +44,22 @@ public abstract class RunTransitionStoreContract
         Assert.True(await stores.Runtime.TryClaimStepAsync(runId, key));
         await stores.Run.RecordStepStartAsync(runId, key, "Work", null, null);
         await stores.Run.RecordStepCompleteAsync(runId, key, status.ToString(), null, status == StepStatus.Failed ? "boom" : null);
+    }
+
+    private static Dictionary<string, StepStatus> Steps(params (string Key, StepStatus Status)[] steps)
+        => steps.ToDictionary(step => step.Key, step => step.Status, StringComparer.Ordinal);
+
+    /// <summary>The retry of an operator: at once, or as a replica of 2.0 does it, in two transactions.</summary>
+    private static async Task RetryAsync(FrontierStores stores, Guid runId, bool atOnce, params string[] dependents)
+    {
+        if (atOnce)
+        {
+            Assert.Equal(StepRetryReset.ResetAndRecorded, await stores.Run.TryRetryStepAsync(new StepRetry(runId, "a") { Dependents = dependents }));
+            return;
+        }
+
+        Assert.True(await stores.Run.RetryStepAsync(runId, "a"));
+        await stores.Run.ResetCascadeSkippedDependentsAsync(runId, dependents);
     }
 
     private static async Task<string?> StatusAsync(FrontierStores stores, Guid runId, string key)
@@ -174,8 +191,10 @@ public abstract class RunTransitionStoreContract
         Assert.Single((await stores.Run.GetRunDetailAsync(runId))!.Steps!.Single(s => s.StepKey == "b").Attempts!);
     }
 
-    [Fact]
-    public async Task SkipAndRetryAtOnce_NothingStaysSkippedBecauseOfAFailureThatIsRetried()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SkipAndRetryAtOnce_NothingStaysSkippedBecauseOfAFailureThatIsRetried(bool atOnce)
     {
         // Arrange
         var stores = CreateStores();
@@ -196,11 +215,7 @@ public abstract class RunTransitionStoreContract
 
                 return recorded;
             });
-            var retry = Task.Run(async () =>
-            {
-                Assert.True(await stores.Run.RetryStepAsync(runId, "a"));
-                await stores.Run.ResetCascadeSkippedDependentsAsync(runId, ["b", "c"]);
-            });
+            var retry = Task.Run(() => RetryAsync(stores, runId, atOnce, "b", "c"));
             await Task.WhenAll(skips, retry);
             skippedFirst += await skips ? 1 : 0;
 
@@ -251,7 +266,7 @@ public abstract class RunTransitionStoreContract
         var runId = await StartWithFailedStepAsync(stores);
         await EndAsync(stores, runId, "s", StepStatus.Succeeded);
         Assert.True(await stores.Runtime.TryRecordSkippedStepAsync(Skip(runId)));
-        var completion = new RunCompletion(runId, "Failed") { DecidedOn = new RunStepTally(Succeeded: 1, Failed: 1, Skipped: 1) };
+        var completion = new RunCompletion(runId, "Failed") { DecidedOn = Steps(("a", StepStatus.Failed), ("b", StepStatus.Skipped), ("s", StepStatus.Succeeded)) };
 
         // Act
         var first = await stores.Run.TryCompleteRunAsync(completion);
@@ -268,7 +283,7 @@ public abstract class RunTransitionStoreContract
     }
 
     [Theory]
-    [InlineData("another tally", false, false)]
+    [InlineData("another step ended", false, false)]
     [InlineData("a step runs", false, false)]
     [InlineData("a step runs", true, false)]
     [InlineData("a step waits", true, false)]
@@ -281,10 +296,10 @@ public abstract class RunTransitionStoreContract
         // Arrange
         var stores = CreateStores();
         var runId = await StartWithFailedStepAsync(stores);
-        var decidedOn = RunStepTally.Of((await stores.Runtime.GetStepStatusesAsync(runId)).Values);
+        var decidedOn = await stores.Runtime.GetStepStatusesAsync(runId);
         switch (change)
         {
-            case "another tally":
+            case "another step ended":
                 await EndAsync(stores, runId, "s", StepStatus.Succeeded);
                 break;
             case "a step runs":
@@ -311,7 +326,134 @@ public abstract class RunTransitionStoreContract
     }
 
     [Fact]
-    public async Task CompleteAndRetryAtOnce_TheRunIsOpen_BecauseTheRetriedStepIs()
+    public async Task Complete_IsRefused_WhenOtherStepsMakeUpTheSameNumbers()
+    {
+        // Arrange - one Succeeded, one Failed and one Skipped, as decided, but not the same ones.
+        var stores = CreateStores();
+        var runId = await StartWithFailedStepAsync(stores);
+        await EndAsync(stores, runId, "h", StepStatus.Succeeded);
+        await EndAsync(stores, runId, "x", StepStatus.Skipped);
+
+        // Act
+        var other = await stores.Run.TryCompleteRunAsync(new RunCompletion(runId, "Failed")
+        {
+            DecidedOn = Steps(("a", StepStatus.Skipped), ("h", StepStatus.Succeeded), ("x", StepStatus.Failed))
+        });
+        var otherKey = await stores.Run.TryCompleteRunAsync(new RunCompletion(runId, "Failed")
+        {
+            DecidedOn = Steps(("a", StepStatus.Failed), ("h", StepStatus.Succeeded), ("y", StepStatus.Skipped))
+        });
+
+        // Assert
+        Assert.False(other);
+        Assert.False(otherKey);
+    }
+
+    [Fact]
+    public async Task Complete_RecognisesTheStepsOfALongRun_WhateverTheirNames()
+    {
+        // Arrange - the store compares names and statuses in its own way; it must agree with what the engine read.
+        var stores = CreateStores();
+        var runId = await StartWithFailedStepAsync(stores);
+        // No two of them are the same name to SQL Server either, whose default collation ignores case and treats "ß" as "ss".
+        string[] odd = ["bước.1", "Straße", "MixedCase", "e\u0301", "\u00c5", "\U0001F680", "with space ", "quote'\"\\", "a=b", new string('k', 256)];
+        foreach (var key in odd.Concat(Enumerable.Range(0, 300).Select(i => $"loop.{i}.child")))
+        {
+            Assert.True(await stores.Runtime.TryRecordSkippedStepAsync(Skip(runId, key)));
+        }
+
+        var read = await stores.Runtime.GetStepStatusesAsync(runId);
+        var changed = read.ToDictionary(step => step.Key, step => step.Key == "loop.7.child" ? StepStatus.Succeeded : step.Value, StringComparer.Ordinal);
+
+        // Act
+        var refused = await stores.Run.TryCompleteRunAsync(new RunCompletion(runId, "Failed") { DecidedOn = changed });
+        var completed = await stores.Run.TryCompleteRunAsync(new RunCompletion(runId, "Failed") { DecidedOn = read });
+
+        // Assert
+        Assert.Equal(odd.Length + 301, read.Count);
+        Assert.False(refused);
+        Assert.True(completed);
+    }
+
+    [Fact]
+    public async Task Retry_ReopensTheStepAndTheRun_ClearsTheSkipsThatFollowed_AndRecordsTheDispatch()
+    {
+        // Arrange - b and c were skipped because a failed, w by its When clause; s has succeeded.
+        var stores = CreateStores();
+        var runId = await StartWithFailedStepAsync(stores);
+        await stores.Run.AnnotateDispatchAsync(runId, "a", "job of the first attempt");
+        await EndAsync(stores, runId, "s", StepStatus.Succeeded);
+        Assert.True(await stores.Runtime.TryRecordSkippedStepAsync(Skip(runId)));
+        Assert.True(await stores.Runtime.TryRecordSkippedStepAsync(Skip(runId, "c") with { RuledOutBy = new StepPrerequisite("b", StepStatus.Skipped) }));
+        Assert.True(await stores.Runtime.TryRecordSkippedStepAsync(new StepSkip(runId, "w", "Work", "When clause '1 == 2' evaluated to false.")));
+        await stores.Run.CompleteRunAsync(runId, "Failed");
+
+        // Act
+        var accepted = await stores.Run.TryRetryStepAsync(new StepRetry(runId, "a") { Dependents = ["b", "c", "w", "s", "unknown"] });
+        var again = await stores.Run.TryRetryStepAsync(new StepRetry(runId, "a") { Dependents = ["w", "s"] });
+
+        // Assert
+        Assert.Equal(StepRetryReset.ResetAndRecorded, accepted);
+        Assert.Equal(StepRetryReset.NotFailed, again);
+        var run = (await stores.Run.GetRunDetailAsync(runId))!;
+        Assert.Equal("Running", run.Status);
+        Assert.Null(run.CompletedAt);
+        Assert.Equal(["a=Running", "s=Succeeded", "w=Skipped"], run.Steps!.Select(s => $"{s.StepKey}={s.Status}").Order(StringComparer.Ordinal));
+        Assert.Equal(["s", "w"], (await stores.Runtime.GetClaimedStepKeysAsync(runId)).Order(StringComparer.Ordinal));
+        Assert.Equal(["a", "s"], (await stores.Run.GetDispatchedStepKeysAsync(runId)).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public async Task Retry_OfAStepThatIsNotFailed_ChangesNothing()
+    {
+        // Arrange
+        var stores = CreateStores();
+        var runId = await StartWithFailedStepAsync(stores);
+        await EndAsync(stores, runId, "s", StepStatus.Succeeded);
+        Assert.True(await stores.Runtime.TryRecordSkippedStepAsync(Skip(runId)));
+
+        // Act
+        var succeeded = await stores.Run.TryRetryStepAsync(new StepRetry(runId, "s") { Dependents = ["b"] });
+        var unknown = await stores.Run.TryRetryStepAsync(new StepRetry(runId, "nowhere") { Dependents = ["b"] });
+
+        // Assert
+        Assert.Equal(StepRetryReset.NotFailed, succeeded);
+        Assert.Equal(StepRetryReset.NotFailed, unknown);
+        Assert.Equal("Skipped", await StatusAsync(stores, runId, "b"));
+        Assert.DoesNotContain("nowhere", await stores.Run.GetDispatchedStepKeysAsync(runId));
+    }
+
+    [Theory]
+    [InlineData("nobody has sent it", true)]
+    [InlineData("it was sent", false)]
+    [InlineData("a worker has it", false)]
+    public async Task Retry_ThatWasNeverSent_IsFoundByTheSweep(string what, bool expected)
+    {
+        // Arrange
+        var stores = CreateStores();
+        var runId = await StartWithFailedStepAsync(stores);
+        Assert.Equal(StepRetryReset.ResetAndRecorded, await stores.Run.TryRetryStepAsync(new StepRetry(runId, "a")));
+        if (what == "it was sent")
+        {
+            await stores.Run.AnnotateDispatchAsync(runId, "a", "job");
+        }
+        else if (what == "a worker has it")
+        {
+            Assert.NotNull(await stores.Runtime.TryAcquireStepLeaseAsync(runId, "a", "worker", TimeSpan.FromMinutes(1)));
+            await stores.Run.RecordStepStartAsync(runId, "a", "Work", null, null);
+        }
+
+        // Act
+        var unsent = await stores.Run.LeaseUnsentDispatchesAsync(TimeSpan.Zero, 10_000, TestContext.Current.CancellationToken);
+
+        // Assert
+        Assert.Equal(expected, unsent.Any(row => row.RunId == runId && row.StepKey == "a"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CompleteAndRetryAtOnce_TheRunIsOpen_BecauseTheRetriedStepIs(bool atOnce)
     {
         // Arrange
         var stores = CreateStores();
@@ -319,16 +461,15 @@ public abstract class RunTransitionStoreContract
         for (var i = 0; i < Repetitions; i++)
         {
             var runId = await StartWithFailedStepAsync(stores);
-            var completion = new RunCompletion(runId, "Failed") { DecidedOn = new RunStepTally(0, 1, 0) };
+            var completion = new RunCompletion(runId, "Failed") { DecidedOn = Steps(("a", StepStatus.Failed)) };
 
             // Act
             var complete = Task.Run(() => stores.Run.TryCompleteRunAsync(completion));
-            var retry = Task.Run(() => stores.Run.RetryStepAsync(runId, "a"));
+            var retry = Task.Run(() => RetryAsync(stores, runId, atOnce));
             await Task.WhenAll(complete, retry);
             completedFirst += await complete ? 1 : 0;
 
             // Assert
-            Assert.True(await retry);
             Assert.Equal("Running", await stores.Runtime.GetRunStatusAsync(runId));
             Assert.Equal("Running", await StatusAsync(stores, runId, "a"));
         }
@@ -348,10 +489,9 @@ public abstract class RunTransitionStoreContract
         {
             while (!done.IsCancellationRequested)
             {
-                Assert.True(await stores.Run.RetryStepAsync(runId, "a"));
-                await stores.Run.ResetCascadeSkippedDependentsAsync(runId, keys);
+                await RetryAsync(stores, runId, atOnce: true, keys);
                 await stores.Run.RecordStepCompleteAsync(runId, "a", "Failed", null, "boom");
-                _ = await stores.Run.TryCompleteRunAsync(new RunCompletion(runId, "Failed") { DecidedOn = new RunStepTally(0, 1, 0) });
+                _ = await stores.Run.TryCompleteRunAsync(new RunCompletion(runId, "Failed") { DecidedOn = Steps(("a", StepStatus.Failed)) });
             }
         });
 

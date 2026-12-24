@@ -304,7 +304,7 @@ internal sealed class InMemoryFlowRunStore :
                 || HasUnfinishedStep(_dispatchesByRun, runId, completion.IgnoresUnstartedSteps)
                 || HasUnfinishedStep(_claimsByRun, runId, completion.IgnoresUnstartedSteps)
                 || HasUnfinishedStep(_stepKeysByRun, runId, ignoreUnstarted: true)
-                || (completion.DecidedOn is { } decidedOn && decidedOn != Tally(runId)))
+                || (completion.DecidedOn is { } decidedOn && !HasExactlySteps(runId, decidedOn)))
             {
                 return FalseTask;
             }
@@ -320,10 +320,29 @@ internal sealed class InMemoryFlowRunStore :
         => index.TryGetValue(runId, out var keys)
             && keys.Any(key => _steps.TryGetValue((runId, key.Key), out var step) ? IsOpenStatus(step.Status) : !ignoreUnstarted);
 
-    private RunStepTally Tally(Guid runId)
-        => _stepKeysByRun.TryGetValue(runId, out var keys)
-            ? RunStepTally.Of(keys.Select(key => _steps.GetValueOrDefault((runId, key.Key))).Where(step => step is not null).Select(step => ParseStepStatus(step!.Status)))
-            : default;
+    private bool HasExactlySteps(Guid runId, IReadOnlyDictionary<string, StepStatus> expected)
+    {
+        var rows = 0;
+        if (_stepKeysByRun.TryGetValue(runId, out var keys))
+        {
+            foreach (var key in keys)
+            {
+                if (!_steps.TryGetValue((runId, key.Key), out var step))
+                {
+                    continue;
+                }
+
+                if (!expected.TryGetValue(key.Key, out var status) || ParseStepStatus(step.Status) != status)
+                {
+                    return false;
+                }
+
+                rows++;
+            }
+        }
+
+        return rows == expected.Count;
+    }
 
     public Task<IReadOnlyList<FlowRunRecord>> GetRunsAsync(Guid? flowId = null, int skip = 0, int take = 50)
     {
@@ -683,15 +702,33 @@ internal sealed class InMemoryFlowRunStore :
     {
         lock (RunGate(runId))
         {
-            return RetryStep(runId, stepKey);
+            return RetryStep(runId, stepKey) ? TrueTask : FalseTask;
         }
     }
 
-    private Task<bool> RetryStep(Guid runId, string stepKey)
+    /// <inheritdoc/>
+    public Task<StepRetryReset> TryRetryStepAsync(StepRetry retry)
+    {
+        var (runId, stepKey) = retry;
+        lock (RunGate(runId))
+        {
+            if (!RetryStep(runId, stepKey))
+            {
+                return Task.FromResult(StepRetryReset.NotFailed);
+            }
+
+            ResetCascadeSkippedDependents(runId, retry.Dependents);
+            _stepDispatches[(runId, stepKey)] = new DispatchEntry(null, Clock.GetUtcNow());
+            _dispatchesByRun.GetOrAdd(runId, _newRunStringSet).TryAdd(stepKey, 0);
+            return Task.FromResult(StepRetryReset.ResetAndRecorded);
+        }
+    }
+
+    private bool RetryStep(Guid runId, string stepKey)
     {
         if (!_steps.TryGetValue((runId, stepKey), out var step))
         {
-            return FalseTask;
+            return false;
         }
 
         // The record lock serialises the Failed check with the reset (and with TryCompleteRunningStepAsync),
@@ -701,7 +738,7 @@ internal sealed class InMemoryFlowRunStore :
         {
             if (!string.Equals(step.Status, StepStatus.Failed.ToString(), StringComparison.Ordinal))
             {
-                return FalseTask;
+                return false;
             }
 
             step.Status = "Running";
@@ -738,7 +775,7 @@ internal sealed class InMemoryFlowRunStore :
 
             // After the row is reopened, never before: see InvalidateLoopProgress.
             InvalidateLoopProgress(runId);
-            return TrueTask;
+            return true;
         }
     }
 
@@ -923,7 +960,7 @@ internal sealed class InMemoryFlowRunStore :
                     || entry.JobId is not null
                     || entry.At > cutoff
                     || _stepClaims.ContainsKey(key)
-                    || (_steps.TryGetValue(key, out var step) && ParseStepStatus(step.Status) != StepStatus.Pending)
+                    || (_steps.TryGetValue(key, out var step) && !IsOpenStatus(step.Status))
                     || !_stepDispatches.TryUpdate(key, entry with { At = now }, entry))
                 {
                     continue;
