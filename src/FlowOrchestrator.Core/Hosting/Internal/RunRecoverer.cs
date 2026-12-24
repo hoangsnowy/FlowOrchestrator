@@ -163,10 +163,11 @@ internal sealed class RunRecoverer
             // Blocked steps — a prerequisite finished in a status the clause does not accept and the host
             // died before the continuation recorded the dependent skipped (or a When-skip in the previous
             // sweep blocked it). Recorded exactly as the continuation's blocked-step pass does.
-            foreach (var blockedKey in evaluation.BlockedStepKeys)
+            for (var i = 0; i < evaluation.BlockedStepKeys.Count; i++)
             {
+                var blockedKey = evaluation.BlockedStepKeys[i];
                 var blockedMetadata = flow.Manifest.Steps.FindStep(blockedKey);
-                if (await _whenGate.TrySkipBlockedAsync(run.Id, blockedKey, blockedMetadata?.Type ?? "Unknown").ConfigureAwait(false))
+                if (await _whenGate.TrySkipBlockedAsync(run.Id, blockedKey, blockedMetadata?.Type ?? "Unknown", evaluation.RuledOutBy[i]).ConfigureAwait(false))
                 {
                     wroteStatus = wroteSinceDispatch = true;
                     HostingLog.RecoverySkippedBlockedStep(_logger, blockedKey, run.Id);
@@ -274,8 +275,11 @@ internal sealed class RunRecoverer
         var terminalStatus = RunTerminationClassifier.ComputeTerminalStatus(flow, statuses);
         try
         {
-            // Only if it is still Running: the last step's own continuation can be closing it at the same time.
-            if (await _runStore.CompleteRunIfActiveAsync(run.Id, terminalStatus).ConfigureAwait(false))
+            // Only if it is still Running and its steps are the ones just read: the last step's own continuation can be
+            // closing it at the same time, or an operator retrying a step. A queued or claimed step without a row does not
+            // hold it open here: this pass has looked at every one of them.
+            var completion = new RunCompletion(run.Id, terminalStatus) { DecidedOn = RunStepTally.Of(statuses.Values), IgnoresUnstartedSteps = true };
+            if (await _runStore.TryCompleteRunAsync(completion).ConfigureAwait(false))
             {
                 HostingLog.RecoveryClosedZombieRun(_logger, run.Id, terminalStatus);
             }

@@ -32,8 +32,6 @@ public sealed class DuplicateDeliveryInterleavingTests
         {
             var sim = new InterleavingSim(seed, faultRate: faults ? 0.02 : 1e-9)
             {
-                // The one fault that needs a restart; see EngineInterleavingTests.ChangedLoop_CallsFailNowAndThen_TheRunStillEnds.
-                NeverFails = [nameof(IFlowRunRuntimeStore.TryClaimStepAsync), nameof(IFlowRunRuntimeStore.ReleaseStepClaimAsync)],
                 TraceSuffix = $".{mode}.{faults}.{deploys}"
             };
             var random = sim.Random;

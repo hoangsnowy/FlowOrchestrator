@@ -210,7 +210,7 @@ internal sealed partial class FlowOrchestratorEngine
     {
         var previous = await _outputsRepository.GetStepOutputAsync(runId, loopKey).ConfigureAwait(false);
         return LoopBarrier.TryReadIterationCount(previous, out _)
-            && LoopBarrier.TryReadIterationCount(JsonSerializer.SerializeToElement(result.Result, LoopOutputJsonOptions), out var iterations)
+            && LoopBarrier.TryReadIterationCount(JsonSerializer.SerializeToElement(result.Result, WebJsonOptions), out var iterations)
             ? new StepResult { Key = loopKey, Status = result.Status, Result = LoopBarrier.FanOutOutput(iterations, LoopBodyVersion.Mixed) }
             : result;
     }
@@ -231,7 +231,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="flow">The flow being executed.</param>
     /// <param name="due">The iteration's steps without a row, classified.</param>
     /// <param name="frontier">Steps to leave alone because the same pass evaluates them, or <see langword="null"/>.</param>
-    /// <param name="redelivered">See <see cref="TryClaimForSkipAsync"/>.</param>
+    /// <param name="redelivered">See <see cref="TryRecordSkipAsync"/>.</param>
     /// <returns>What was dispatched and skipped.</returns>
     /// <remarks>
     /// All skips come before the first dispatch. A dispatched step can be over before this method returns; its continuation
@@ -242,9 +242,15 @@ internal sealed partial class FlowOrchestratorEngine
     {
         List<string>? skipped = null;
         var takenByAnotherWorker = false;
-        foreach (var key in due.BlockedStepKeys.Where(IsOurs))
+        for (var i = 0; i < due.BlockedStepKeys.Count; i++)
         {
-            if (await TrySkipBlockedStepAsync(ctx, flow, key, redelivered).ConfigureAwait(false))
+            var key = due.BlockedStepKeys[i];
+            if (!IsOurs(key))
+            {
+                continue;
+            }
+
+            if (await TrySkipBlockedStepAsync(ctx, flow, due, i, redelivered).ConfigureAwait(false))
             {
                 (skipped ??= []).Add(key);
             }

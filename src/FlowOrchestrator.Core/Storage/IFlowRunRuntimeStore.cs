@@ -279,9 +279,8 @@ public interface IFlowRunRuntimeStore
     /// used when <c>runAfter</c> conditions cannot be satisfied.
     /// </summary>
     /// <remarks>
-    /// The engine calls this right after it wins <see cref="TryClaimStepAsync"/>, so the step row and its
-    /// attempt row should be written in one transaction: a skip that is half written leaves a claim the
-    /// completion gate cannot tell apart from a step that is still starting.
+    /// Writes the step row and its attempt row in one transaction, without looking at the claim. Since 2.1 the engine calls
+    /// <see cref="TryRecordSkippedStepAsync"/> instead, whose default implementation uses this method.
     /// </remarks>
     Task RecordSkippedStepAsync(Guid runId, string stepKey, string stepType, string? reason);
 
@@ -296,6 +295,66 @@ public interface IFlowRunRuntimeStore
     /// </remarks>
     Task RecordSkippedStepAsync(Guid runId, string stepKey, string stepType, string? reason, string? evaluationTraceJson)
         => RecordSkippedStepAsync(runId, stepKey, stepType, reason);
+
+    /// <summary>
+    /// Claims a step and records it as <see cref="StepStatus.Skipped"/> in one atomic step, unless another worker has the step or
+    /// the reason for the skip is gone.
+    /// </summary>
+    /// <param name="skip">The step, why it is skipped, and what must still hold.</param>
+    /// <returns>
+    /// <see langword="true"/> when this call recorded the skip, and the caller must continue the run from it. <see langword="false"/>
+    /// when nothing was written: the step has a status row or is claimed (see <see cref="StepSkip.TakesOverAbandonedClaim"/>), or
+    /// <see cref="StepSkip.RuledOutBy"/> has another status by now. Whoever wrote that continues the run.
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// The claim, the step row and its attempt row must commit together. When the call fails, either all of them are there or
+    /// none, so the step is never claimed without a row, and a worker that waits for the claim meanwhile gets it. The check of the
+    /// prerequisite must serialise with <see cref="IFlowRunStore.RetryStepAsync"/> and
+    /// <see cref="IFlowRunStore.ResetCascadeSkippedDependentsAsync"/> of the same run. Two workers that skip different steps of a
+    /// run must not wait for each other.
+    /// </para>
+    /// <para>
+    /// The default implementation is not atomic: it claims the step, records the skip, and releases the claim when that fails. It
+    /// ignores <see cref="StepSkip.RuledOutBy"/>. It keeps existing stores compiling; override it.
+    /// </para>
+    /// </remarks>
+    async Task<bool> TryRecordSkippedStepAsync(StepSkip skip)
+    {
+        if (!await TryClaimStepAsync(skip.RunId, skip.StepKey).ConfigureAwait(false)
+            && !(skip.TakesOverAbandonedClaim && !await HasRowAsync(skip).ConfigureAwait(false)))
+        {
+            return false;
+        }
+
+        try
+        {
+            await RecordSkippedStepAsync(skip.RunId, skip.StepKey, skip.StepType, skip.Reason, skip.EvaluationTraceJson).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception)
+        {
+            // Catch-all-and-rethrow: never swallowed. A claim without a row reads as work in flight and keeps the run open. With a
+            // row, only the answer was lost, and the claim may be another worker's by now.
+            var recorded = false;
+            try
+            {
+                recorded = await HasRowAsync(skip).ConfigureAwait(false);
+            }
+            finally
+            {
+                if (!recorded)
+                {
+                    await ReleaseStepClaimAsync(skip.RunId, skip.StepKey).ConfigureAwait(false);
+                }
+            }
+
+            throw;
+        }
+    }
+
+    private async Task<bool> HasRowAsync(StepSkip skip)
+        => (await GetStepStatusesAsync(skip.RunId, [skip.StepKey]).ConfigureAwait(false)).ContainsKey(skip.StepKey);
 
     /// <summary>
     /// Returns the current overall status of the run (<c>"Running"</c>, <c>"Succeeded"</c>, etc.),

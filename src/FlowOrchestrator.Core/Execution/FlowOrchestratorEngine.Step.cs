@@ -724,7 +724,7 @@ internal sealed partial class FlowOrchestratorEngine
             }
 
             var statuses = await _runtimeStore.GetStepStatusesAsync(runId).ConfigureAwait(false);
-            await TryCompleteRunAsync(runId, RunTerminationClassifier.ComputeTerminalStatus(flow, statuses)).ConfigureAwait(false);
+            await TryCompleteRunAsync(runId, RunTerminationClassifier.ComputeTerminalStatus(flow, statuses), RunStepTally.Of(statuses.Values)).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

@@ -219,7 +219,7 @@ public sealed class RetryInsideALoopTests
         rig.OnExecute = key => rig.HoldStatusRead = key == "each.0.b";
         var worker = rig.RunAsync("each.0.b");
         Assert.False(worker.IsCompleted);
-        rig.BeforeNextClaim = async key =>
+        rig.BeforeNextSkip = async key =>
         {
             Assert.Equal("each.0.c", key);
             rig.ReleaseRead();
@@ -284,24 +284,23 @@ public sealed class RetryInsideALoopTests
 
     /// <summary>
     /// Replicas of two versions. In the old one a step is to be skipped, in the new one it is due. Its message arrives while the
-    /// old replica holds the claim for the skip, and ends; then the skip cannot be recorded.
+    /// old replica is recording the skip, which then fails: the message is not lost on a claim that is given back.
     /// </summary>
     [Fact]
-    public async Task SkipCannotBeRecorded_AfterANewerReplicaSentTheStep_TheStepIsSentAgain()
+    public async Task SkipCannotBeRecorded_AfterANewerReplicaSentTheStep_TheStepRunsOnce()
     {
         // Arrange
         var rig = new Rig { Outcome = static (key, _) => key == "each.0.a" ? StepStatus.Failed : StepStatus.Succeeded };
         await rig.StartAsync(Flow(FlowId, "1", new StepCollection { ["each"] = Items(1, Loop(1, new StepCollection { ["a"] = Work(), ["d"] = Work("a") })) }));
         var runId = await rig.TriggerAsync();
         await rig.RunAsync("each");
-        rig.BeforeRecordingASkip = async key =>
+        rig.BeforeNextSkip = async key =>
         {
             Assert.Equal("each.0.d", key);
             await rig.StartAsync(Flow(FlowId, "2", new StepCollection { ["each"] = Items(1, Loop(1, new StepCollection { ["a"] = Work(), ["d"] = Work() })) }));
             Assert.True(await rig.Store.TryRecordDispatchAsync(runId, key));
             rig.Queue.Add(new StepInstance(key, "Work") { RunId = runId });
             await rig.RunAsync(key);
-            Assert.DoesNotContain(key, rig.Executed);
             throw new TimeoutException("The store is failing over.");
         };
 
@@ -368,17 +367,14 @@ public sealed class RetryInsideALoopTests
         /// <summary>Runs when a handler executes, with the step's key.</summary>
         public Action<string>? OnExecute { get; set; }
 
-        /// <summary>Runs once before the next claim, with the step's key.</summary>
-        public Func<string, Task>? BeforeNextClaim { get; set; }
+        /// <summary>Runs once before the next step is recorded Skipped, with its key; throw from it to fail the call.</summary>
+        public Func<string, Task>? BeforeNextSkip { get; set; }
 
-        public static async Task<bool> ClaimAfterAsync(Task before, Func<Task<bool>> claim)
+        public static async Task<bool> SkipAfterAsync(Task before, Func<Task<bool>> skip)
         {
             await before;
-            return await claim();
+            return await skip();
         }
-
-        /// <summary>Runs once in place of the next recording of a skip; throw from it to fail the call.</summary>
-        public Func<string, Task>? BeforeRecordingASkip { get; set; }
 
         /// <summary>One pass of both periodic sweeps, an hour later.</summary>
         public async Task SweepAsync()
@@ -493,16 +489,10 @@ public sealed class RetryInsideALoopTests
         /// <inheritdoc/>
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
         {
-            if (_owner.BeforeRecordingASkip is { } record && targetMethod!.Name == nameof(IFlowRunRuntimeStore.RecordSkippedStepAsync))
+            if (_owner.BeforeNextSkip is { } skip && targetMethod!.Name == nameof(IFlowRunRuntimeStore.TryRecordSkippedStepAsync))
             {
-                _owner.BeforeRecordingASkip = null;
-                return record((string)args![1]!);
-            }
-
-            if (_owner.BeforeNextClaim is { } claim && targetMethod!.Name == nameof(IFlowRunRuntimeStore.TryClaimStepAsync))
-            {
-                _owner.BeforeNextClaim = null;
-                return Rig.ClaimAfterAsync(claim((string)args![1]!), () => (Task<bool>)targetMethod.Invoke(_target, args)!);
+                _owner.BeforeNextSkip = null;
+                return Rig.SkipAfterAsync(skip(((StepSkip)args![0]!).StepKey), () => (Task<bool>)targetMethod.Invoke(_target, args)!);
             }
 
             var result = targetMethod!.Invoke(_target, args);

@@ -1,1 +1,76 @@
 #nullable enable
+FlowOrchestrator.Core.Storage.IFlowRunRuntimeStore.TryRecordSkippedStepAsync(FlowOrchestrator.Core.Storage.StepSkip! skip) -> System.Threading.Tasks.Task<bool>!
+FlowOrchestrator.Core.Storage.IFlowRunStore.TryCompleteRunAsync(FlowOrchestrator.Core.Storage.RunCompletion! completion) -> System.Threading.Tasks.Task<bool>!
+FlowOrchestrator.Core.Storage.RunCompletion
+FlowOrchestrator.Core.Storage.RunCompletion.<Clone>$() -> FlowOrchestrator.Core.Storage.RunCompletion!
+FlowOrchestrator.Core.Storage.RunCompletion.DecidedOn.get -> FlowOrchestrator.Core.Storage.RunStepTally?
+FlowOrchestrator.Core.Storage.RunCompletion.DecidedOn.init -> void
+FlowOrchestrator.Core.Storage.RunCompletion.Deconstruct(out System.Guid RunId, out string! Status) -> void
+FlowOrchestrator.Core.Storage.RunCompletion.Equals(FlowOrchestrator.Core.Storage.RunCompletion? other) -> bool
+FlowOrchestrator.Core.Storage.RunCompletion.IgnoresUnstartedSteps.get -> bool
+FlowOrchestrator.Core.Storage.RunCompletion.IgnoresUnstartedSteps.init -> void
+FlowOrchestrator.Core.Storage.RunCompletion.RunCompletion(System.Guid RunId, string! Status) -> void
+FlowOrchestrator.Core.Storage.RunCompletion.RunId.get -> System.Guid
+FlowOrchestrator.Core.Storage.RunCompletion.RunId.init -> void
+FlowOrchestrator.Core.Storage.RunCompletion.Status.get -> string!
+FlowOrchestrator.Core.Storage.RunCompletion.Status.init -> void
+FlowOrchestrator.Core.Storage.RunStepTally
+FlowOrchestrator.Core.Storage.RunStepTally.Deconstruct(out int Succeeded, out int Failed, out int Skipped) -> void
+FlowOrchestrator.Core.Storage.RunStepTally.Equals(FlowOrchestrator.Core.Storage.RunStepTally other) -> bool
+FlowOrchestrator.Core.Storage.RunStepTally.Failed.get -> int
+FlowOrchestrator.Core.Storage.RunStepTally.Failed.init -> void
+FlowOrchestrator.Core.Storage.RunStepTally.RunStepTally() -> void
+FlowOrchestrator.Core.Storage.RunStepTally.RunStepTally(int Succeeded, int Failed, int Skipped) -> void
+FlowOrchestrator.Core.Storage.RunStepTally.Skipped.get -> int
+FlowOrchestrator.Core.Storage.RunStepTally.Skipped.init -> void
+FlowOrchestrator.Core.Storage.RunStepTally.Succeeded.get -> int
+FlowOrchestrator.Core.Storage.RunStepTally.Succeeded.init -> void
+FlowOrchestrator.Core.Storage.StepPrerequisite
+FlowOrchestrator.Core.Storage.StepPrerequisite.<Clone>$() -> FlowOrchestrator.Core.Storage.StepPrerequisite!
+FlowOrchestrator.Core.Storage.StepPrerequisite.Deconstruct(out string! StepKey, out FlowOrchestrator.Core.Abstractions.StepStatus Status) -> void
+FlowOrchestrator.Core.Storage.StepPrerequisite.Equals(FlowOrchestrator.Core.Storage.StepPrerequisite? other) -> bool
+FlowOrchestrator.Core.Storage.StepPrerequisite.Status.get -> FlowOrchestrator.Core.Abstractions.StepStatus
+FlowOrchestrator.Core.Storage.StepPrerequisite.Status.init -> void
+FlowOrchestrator.Core.Storage.StepPrerequisite.StepKey.get -> string!
+FlowOrchestrator.Core.Storage.StepPrerequisite.StepKey.init -> void
+FlowOrchestrator.Core.Storage.StepPrerequisite.StepPrerequisite(string! StepKey, FlowOrchestrator.Core.Abstractions.StepStatus Status) -> void
+FlowOrchestrator.Core.Storage.StepSkip
+FlowOrchestrator.Core.Storage.StepSkip.<Clone>$() -> FlowOrchestrator.Core.Storage.StepSkip!
+FlowOrchestrator.Core.Storage.StepSkip.Deconstruct(out System.Guid RunId, out string! StepKey, out string! StepType, out string? Reason) -> void
+FlowOrchestrator.Core.Storage.StepSkip.Equals(FlowOrchestrator.Core.Storage.StepSkip? other) -> bool
+FlowOrchestrator.Core.Storage.StepSkip.EvaluationTraceJson.get -> string?
+FlowOrchestrator.Core.Storage.StepSkip.EvaluationTraceJson.init -> void
+FlowOrchestrator.Core.Storage.StepSkip.Reason.get -> string?
+FlowOrchestrator.Core.Storage.StepSkip.Reason.init -> void
+FlowOrchestrator.Core.Storage.StepSkip.RuledOutBy.get -> FlowOrchestrator.Core.Storage.StepPrerequisite?
+FlowOrchestrator.Core.Storage.StepSkip.RuledOutBy.init -> void
+FlowOrchestrator.Core.Storage.StepSkip.RunId.get -> System.Guid
+FlowOrchestrator.Core.Storage.StepSkip.RunId.init -> void
+FlowOrchestrator.Core.Storage.StepSkip.StepKey.get -> string!
+FlowOrchestrator.Core.Storage.StepSkip.StepKey.init -> void
+FlowOrchestrator.Core.Storage.StepSkip.StepSkip(System.Guid RunId, string! StepKey, string! StepType, string? Reason) -> void
+FlowOrchestrator.Core.Storage.StepSkip.StepType.get -> string!
+FlowOrchestrator.Core.Storage.StepSkip.StepType.init -> void
+FlowOrchestrator.Core.Storage.StepSkip.TakesOverAbandonedClaim.get -> bool
+FlowOrchestrator.Core.Storage.StepSkip.TakesOverAbandonedClaim.init -> void
+override FlowOrchestrator.Core.Storage.RunCompletion.Equals(object? obj) -> bool
+override FlowOrchestrator.Core.Storage.RunCompletion.GetHashCode() -> int
+override FlowOrchestrator.Core.Storage.RunCompletion.ToString() -> string!
+override FlowOrchestrator.Core.Storage.RunStepTally.GetHashCode() -> int
+override FlowOrchestrator.Core.Storage.StepPrerequisite.Equals(object? obj) -> bool
+override FlowOrchestrator.Core.Storage.StepPrerequisite.GetHashCode() -> int
+override FlowOrchestrator.Core.Storage.StepPrerequisite.ToString() -> string!
+override FlowOrchestrator.Core.Storage.StepSkip.Equals(object? obj) -> bool
+override FlowOrchestrator.Core.Storage.StepSkip.GetHashCode() -> int
+override FlowOrchestrator.Core.Storage.StepSkip.ToString() -> string!
+static FlowOrchestrator.Core.Storage.RunCompletion.operator !=(FlowOrchestrator.Core.Storage.RunCompletion? left, FlowOrchestrator.Core.Storage.RunCompletion? right) -> bool
+static FlowOrchestrator.Core.Storage.RunCompletion.operator ==(FlowOrchestrator.Core.Storage.RunCompletion? left, FlowOrchestrator.Core.Storage.RunCompletion? right) -> bool
+static FlowOrchestrator.Core.Storage.RunStepTally.Of(System.Collections.Generic.IEnumerable<FlowOrchestrator.Core.Abstractions.StepStatus>! statuses) -> FlowOrchestrator.Core.Storage.RunStepTally
+static FlowOrchestrator.Core.Storage.RunStepTally.operator !=(FlowOrchestrator.Core.Storage.RunStepTally left, FlowOrchestrator.Core.Storage.RunStepTally right) -> bool
+static FlowOrchestrator.Core.Storage.RunStepTally.operator ==(FlowOrchestrator.Core.Storage.RunStepTally left, FlowOrchestrator.Core.Storage.RunStepTally right) -> bool
+static FlowOrchestrator.Core.Storage.StepPrerequisite.operator !=(FlowOrchestrator.Core.Storage.StepPrerequisite? left, FlowOrchestrator.Core.Storage.StepPrerequisite? right) -> bool
+static FlowOrchestrator.Core.Storage.StepPrerequisite.operator ==(FlowOrchestrator.Core.Storage.StepPrerequisite? left, FlowOrchestrator.Core.Storage.StepPrerequisite? right) -> bool
+static FlowOrchestrator.Core.Storage.StepSkip.operator !=(FlowOrchestrator.Core.Storage.StepSkip? left, FlowOrchestrator.Core.Storage.StepSkip? right) -> bool
+static FlowOrchestrator.Core.Storage.StepSkip.operator ==(FlowOrchestrator.Core.Storage.StepSkip? left, FlowOrchestrator.Core.Storage.StepSkip? right) -> bool
+~override FlowOrchestrator.Core.Storage.RunStepTally.Equals(object obj) -> bool
+~override FlowOrchestrator.Core.Storage.RunStepTally.ToString() -> string

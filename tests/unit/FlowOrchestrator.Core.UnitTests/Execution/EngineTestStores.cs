@@ -18,7 +18,7 @@ namespace FlowOrchestrator.Core.Tests.Execution;
 internal static class EngineTestStores
 {
     /// <summary>
-    /// Creates a runtime-store substitute that grants every claim, reports no claimed keys, no run
+    /// Creates a runtime-store substitute that grants every claim and skip, reports no claimed keys, no run
     /// status, and the supplied step statuses (empty when <paramref name="statuses"/> is
     /// <see langword="null"/>).
     /// </summary>
@@ -29,6 +29,8 @@ internal static class EngineTestStores
     {
         var store = Substitute.For<IFlowRunRuntimeStore>();
         store.TryClaimStepAsync(Arg.Any<Guid>(), Arg.Any<string>())
+            .Returns(Task.FromResult(true));
+        store.TryRecordSkippedStepAsync(Arg.Any<StepSkip>())
             .Returns(Task.FromResult(true));
         store.GetClaimedStepKeysAsync(Arg.Any<Guid>())
             .Returns(Task.FromResult<IReadOnlyCollection<string>>(Array.Empty<string>()));

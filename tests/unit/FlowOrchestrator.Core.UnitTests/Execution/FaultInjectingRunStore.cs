@@ -52,6 +52,8 @@ internal sealed class FaultInjectingRunStore(IFlowRunStore inner) : IFlowRunStor
 
     public Task<bool> CompleteRunIfActiveAsync(Guid runId, string status) => inner.CompleteRunIfActiveAsync(runId, status);
 
+    public Task<bool> TryCompleteRunAsync(RunCompletion completion) => inner.TryCompleteRunAsync(completion);
+
     public Task<IReadOnlyList<FlowRunRecord>> GetRunsAsync(Guid? flowId = null, int skip = 0, int take = 50)
         => inner.GetRunsAsync(flowId, skip, take);
 

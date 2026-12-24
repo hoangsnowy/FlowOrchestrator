@@ -20,7 +20,7 @@ namespace FlowOrchestrator.Core.Tests.Execution;
 /// A step of a loop runs a second time: its worker died, an operator retried it, or its message came back. The loop keeps its
 /// limit, goes on while other iterations wait, and what the first attempt left half done is finished.
 /// </summary>
-public sealed class RepeatedAttemptInsideALoopTests
+public sealed partial class RepeatedAttemptInsideALoopTests
 {
     private static readonly Guid FlowId = new("5f0e0000-0000-4000-8099-0000000000bf");
 
@@ -542,7 +542,7 @@ public sealed class RepeatedAttemptInsideALoopTests
         var runId = await rig.TriggerAsync();
         rig.BeforeCall = (method, args) =>
         {
-            if (method == nameof(IFlowRunRuntimeStore.RecordSkippedStepAsync) && "k".Equals(args[1]))
+            if (args is [StepSkip { StepKey: "k" }])
             {
                 rig.BeforeCall = null;
                 throw new TimeoutException("The store is failing over.");
@@ -562,7 +562,7 @@ public sealed class RepeatedAttemptInsideALoopTests
             {
                 rig.BeforeCall = async (inner, innerArgs) =>
                 {
-                    if (inner == nameof(IFlowRunRuntimeStore.RecordSkippedStepAsync) && "k".Equals(innerArgs[1]))
+                    if (innerArgs is [StepSkip { StepKey: "k" }])
                     {
                         // The operator's thread goes on here.
                         rig.BeforeCall = null;
@@ -649,10 +649,10 @@ public sealed class RepeatedAttemptInsideALoopTests
         rig.Current = old;
         rig.BeforeCall = async (method, args) =>
         {
-            if (method == nameof(IFlowRunRuntimeStore.RecordSkippedStepAsync))
+            if (args is [StepSkip skip])
             {
                 rig.BeforeCall = null;
-                Assert.Equal("each.0.d", args[1]);
+                Assert.Equal("each.0.d", skip.StepKey);
                 Assert.True(await rig.Store.TryRecordDispatchAsync(runId, "each.0.d"));
                 rig.Queue.Add(new StepInstance("each.0.d", "Work") { RunId = runId });
                 throw new TimeoutException("The store is failing over.");
@@ -691,46 +691,39 @@ public sealed class RepeatedAttemptInsideALoopTests
     }
 
     /// <summary>
-    /// The older version runs d on its own and has sent it; the newer one skips it after a's failure and cannot record that, so it sends
-    /// the step again. A replica of this package takes the inputs from its own manifest. One of 2.0.2 takes those of the message.
+    /// The older version has sent d, whose message is gone by now; in the newer one a's failure rules d out, and that cannot be
+    /// recorded. 2.0.3 sent d once more here, and it ran if that message arrived before the one of a came back.
     /// </summary>
     [Fact]
-    public async Task SkipCannotBeRecorded_TheMessageSentAgain_CarriesInputsForA202Replica()
+    public async Task SkipCannotBeRecorded_TheStepIsNotSentAgain_AndIsSkippedWhenTheMessageComesBack()
     {
         // Arrange
         var rig = new Rig { Outcome = static (key, _) => key == "a" ? StepStatus.Failed : StepStatus.Succeeded };
-        static StepMetadata To(string to, params string[] after)
-        {
-            var step = Work(after);
-            step.Inputs["to"] = to;
-            return step;
-        }
-
-        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["a"] = Work(), ["d"] = To("older") }));
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["a"] = Work(), ["d"] = Work() }));
         var runId = await rig.TriggerAsync();
-        var older = rig.Current;
-        await rig.DeployAsync(Flow(FlowId, "2", new StepCollection { ["a"] = Work(), ["d"] = To("newer", "a") }));
-        rig.BeforeCall = async (method, _) =>
+        await rig.DeployAsync(Flow(FlowId, "2", new StepCollection { ["a"] = Work(), ["d"] = Work("a") }));
+        Assert.Equal(1, rig.Queue.RemoveAll(step => step.Key == "d"));
+        rig.BeforeCall = (_, args) =>
         {
-            if (method == nameof(IFlowRunRuntimeStore.RecordSkippedStepAsync))
+            if (args is [StepSkip])
             {
-                // d's own message arrives and ends at the claim.
                 rig.BeforeCall = null;
-                await rig.RunAsync("d");
                 throw new TimeoutException("The store is failing over.");
             }
+
+            return Task.CompletedTask;
         };
         await rig.RunAsync("a");
+        var queued = rig.Keys;
 
         // Act
-        var message = Assert.Single(rig.Queue, step => step.Key == "d");
-        rig.Current = older;
-        await rig.RunAsync("d");
+        await rig.RunAsync("a");
 
         // Assert
-        Assert.Equal("newer", Assert.Single(message.Inputs).Value);
-        Assert.Equal("older", Assert.Single(rig.Inputs["d"]).Value);
-        Assert.Equal(StepStatus.Succeeded, (await rig.Store.GetStepStatusesAsync(runId))["d"]);
+        Assert.Equal(["a"], queued);
+        Assert.Equal("a=Failed d=Skipped", Rows(await rig.Store.GetStepStatusesAsync(runId)));
+        Assert.Equal("Failed", await rig.Store.GetRunStatusAsync(runId));
+        Assert.DoesNotContain("d", rig.Executed);
     }
 
     private static string Rows(IReadOnlyDictionary<string, StepStatus> rows) => string.Join(" ", rows.OrderBy(s => s.Key, StringComparer.Ordinal).Select(s => $"{s.Key}={s.Value}"));
@@ -784,6 +777,9 @@ public sealed class RepeatedAttemptInsideALoopTests
         /// <summary>Whether a call to the store is left out.</summary>
         public Func<string, object?[], bool>? Swallow { get; set; }
 
+        /// <summary>The run triggered last.</summary>
+        public Guid LastRunId { get; private set; }
+
         /// <summary>Calls to the store, and status rows read.</summary>
         public long Cost { get; set; }
 
@@ -803,7 +799,7 @@ public sealed class RepeatedAttemptInsideALoopTests
 
         public async Task<Guid> TriggerAsync()
         {
-            var runId = Guid.NewGuid();
+            var runId = LastRunId = Guid.NewGuid();
             await _engine.TriggerAsync(new TriggerContext { RunId = runId, Flow = _flow, Trigger = new Trigger("manual", "Manual", null) });
             return runId;
         }

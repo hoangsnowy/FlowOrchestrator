@@ -1057,8 +1057,8 @@ public static class DashboardServiceCollectionExtensions
 
                 if (!hasActiveSteps)
                 {
-                    await store.CompleteRunAsync(runId, "Cancelled");
-                    closedImmediately = true;
+                    // Refused when a step has started since, or the run is over: then the engine acts on the cancel.
+                    closedImmediately = await store.TryCompleteRunAsync(new RunCompletion(runId, "Cancelled") { IgnoresUnstartedSteps = true });
                 }
             }
 

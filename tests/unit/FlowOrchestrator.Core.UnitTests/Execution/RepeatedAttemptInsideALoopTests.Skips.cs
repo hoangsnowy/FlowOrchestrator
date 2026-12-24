@@ -1,0 +1,441 @@
+using FlowOrchestrator.Core.Abstractions;
+using FlowOrchestrator.Core.Execution;
+using FlowOrchestrator.Core.Storage;
+using static FlowOrchestrator.Core.Tests.Execution.ManifestDeployHarness;
+
+namespace FlowOrchestrator.Core.Tests.Execution;
+
+/// <content>
+/// What becomes of a run when a skip cannot be recorded, or when an operator's retry, a poll or a replica of another version comes
+/// between a decision and its write. Most of these are the interleavings in which earlier designs went wrong.
+/// </content>
+public sealed partial class RepeatedAttemptInsideALoopTests
+{
+    private static StepMetadata After(string of, params StepStatus[] accepted)
+        => new() { Type = "Work", RunAfter = new RunAfterCollection { [of] = accepted } };
+
+    /// <summary>Runs <paramref name="action"/> once, before the first store call that <paramref name="match"/> accepts.</summary>
+    private static void Before(Rig rig, Func<string, object?[], bool> match, Func<Task> action)
+        => rig.BeforeCall = async (method, args) =>
+        {
+            if (match(method, args))
+            {
+                rig.BeforeCall = null;
+                await action();
+            }
+        };
+
+    private static Task FailAsync() => throw new TimeoutException("The store is failing over.");
+
+    /// <summary>The next attempt to record <paramref name="stepKey"/> Skipped fails.</summary>
+    private static void RejectSkip(Rig rig, string stepKey) => Before(rig, (_, args) => args is [StepSkip skip] && skip.StepKey == stepKey, FailAsync);
+
+    /// <summary>Delivers everything that is queued, the oldest message first, with the sweeps of a host in between.</summary>
+    private static async Task SettleAsync(Rig rig)
+    {
+        for (var round = 0; round < 3; round++)
+        {
+            for (var i = 0; i < 200 && rig.Queue.Count > 0; i++)
+            {
+                await rig.RunAsync(rig.Queue[0].Key);
+            }
+
+            await rig.SweepAsync();
+        }
+
+        Assert.Empty(rig.Queue);
+    }
+
+    /// <summary>
+    /// One version, w then x then j. w fails: x is skipped, and that j is skipped cannot be recorded. The operator retries w, which
+    /// succeeds. When the sweep's message of j arrives, x is due and not sent yet: w's continuation failed and its message comes back later,
+    /// or w ends and sends x while the engine looks at the steps before j, from j upwards.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SkipFailed_StepBeforeIsDueButNotSentYet_TheStepDoesNotOvertakeIt(bool continuationFails)
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, n) => key == "w" && n == 1 ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["w"] = Work(), ["x"] = Work("w"), ["j"] = Work("x") }));
+        await rig.TriggerAsync();
+        RejectSkip(rig, "j");
+        await rig.RunAsync("w");
+        Assert.Equal("w=Failed x=Skipped", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+        rig.Queue.Clear();
+        await rig.RetryAsync(rig.LastRunId, "w");
+        if (continuationFails)
+        {
+            Before(rig, static (method, args) => method == nameof(IFlowRunStore.TryRecordDispatchAsync) && "x".Equals(args[1]), FailAsync);
+            await rig.RunAsync("w");
+            await rig.SweepAsync();
+        }
+        else
+        {
+            await rig.SweepAsync();
+            Before(rig, static (method, args) => method == nameof(IFlowRunRuntimeStore.GetStepStatusesAsync) && args.Length > 1 && args[1] is IReadOnlyCollection<string> keys && keys.SequenceEqual(["w"]), () => rig.RunAsync("w"));
+        }
+
+        // Act
+        if (rig.Keys.Contains("j"))
+        {
+            await rig.RunAsync("j");
+        }
+
+        rig.BeforeCall = null;
+        await SettleAsync(rig);
+
+        // Assert
+        Assert.Equal(["w", "w", "x", "j"], rig.Executed);
+    }
+
+    /// <summary>
+    /// As above, but the retried w fails again, and this time the skip of x cannot be recorded. The sweep's message of j arrives before that
+    /// of x: nothing before j is under way, although x is about to be skipped, and j with it.
+    /// </summary>
+    [Fact]
+    public async Task SkipFailed_StepBeforeIsToBeSkippedButHasNoRowYet_TheStepDoesNotRun()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, _) => key == "w" ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["w"] = Work(), ["x"] = Work("w"), ["j"] = Work("x") }));
+        await rig.TriggerAsync();
+        RejectSkip(rig, "j");
+        await rig.RunAsync("w");
+        rig.Queue.Clear();
+        await rig.RetryAsync(rig.LastRunId, "w");
+        RejectSkip(rig, "x");
+        await rig.RunAsync("w");
+        await rig.SweepAsync();
+
+        // Act
+        if (rig.Keys.Contains("j"))
+        {
+            await rig.RunAsync("j");
+        }
+
+        await SettleAsync(rig);
+
+        // Assert
+        Assert.Equal(["w", "w"], rig.Executed);
+        Assert.Equal("j=Skipped w=Failed x=Skipped", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+    }
+
+    /// <summary>
+    /// Rolling deploy; the newer version lets d run after a failure of a too, and has sent it. d's first start write fails, or not. The
+    /// message then goes to a replica of the older version, whose manifest does not accept a's failure.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StepSentByTheNewerVersion_ItsStartFailedOnce_TheOlderReplicaStillRunsIt(bool startFailsOnce)
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, _) => key == "a" ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["a"] = Work(), ["d"] = Work("a") }));
+        var older = rig.Current;
+        await rig.DeployAsync(Flow(FlowId, "2", new StepCollection { ["a"] = Work(), ["d"] = After("a", StepStatus.Succeeded, StepStatus.Failed) }));
+        await rig.TriggerAsync();
+        await rig.RunAsync("a");
+        Assert.Equal(["d"], rig.Keys);
+        if (startFailsOnce)
+        {
+            Before(rig, static (method, args) => method == nameof(IFlowRunStore.RecordStepStartAsync) && "d".Equals(args[1]), FailAsync);
+            await rig.RunAsync("d");
+            Assert.Equal(["d"], rig.Keys);
+        }
+
+        // Act
+        rig.Current = older;
+        await rig.RunAsync("d");
+
+        // Assert
+        Assert.Equal("a=Failed d=Succeeded", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+    }
+
+    /// <summary>
+    /// Nothing fails but steps. k was skipped because s and q failed. A deploy makes k independent of q, and the operator retries s on the
+    /// new version, which sends k. A replica of the older version is still there and gets the message.
+    /// </summary>
+    [Fact]
+    public async Task SkippedStepIsResetByARetry_AndSentByTheNewerVersion_TheOlderReplicaStillRunsIt()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, n) => key == "q" || (key == "s" && n == 1) ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["s"] = Work(), ["q"] = Work(), ["k"] = Work("s", "q") }));
+        await rig.TriggerAsync();
+        await rig.RunAsync("s");
+        await rig.RunAsync("q");
+        Assert.Equal("k=Skipped q=Failed s=Failed", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+        var older = rig.Current;
+        await rig.DeployAsync(Flow(FlowId, "2", new StepCollection { ["s"] = Work(), ["q"] = Work(), ["k"] = Work("s") }));
+        await rig.RetryAsync(rig.LastRunId, "s");
+        await rig.RunAsync("s");
+        Assert.Equal(["k"], rig.Keys);
+
+        // Act
+        rig.Current = older;
+        await rig.RunAsync("k");
+
+        // Assert
+        Assert.Equal("k=Succeeded q=Failed s=Succeeded", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+    }
+
+    /// <summary>
+    /// Rolling deploy from 2.0.2. A replica of this version cannot record that k is skipped, and a's message is late. The sweep (2.0.2 has
+    /// the same one) sends k, which nobody had sent before. A 2.0.2 replica gets it: it takes the lease and executes the step.
+    /// </summary>
+    [Fact]
+    public async Task SkipFailed_BlockedStepIsNotSentToA202Replica()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, _) => key == "a" ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["a"] = Work(), ["k"] = Work("a") }));
+        await rig.TriggerAsync();
+        RejectSkip(rig, "k");
+        await rig.RunAsync("a");
+
+        // Act
+        await rig.SweepAsync();
+
+        // Assert - as RunStepAsync of v2.0.2 decides, see the lines after TryAcquireStepLeaseAsync there.
+        var executedBy202 = rig.Keys.Contains("k") && await rig.Store.TryAcquireStepLeaseAsync(rig.LastRunId, "k", "2.0.2", TimeSpan.FromMinutes(1)) is not null;
+        Assert.False(executedBy202, "2.0.2 executes k although a failed.");
+    }
+
+    /// <summary>
+    /// One version, k after a and b. a failed, the skip of k could not be recorded, and its lease has expired: the sweep's message is queued.
+    /// b ends and takes the lease over; a's message, which found the lease live a moment ago, records the skip; b finds the row and lets go of
+    /// the claim. Then the sweep's message arrives.
+    /// </summary>
+    [Fact]
+    public async Task SkipFailed_SkipRecordedByTheRepeatedMessage_WhileAnotherContinuationTakesTheLeaseOver_TheStepDoesNotRun()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, _) => key == "a" ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["a"] = Work(), ["b"] = Work(), ["k"] = Work("a", "b") }));
+        await rig.TriggerAsync();
+        RejectSkip(rig, "k");
+        await rig.RunAsync("a");
+        await rig.SweepAsync();
+
+        // The first keyed read of k alone is b's look at the row after it has taken the lease over. a's message then finds the claim taken.
+        Before(rig, static (method, args) => method == nameof(IFlowRunRuntimeStore.GetStepStatusesAsync) && args.Length > 1 && args[1] is IReadOnlyCollection<string> keys && keys.SequenceEqual(["k"]), () => rig.RunAsync("a"));
+        await rig.RunAsync("b");
+        rig.BeforeCall = null;
+        Assert.Equal("a=Failed b=Succeeded k=Skipped", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+
+        // Act
+        await SettleAsync(rig);
+
+        // Assert
+        Assert.DoesNotContain("k", rig.Executed);
+    }
+
+    /// <summary>
+    /// One version, no failed skip. s failed and its error branch j is queued; the first attempt to start j fails, which releases its claim and
+    /// its ledger row. The operator retries s. j's message comes back and takes the claim; before j's start is recorded, s succeeds, and what
+    /// follows from that is delivered twice. b keeps the run open meanwhile.
+    /// </summary>
+    [Fact]
+    public async Task StepClaimedAgainAfterAFailedStart_IsNotTakenForLeftBehind()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, n) => key == "s" && n == 1 ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["b"] = Work(), ["s"] = Work(), ["j"] = After("s", StepStatus.Failed) }));
+        await rig.TriggerAsync();
+        await rig.RunAsync("s");
+        Before(rig, static (method, args) => method == nameof(IFlowRunStore.RecordStepStartAsync) && "j".Equals(args[1]), FailAsync);
+        await rig.RunAsync("j");
+        await rig.RetryAsync(rig.LastRunId, "s");
+        Assert.Equal(["b", "j", "s"], rig.Keys.Order());
+        string? rowBeforeStart = null;
+        Before(rig, static (method, args) => method == nameof(IFlowRunStore.RecordStepStartAsync) && "j".Equals(args[1]), async () =>
+        {
+            RejectSkip(rig, "j");
+            await rig.RunAsync("s");
+            await rig.RunAsync("s");
+            rowBeforeStart = Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId));
+        });
+
+        // Act
+        await rig.RunAsync("j");
+        await SettleAsync(rig);
+
+        // Assert
+        Assert.Equal("s=Succeeded", rowBeforeStart);
+        Assert.Equal("b=Succeeded j=Succeeded s=Succeeded", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+        Assert.Equal("Succeeded", await rig.Store.GetRunStatusAsync(rig.LastRunId));
+    }
+
+    /// <summary>
+    /// Leases off, two versions. The older one has sent d; the newer one skips it and cannot record that, and d's message ends at the claim. a's
+    /// message comes back to the older replica, for which d does not depend on a.
+    /// </summary>
+    [Fact]
+    public async Task LeasesOff_StepSentByTheOlderVersion_SkipFails_TheRunStillEnds()
+    {
+        // Arrange
+        var rig = new Rig(leases: false) { Outcome = static (key, _) => key == "a" ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["a"] = Work(), ["d"] = Work() }));
+        await rig.TriggerAsync();
+        var older = rig.Current;
+        await rig.DeployAsync(Flow(FlowId, "2", new StepCollection { ["a"] = Work(), ["d"] = Work("a") }));
+        RejectSkip(rig, "d");
+        await rig.RunAsync("a");
+
+        // Act
+        rig.Current = older;
+        await SettleAsync(rig);
+
+        // Assert
+        Assert.True(await rig.Store.GetRunStatusAsync(rig.LastRunId) != "Running", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+    }
+
+    /// <summary>
+    /// The newer version cannot record that its new step k is skipped, and is then not there for a while (a canary that is paused). The older
+    /// replicas do not know k and hand it back each time, while the sweep goes on.
+    /// </summary>
+    [Fact]
+    public async Task SkipFailed_OnlyReplicasWithoutTheStep_ItsMessagesDoNotAddUp()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, _) => key == "a" ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["a"] = Work(), ["b"] = Work() }));
+        var older = rig.Current;
+        await rig.DeployAsync(Flow(FlowId, "2", new StepCollection { ["a"] = Work(), ["b"] = Work(), ["k"] = Work("a") }));
+        await rig.TriggerAsync();
+        RejectSkip(rig, "k");
+        await rig.RunAsync("a");
+        rig.Current = older;
+
+        // Act
+        var perRound = new List<int>();
+        for (var round = 0; round < 8; round++)
+        {
+            foreach (var key in rig.Keys.Where(key => key != "b").ToList())
+            {
+                await rig.RunAsync(key);
+            }
+
+            await rig.SweepAsync();
+            perRound.Add(rig.Keys.Count(key => key == "k"));
+        }
+
+        // Assert
+        Assert.True(perRound.Max() <= 2, $"messages of k after each round: {string.Join(",", perRound)}");
+    }
+
+    /// <summary>
+    /// j cleans up unless x failed. x failed, so j is to be skipped. Before that is written, the operator retries x, which then succeeds.
+    /// </summary>
+    [Fact]
+    public async Task RetryBetweenTheDecisionAndTheSkip_TheStepIsNotLeftSkipped()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, n) => key == "x" && n == 1 ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["x"] = Work(), ["j"] = Work("x") }));
+        await rig.TriggerAsync();
+        Before(rig, static (_, args) => args is [StepSkip { StepKey: "j" }], () => rig.RetryAsync(rig.LastRunId, "x"));
+
+        // Act
+        await rig.RunAsync("x");
+        await SettleAsync(rig);
+
+        // Assert
+        Assert.Equal("j=Succeeded x=Succeeded", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+        Assert.Equal("Succeeded", await rig.Store.GetRunStatusAsync(rig.LastRunId));
+    }
+
+    /// <summary>
+    /// The only step failed, and its worker is about to complete the run. The operator retries the step first, and it succeeds before or
+    /// after the worker goes on.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RetryBetweenTheDecisionAndTheEndOfTheRun_TheRunEndsAsItsStepsDid(bool retriedStepEndsFirst)
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, n) => key == "x" && n == 1 ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["x"] = Work(), ["y"] = Work("x") }));
+        await rig.TriggerAsync();
+        Before(rig, static (_, args) => args is [RunCompletion], async () =>
+        {
+            await rig.RetryAsync(rig.LastRunId, "x");
+            if (retriedStepEndsFirst)
+            {
+                await rig.RunAsync("x");
+            }
+        });
+
+        // Act
+        await rig.RunAsync("x");
+        var statusInBetween = await rig.Store.GetRunStatusAsync(rig.LastRunId);
+        await SettleAsync(rig);
+
+        // Assert
+        Assert.Equal("Running", statusInBetween);
+        Assert.Equal("x=Succeeded y=Succeeded", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+        Assert.Equal("Succeeded", await rig.Store.GetRunStatusAsync(rig.LastRunId));
+    }
+
+    /// <summary>
+    /// Two versions side by side; the older one runs d, which polls, the newer one skips it. The newer one has read that d has no row.
+    /// Before it records the skip, the older one handles d's first message, and d waits for its next poll with its claim released.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StepStartsToPollBetweenTheDecisionAndTheSkip_ItIsNotSkipped(bool leases)
+    {
+        // Arrange
+        var rig = new Rig(leases) { Outcome = static (key, n) => key == "a" ? StepStatus.Failed : n == 1 ? StepStatus.Pending : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["a"] = Work(), ["d"] = Work() }));
+        await rig.TriggerAsync();
+        var older = rig.Current;
+        await rig.DeployAsync(Flow(FlowId, "2", new StepCollection { ["a"] = Work(), ["d"] = Work("a") }));
+        var newer = rig.Current;
+        Before(rig, static (_, args) => args is [StepSkip { StepKey: "d" }], async () =>
+        {
+            rig.Current = older;
+            await rig.RunAsync("d");
+            rig.Current = newer;
+        });
+
+        // Act
+        await rig.RunAsync("a");
+        await SettleAsync(rig);
+
+        // Assert
+        Assert.Equal("a=Failed d=Succeeded", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+        Assert.NotEqual("Running", await rig.Store.GetRunStatusAsync(rig.LastRunId));
+    }
+
+    /// <summary>
+    /// A replica of 2.0 claimed k to skip it and went away before it recorded that. The message of a comes back to a replica of this
+    /// version, which takes the claim over.
+    /// </summary>
+    [Fact]
+    public async Task ClaimThatAnOlderReplicaLeftBehind_IsTakenOver_WhenTheMessageComesBack()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, _) => key == "a" ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["a"] = Work(), ["k"] = Work("a") }));
+        await rig.TriggerAsync();
+        Before(rig, static (_, args) => args is [StepSkip], async () =>
+        {
+            Assert.True(await rig.Store.TryClaimStepAsync(rig.LastRunId, "k"));
+            await FailAsync();
+        });
+        await rig.RunAsync("a");
+
+        // Act
+        await rig.RunAsync("a");
+
+        // Assert
+        Assert.Equal("a=Failed k=Skipped", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+        Assert.Equal("Failed", await rig.Store.GetRunStatusAsync(rig.LastRunId));
+    }
+}

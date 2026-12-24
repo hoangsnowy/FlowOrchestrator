@@ -280,6 +280,51 @@ internal sealed class InMemoryFlowRunStore :
         }
     }
 
+    /// <summary>
+    /// The lock that serialises completing a run with the writes that reopen or skip its steps: the run's record, or one object
+    /// for all runs that have none.
+    /// </summary>
+    /// <remarks>Taken before a step's record and before <c>_leaseGate</c>, never after them.</remarks>
+    private object RunGate(Guid runId) => _runs.TryGetValue(runId, out var run) ? run : _gateOfUnknownRuns;
+
+    private readonly object _gateOfUnknownRuns = new();
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// O(steps in the run), once per completed run. A step's start and end are not serialised with this: a step that has started has
+    /// a ledger row, so it reads either as not started or as open, and both refuse.
+    /// </remarks>
+    public Task<bool> TryCompleteRunAsync(RunCompletion completion)
+    {
+        var runId = completion.RunId;
+        lock (RunGate(runId))
+        {
+            if (!_runs.TryGetValue(runId, out var run)
+                || !string.Equals(run.Status, "Running", StringComparison.Ordinal)
+                || HasUnfinishedStep(_dispatchesByRun, runId, completion.IgnoresUnstartedSteps)
+                || HasUnfinishedStep(_claimsByRun, runId, completion.IgnoresUnstartedSteps)
+                || HasUnfinishedStep(_stepKeysByRun, runId, ignoreUnstarted: true)
+                || (completion.DecidedOn is { } decidedOn && decidedOn != Tally(runId)))
+            {
+                return FalseTask;
+            }
+
+            run.Status = completion.Status;
+            run.CompletedAt = DateTimeOffset.UtcNow;
+            return TrueTask;
+        }
+    }
+
+    /// <summary>Whether one of the run's keys in <paramref name="index"/> has an open row, or none at all.</summary>
+    private bool HasUnfinishedStep(ConcurrentDictionary<Guid, ConcurrentDictionary<string, byte>> index, Guid runId, bool ignoreUnstarted)
+        => index.TryGetValue(runId, out var keys)
+            && keys.Any(key => _steps.TryGetValue((runId, key.Key), out var step) ? IsOpenStatus(step.Status) : !ignoreUnstarted);
+
+    private RunStepTally Tally(Guid runId)
+        => _stepKeysByRun.TryGetValue(runId, out var keys)
+            ? RunStepTally.Of(keys.Select(key => _steps.GetValueOrDefault((runId, key.Key))).Where(step => step is not null).Select(step => ParseStepStatus(step!.Status)))
+            : default;
+
     public Task<IReadOnlyList<FlowRunRecord>> GetRunsAsync(Guid? flowId = null, int skip = 0, int take = 50)
     {
         IReadOnlyList<FlowRunRecord> result = ApplyRunsFilter(flowId, null, null, null, null, deepSearch: true)
@@ -636,6 +681,14 @@ internal sealed class InMemoryFlowRunStore :
     /// <inheritdoc/>
     public Task<bool> RetryStepAsync(Guid runId, string stepKey)
     {
+        lock (RunGate(runId))
+        {
+            return RetryStep(runId, stepKey);
+        }
+    }
+
+    private Task<bool> RetryStep(Guid runId, string stepKey)
+    {
         if (!_steps.TryGetValue((runId, stepKey), out var step))
         {
             return FalseTask;
@@ -696,6 +749,16 @@ internal sealed class InMemoryFlowRunStore :
             return Task.CompletedTask;
         }
 
+        lock (RunGate(runId))
+        {
+            ResetCascadeSkippedDependents(runId, stepKeys);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private void ResetCascadeSkippedDependents(Guid runId, IReadOnlyCollection<string> stepKeys)
+    {
         var reset = false;
         foreach (var stepKey in stepKeys)
         {
@@ -744,8 +807,6 @@ internal sealed class InMemoryFlowRunStore :
             // After the rows are gone, never before: see InvalidateLoopProgress.
             InvalidateLoopProgress(runId);
         }
-
-        return Task.CompletedTask;
     }
 
     /// <summary>
@@ -1377,6 +1438,86 @@ internal sealed class InMemoryFlowRunStore :
             && _stepAttempts.TryGetValue((runId, stepKey, latestAttemptNum), out var latestAttempt))
         {
             latestAttempt.EvaluationTraceJson = evaluationTraceJson;
+        }
+    }
+
+    /// <inheritdoc/>
+    public Task<bool> TryRecordSkippedStepAsync(StepSkip skip)
+    {
+        var key = (skip.RunId, skip.StepKey);
+        lock (RunGate(skip.RunId))
+        {
+            if (_steps.ContainsKey(key)
+                || (skip.RuledOutBy is { } prerequisite
+                    && !(_steps.TryGetValue((skip.RunId, prerequisite.StepKey), out var row)
+                        && string.Equals(row.Status, prerequisite.Status.ToString(), StringComparison.Ordinal)))
+                || !TryClaimForSkip(key, skip.TakesOverAbandonedClaim))
+            {
+                return FalseTask;
+            }
+
+            // Born Skipped, so that no reader sees it Running.
+            var now = DateTimeOffset.UtcNow;
+            var attempt = _stepAttemptCounters.AddOrUpdate(key, 1, static (_, current) => current + 1);
+            var trace = string.IsNullOrEmpty(skip.EvaluationTraceJson) ? null : skip.EvaluationTraceJson;
+            _stepAttempts[(skip.RunId, skip.StepKey, attempt)] = new FlowStepAttemptRecord
+            {
+                RunId = skip.RunId,
+                StepKey = skip.StepKey,
+                Attempt = attempt,
+                StepType = skip.StepType,
+                Status = StepStatus.Skipped.ToString(),
+                ErrorMessage = skip.Reason,
+                EvaluationTraceJson = trace,
+                StartedAt = now,
+                CompletedAt = now
+            };
+            _steps[key] = new FlowStepRecord
+            {
+                RunId = skip.RunId,
+                StepKey = skip.StepKey,
+                StepType = skip.StepType,
+                Status = StepStatus.Skipped.ToString(),
+                ErrorMessage = skip.Reason,
+                EvaluationTraceJson = trace,
+                StartedAt = now,
+                CompletedAt = now,
+                AttemptCount = attempt
+            };
+            _stepKeysByRun.GetOrAdd(skip.RunId, _newRunStringSet).TryAdd(skip.StepKey, 0);
+            return TrueTask;
+        }
+    }
+
+    /// <summary>Claims a step without a row for its skip; with <paramref name="takeOver"/> also one whose claim is left behind.</summary>
+    private bool TryClaimForSkip((Guid RunId, string StepKey) key, bool takeOver)
+    {
+        lock (_leaseGate)
+        {
+            if (_stepClaims.TryAdd(key, Clock.GetUtcNow()))
+            {
+                _claimsByRun.GetOrAdd(key.RunId, _newRunStringSet).TryAdd(key.StepKey, 0);
+                return true;
+            }
+
+            if (!takeOver || _stepDispatches.ContainsKey(key))
+            {
+                return false;
+            }
+
+            if (_leases.TryGetValue(key, out var lease) && lease.ExpiresAt is { } expiresAt)
+            {
+                if (expiresAt >= Clock.GetUtcNow())
+                {
+                    return false;
+                }
+
+                // The worker that held it may only be slow: it must not record an outcome over the skip.
+                lease.Fence++;
+                lease.ExpiresAt = null;
+            }
+
+            return true;
         }
     }
 

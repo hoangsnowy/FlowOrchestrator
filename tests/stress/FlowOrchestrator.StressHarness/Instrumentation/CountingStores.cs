@@ -68,6 +68,14 @@ internal sealed class CountingFlowRunStore(IFlowRunStore inner, StoreCallCounter
     }
 
     /// <inheritdoc/>
+    public async Task<bool> TryCompleteRunAsync(RunCompletion completion)
+    {
+        var t = StoreCallCounter.Begin();
+        try { return await inner.TryCompleteRunAsync(completion).ConfigureAwait(false); }
+        finally { c.End(P + nameof(TryCompleteRunAsync), t); }
+    }
+
+    /// <inheritdoc/>
     public async Task<IReadOnlyList<FlowRunRecord>> GetRunsAsync(Guid? flowId = null, int skip = 0, int take = 50)
     {
         var t = StoreCallCounter.Begin();
@@ -392,6 +400,14 @@ internal sealed class CountingFlowRunRuntimeStore(IFlowRunRuntimeStore inner, St
         var t = StoreCallCounter.Begin();
         try { await inner.RecordSkippedStepAsync(runId, stepKey, stepType, reason, evaluationTraceJson).ConfigureAwait(false); }
         finally { c.End(P + nameof(RecordSkippedStepAsync), t); }
+    }
+
+    /// <inheritdoc/>
+    public async Task<bool> TryRecordSkippedStepAsync(StepSkip skip)
+    {
+        var t = StoreCallCounter.Begin();
+        try { return await inner.TryRecordSkippedStepAsync(skip).ConfigureAwait(false); }
+        finally { c.End(P + nameof(TryRecordSkippedStepAsync), t); }
     }
 
     /// <inheritdoc/>

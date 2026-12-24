@@ -158,7 +158,7 @@ public sealed class RunLineageEndpointTests : IDisposable
         var body = await response.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
         Assert.True(doc.RootElement.GetProperty("closedImmediately").GetBoolean());
-        await _server.FlowRunStore.Received(1).CompleteRunAsync(runId, "Cancelled");
+        await _server.FlowRunStore.Received(1).TryCompleteRunAsync(new RunCompletion(runId, "Cancelled") { IgnoresUnstartedSteps = true });
     }
 
     [Fact]
@@ -182,7 +182,7 @@ public sealed class RunLineageEndpointTests : IDisposable
         Assert.True(doc.RootElement.GetProperty("closedImmediately").GetBoolean());
         Assert.True(doc.RootElement.GetProperty("accepted").GetBoolean(),
             "accepted should be true when we force-close, regardless of RequestCancel result");
-        await _server.FlowRunStore.Received(1).CompleteRunAsync(runId, "Cancelled");
+        await _server.FlowRunStore.Received(1).TryCompleteRunAsync(new RunCompletion(runId, "Cancelled") { IgnoresUnstartedSteps = true });
     }
 
     [Fact]
@@ -206,7 +206,7 @@ public sealed class RunLineageEndpointTests : IDisposable
         var body = await response.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
         Assert.False(doc.RootElement.GetProperty("closedImmediately").GetBoolean());
-        await _server.FlowRunStore.DidNotReceive().CompleteRunAsync(Arg.Any<Guid>(), Arg.Any<string>());
+        await _server.FlowRunStore.DidNotReceive().TryCompleteRunAsync(Arg.Any<RunCompletion>());
     }
 
     [Fact]
@@ -226,6 +226,6 @@ public sealed class RunLineageEndpointTests : IDisposable
         var body = await response.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
         Assert.False(doc.RootElement.GetProperty("closedImmediately").GetBoolean());
-        await _server.FlowRunStore.DidNotReceive().CompleteRunAsync(Arg.Any<Guid>(), Arg.Any<string>());
+        await _server.FlowRunStore.DidNotReceive().TryCompleteRunAsync(Arg.Any<RunCompletion>());
     }
 }

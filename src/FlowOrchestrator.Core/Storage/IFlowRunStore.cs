@@ -112,6 +112,33 @@ public interface IFlowRunStore
     }
 
     /// <summary>
+    /// Completes the run only if it is still <c>Running</c> and nothing about its steps has changed since the caller decided to
+    /// complete it.
+    /// </summary>
+    /// <param name="completion">The run, its terminal status, and what must still hold.</param>
+    /// <returns>
+    /// <see langword="true"/> when this call completed the run; <see langword="false"/> when the run is over already, or a
+    /// condition no longer holds. Whoever changed the steps continues the run and completes it.
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// The conditions: no step is <see cref="StepStatus.Running"/> or <see cref="StepStatus.Pending"/>; the terminal steps add up
+    /// to <see cref="RunCompletion.DecidedOn"/>; and, unless <see cref="RunCompletion.IgnoresUnstartedSteps"/>, no claim and no
+    /// dispatch-ledger row belongs to a step without a status row.
+    /// </para>
+    /// <para>
+    /// The check and the write must be one atomic step that serialises with <see cref="RetryStepAsync"/> of the same run: a retry
+    /// that committed first is seen, and one that comes later reopens the run. The engine reads the steps, decides, and calls this;
+    /// an operator's retry in between used to leave the run completed while the retried step was running.
+    /// </para>
+    /// <para>
+    /// The default implementation checks none of this and calls <see cref="CompleteRunIfActiveAsync"/>, so that existing stores
+    /// keep compiling and behave as before 2.1. Override it.
+    /// </para>
+    /// </remarks>
+    Task<bool> TryCompleteRunAsync(RunCompletion completion) => CompleteRunIfActiveAsync(completion.RunId, completion.Status);
+
+    /// <summary>
     /// Returns a page of run records, optionally filtered by <paramref name="flowId"/>.
     /// Results are ordered by start time descending.
     /// </summary>

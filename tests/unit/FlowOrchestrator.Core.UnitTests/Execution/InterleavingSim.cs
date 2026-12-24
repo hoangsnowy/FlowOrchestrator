@@ -110,9 +110,6 @@ internal sealed class InterleavingSim
     /// <summary>Steps during whose handling a call failed: their handler may run once more per failure.</summary>
     public Dictionary<string, int> Faults { get; } = new(StringComparer.Ordinal);
 
-    /// <summary>The store calls that never fail, for faults a test leaves out on purpose.</summary>
-    public string[] NeverFails { get; init; } = [];
-
     /// <summary>Violations noticed while running.</summary>
     public List<string> Violations { get; } = [];
 
@@ -305,7 +302,7 @@ internal sealed class InterleavingSim
     /// <param name="afterEffect">Whether the call has taken effect.</param>
     internal void MaybeFail(string call, bool afterEffect)
     {
-        if (_faultRate <= 0 || _faultsEnd || NeverFails.Contains(call) || Worker.Value is not { } worker || _random.NextDouble() >= _faultRate / 2)
+        if (_faultRate <= 0 || _faultsEnd || Worker.Value is not { } worker || _random.NextDouble() >= _faultRate / 2)
         {
             return;
         }

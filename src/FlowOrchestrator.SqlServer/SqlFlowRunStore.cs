@@ -280,6 +280,86 @@ internal sealed class SqlFlowRunStore :
         return affected > 0;
     }
 
+    /// <summary>
+    /// Locks the run's row exclusively until the transaction ends. The first statement of every transaction that completes a run
+    /// or reopens its steps, so that these serialise with each other and with <see cref="SkipRunLockSql"/>.
+    /// </summary>
+    /// <remarks>
+    /// A statement of its own, so that under RCSI the statements after it read what the previous holder committed.
+    /// <c>HOLDLOCK</c> on both sides: it takes real locks under RCSI too. A replica of 2.0 locks the row only at the end of its
+    /// retry; the worst case is then a deadlock victim, whose message or request is repeated.
+    /// </remarks>
+    private const string ExclusiveRunLockSql = """
+            DECLARE @RunStatus NVARCHAR(50);
+            SELECT @RunStatus = Status FROM FlowRuns WITH (XLOCK, HOLDLOCK, ROWLOCK) WHERE Id = @RunId;
+
+        """;
+
+    /// <summary>The shared side of <see cref="ExclusiveRunLockSql"/>: skips of one run do not wait for each other.</summary>
+    private const string SkipRunLockSql = """
+            DECLARE @RunStatus NVARCHAR(50);
+            SELECT @RunStatus = Status FROM FlowRuns WITH (HOLDLOCK, ROWLOCK) WHERE Id = @RunId;
+
+        """;
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// One round trip and one transaction, under <see cref="ExclusiveRunLockSql"/>. O(steps in the run) index reads, once per
+    /// completed run. A step's start and end are not serialised with this: a step that has started has a ledger row, so it reads
+    /// either as not started or as open, and both refuse.
+    /// </remarks>
+    public async Task<bool> TryCompleteRunAsync(RunCompletion completion)
+    {
+        await using var conn = new SqlConnection(_connectionString);
+        var completed = await conn.ExecuteScalarAsync<int>(
+            $"""
+            SET XACT_ABORT ON;
+            DECLARE @Completed INT = 0;
+            BEGIN TRANSACTION;
+
+            {ExclusiveRunLockSql}
+            IF @RunStatus = 'Running'
+            BEGIN
+                DECLARE @NowOpen INT, @NowSucceeded INT, @NowFailed INT, @NowSkipped INT;
+                SELECT @NowOpen = COUNT(CASE WHEN Status IN ('Running', 'Pending') THEN 1 END),
+                       @NowSucceeded = COUNT(CASE WHEN Status = 'Succeeded' THEN 1 END),
+                       @NowFailed = COUNT(CASE WHEN Status = 'Failed' THEN 1 END),
+                       @NowSkipped = COUNT(CASE WHEN Status = 'Skipped' THEN 1 END)
+                FROM FlowSteps WHERE RunId = @RunId;
+
+                IF @NowOpen = 0
+                   AND (@Succeeded IS NULL OR (@NowSucceeded = @Succeeded AND @NowFailed = @Failed AND @NowSkipped = @Skipped))
+                   AND (@IgnoreUnstarted = 1 OR (
+                       NOT EXISTS (
+                           SELECT 1 FROM FlowStepDispatches AS d
+                           WHERE d.RunId = @RunId
+                             AND NOT EXISTS (SELECT 1 FROM FlowSteps AS s WHERE s.RunId = d.RunId AND s.StepKey = d.StepKey))
+                       AND NOT EXISTS (
+                           SELECT 1 FROM FlowStepClaims AS c
+                           WHERE c.RunId = @RunId
+                             AND NOT EXISTS (SELECT 1 FROM FlowSteps AS s WHERE s.RunId = c.RunId AND s.StepKey = c.StepKey))))
+                BEGIN
+                    UPDATE FlowRuns SET Status = @Status, CompletedAt = SYSDATETIMEOFFSET() WHERE Id = @RunId;
+                    SET @Completed = 1;
+                END
+            END
+
+            COMMIT TRANSACTION;
+            SELECT @Completed;
+            """,
+            new
+            {
+                completion.RunId,
+                completion.Status,
+                completion.DecidedOn?.Succeeded,
+                completion.DecidedOn?.Failed,
+                completion.DecidedOn?.Skipped,
+                IgnoreUnstarted = completion.IgnoresUnstartedSteps
+            }).ConfigureAwait(false);
+
+        return completed > 0;
+    }
+
     public async Task<IReadOnlyList<FlowRunRecord>> GetRunsAsync(Guid? flowId = null, int skip = 0, int take = 50)
     {
         // No total is needed here, so this must not go through GetRunsPageAsync: its COUNT(*) OVER()
@@ -573,7 +653,9 @@ internal sealed class SqlFlowRunStore :
     {
         await using var conn = new SqlConnection(_connectionString);
 
-        // One transaction. The first UPDATE's predicate is the compare-and-swap: a second concurrent retry
+        // One transaction, which locks the run first (ExclusiveRunLockSql): completing the run and skipping steps
+        // because of this one's failure come either before or after it. The first UPDATE's predicate is the
+        // compare-and-swap: a second concurrent retry
         // blocks on the step row's lock, then re-reads a row that is no longer Failed and changes nothing —
         // in particular it no longer deletes the first retry's claim (RFC 2.0 S4). The claim and ledger
         // deletes (v1.22) let the engine dispatch and claim the new attempt.
@@ -581,6 +663,7 @@ internal sealed class SqlFlowRunStore :
             SET XACT_ABORT ON;
             BEGIN TRANSACTION;
 
+            """ + ExclusiveRunLockSql + """
             UPDATE FlowSteps
             SET Status = 'Running', OutputJson = NULL, ErrorMessage = NULL, CompletedAt = NULL, StartedAt = SYSDATETIMEOFFSET()
             WHERE RunId = @RunId AND StepKey = @StepKey AND Status = 'Failed';
@@ -629,6 +712,7 @@ internal sealed class SqlFlowRunStore :
             SET XACT_ABORT ON;
             BEGIN TRANSACTION;
 
+            """ + ExclusiveRunLockSql + """
             DECLARE @Reset TABLE (StepKey NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
 
             DELETE FROM FlowSteps
@@ -1520,6 +1604,104 @@ internal sealed class SqlFlowRunStore :
                 VALUES (@RunId, @StepKey, @StepType, 'Skipped', @Reason, @EvaluationTraceJson, SYSDATETIMEOFFSET(), SYSDATETIMEOFFSET());
 
             COMMIT TRANSACTION;
+            """;
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// One round trip and one transaction: the claim with its key-range lock, as in <see cref="TryClaimStepAsync"/>, then the
+    /// checks, then the rows <see cref="RecordSkippedStepAsync(Guid, string, string, string?, string?)"/> writes. A refusal rolls
+    /// the claim back; a worker waiting for it then gets it. The claim comes before the step's rows, the order in which
+    /// <see cref="ReleaseOrphanedClaimsAsync"/> locks them.
+    /// </remarks>
+    public async Task<bool> TryRecordSkippedStepAsync(StepSkip skip)
+    {
+        await using var conn = new SqlConnection(_connectionString);
+        var tokens = _tokenIndex?.TokenizeStep(skip.StepKey, skip.Reason, null);
+        var recorded = await conn.ExecuteScalarAsync<int>(
+            tokens is null ? TryRecordSkippedStepSql + "SELECT @Recorded;" : TryRecordSkippedStepSql + """
+                IF @Recorded = 1
+                BEGIN
+                    DECLARE @SearchStartedAt DATETIMEOFFSET = (SELECT StartedAt FROM FlowRuns WHERE Id = @RunId);
+                    DECLARE @SearchRunId UNIQUEIDENTIFIER = @RunId;
+                """ + SqlServerRunSearchTokenIndex.InsertTokensSql + """
+
+                END
+
+                SELECT @Recorded;
+                """,
+            new
+            {
+                skip.RunId,
+                skip.StepKey,
+                skip.StepType,
+                skip.Reason,
+                EvaluationTraceJson = string.IsNullOrEmpty(skip.EvaluationTraceJson) ? null : skip.EvaluationTraceJson,
+                PrerequisiteKey = skip.RuledOutBy?.StepKey,
+                PrerequisiteStatus = skip.RuledOutBy?.Status.ToString(),
+                TakeOver = skip.TakesOverAbandonedClaim,
+                SearchTokens = tokens
+            }).ConfigureAwait(false);
+
+        if (recorded > 0 && _externalIndex is { } index)
+        {
+            var document = new StepSearchDocument(skip.RunId, skip.StepKey, StepStatus.Skipped.ToString(), skip.Reason, null);
+            await IndexBestEffortAsync(() => index.IndexStepAsync(document, CancellationToken.None)).ConfigureAwait(false);
+        }
+
+        return recorded > 0;
+    }
+
+    private const string TryRecordSkippedStepSql = $"""
+            SET XACT_ABORT ON;
+            DECLARE @Recorded INT = 0;
+            BEGIN TRANSACTION;
+
+            {SkipRunLockSql}
+            INSERT INTO FlowStepClaims (RunId, StepKey, ClaimedAt)
+            SELECT @RunId, @StepKey, SYSDATETIMEOFFSET()
+            WHERE NOT EXISTS (
+                SELECT 1 FROM FlowStepClaims WITH (UPDLOCK, HOLDLOCK)
+                WHERE RunId = @RunId AND StepKey = @StepKey);
+            SET @Recorded = @@ROWCOUNT;
+
+            IF @Recorded = 0 AND @TakeOver = 1
+               AND NOT EXISTS (SELECT 1 FROM FlowStepDispatches WHERE RunId = @RunId AND StepKey = @StepKey)
+               AND NOT EXISTS (
+                   SELECT 1 FROM FlowStepLeases WITH (UPDLOCK, HOLDLOCK)
+                   WHERE RunId = @RunId AND StepKey = @StepKey AND ExpiresAt >= SYSDATETIMEOFFSET())
+            BEGIN
+                -- The worker that held an expired lease may only be slow: it must not record an outcome over the skip.
+                UPDATE FlowStepLeases SET Fence = Fence + 1, ExpiresAt = NULL
+                WHERE RunId = @RunId AND StepKey = @StepKey AND ExpiresAt IS NOT NULL;
+                SET @Recorded = 1;
+            END
+
+            DECLARE @AttemptNo INT;
+            IF @Recorded = 1
+                SELECT @AttemptNo = ISNULL(MAX(AttemptNo), 0) + 1
+                FROM FlowStepAttempts WITH (UPDLOCK, HOLDLOCK)
+                WHERE RunId = @RunId AND StepKey = @StepKey;
+
+            IF @Recorded = 1
+               AND NOT EXISTS (SELECT 1 FROM FlowSteps WITH (UPDLOCK, HOLDLOCK) WHERE RunId = @RunId AND StepKey = @StepKey)
+               AND (@PrerequisiteKey IS NULL OR EXISTS (
+                   SELECT 1 FROM FlowSteps
+                   WHERE RunId = @RunId AND StepKey = @PrerequisiteKey AND Status = @PrerequisiteStatus))
+            BEGIN
+                INSERT INTO FlowStepAttempts (RunId, StepKey, AttemptNo, StepType, Status, ErrorMessage, EvaluationTraceJson, StartedAt, CompletedAt)
+                VALUES (@RunId, @StepKey, @AttemptNo, @StepType, 'Skipped', @Reason, @EvaluationTraceJson, SYSDATETIMEOFFSET(), SYSDATETIMEOFFSET());
+
+                INSERT INTO FlowSteps (RunId, StepKey, StepType, Status, ErrorMessage, EvaluationTraceJson, StartedAt, CompletedAt)
+                VALUES (@RunId, @StepKey, @StepType, 'Skipped', @Reason, @EvaluationTraceJson, SYSDATETIMEOFFSET(), SYSDATETIMEOFFSET());
+
+                COMMIT TRANSACTION;
+            END
+            ELSE
+            BEGIN
+                SET @Recorded = 0;
+                ROLLBACK TRANSACTION;
+            END
+
             """;
 
     public async Task<string?> GetRunStatusAsync(Guid runId)

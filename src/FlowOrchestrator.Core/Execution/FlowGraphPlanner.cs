@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using FlowOrchestrator.Core.Abstractions;
+using FlowOrchestrator.Core.Storage;
 
 namespace FlowOrchestrator.Core.Execution;
 
@@ -85,17 +86,19 @@ internal sealed partial class FlowGraphPlanner : IFlowGraphPlanner
         var candidates = PlanCandidateStepKeys(flow, statuses);
         var ready = new List<string>();
         var blocked = new List<string>();
+        List<StepPrerequisite>? ruledOutBy = null;
         var waiting = new List<string>();
 
         foreach (var stepKey in candidates)
         {
-            Classify(flow, stepKey, statuses, ready, blocked, waiting);
+            Classify(flow, stepKey, statuses, ready, blocked, ref ruledOutBy, waiting);
         }
 
         return new FlowGraphEvaluation
         {
             ReadyStepKeys = ready,
             BlockedStepKeys = blocked,
+            RuledOutBy = ruledOutBy ?? [],
             WaitingStepKeys = waiting
         };
     }
@@ -119,6 +122,7 @@ internal sealed partial class FlowGraphPlanner : IFlowGraphPlanner
     {
         var ready = new List<string>();
         var blocked = new List<string>();
+        List<StepPrerequisite>? ruledOutBy = null;
         var waiting = new List<string>();
 
         if (candidateStepKeys.Count > 0)
@@ -140,7 +144,7 @@ internal sealed partial class FlowGraphPlanner : IFlowGraphPlanner
                 }
 
                 previous = stepKey;
-                Classify(flow, stepKey, statuses, ready, blocked, waiting);
+                Classify(flow, stepKey, statuses, ready, blocked, ref ruledOutBy, waiting);
             }
         }
 
@@ -148,6 +152,7 @@ internal sealed partial class FlowGraphPlanner : IFlowGraphPlanner
         {
             ReadyStepKeys = ready,
             BlockedStepKeys = blocked,
+            RuledOutBy = ruledOutBy ?? [],
             WaitingStepKeys = waiting
         };
     }
@@ -188,6 +193,7 @@ internal sealed partial class FlowGraphPlanner : IFlowGraphPlanner
         IReadOnlyDictionary<string, StepStatus> statuses,
         List<string> ready,
         List<string> blocked,
+        ref List<StepPrerequisite>? ruledOutBy,
         List<string> waiting)
     {
         if (statuses.ContainsKey(stepKey))
@@ -208,7 +214,7 @@ internal sealed partial class FlowGraphPlanner : IFlowGraphPlanner
         }
 
         var allSatisfied = true;
-        var hasFinalMismatch = false;
+        StepPrerequisite? mismatch = null;
         foreach (var dependency in metadata.RunAfter)
         {
             // Synthetic entry-trigger key — no real predecessor, status gate is vacuously satisfied.
@@ -232,7 +238,7 @@ internal sealed partial class FlowGraphPlanner : IFlowGraphPlanner
             allSatisfied = false;
             if (IsFinal(dependencyStatus))
             {
-                hasFinalMismatch = true;
+                mismatch ??= new StepPrerequisite(runtimeDependencyKey, dependencyStatus);
             }
         }
 
@@ -240,9 +246,10 @@ internal sealed partial class FlowGraphPlanner : IFlowGraphPlanner
         {
             ready.Add(stepKey);
         }
-        else if (hasFinalMismatch)
+        else if (mismatch is not null)
         {
             blocked.Add(stepKey);
+            (ruledOutBy ??= []).Add(mismatch);
         }
         else
         {

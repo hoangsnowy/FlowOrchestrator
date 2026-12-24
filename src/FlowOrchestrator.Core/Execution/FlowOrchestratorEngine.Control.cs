@@ -220,38 +220,43 @@ internal sealed partial class FlowOrchestratorEngine
         }
     }
 
-    private async Task TryCompleteRunAsync(Guid runId, string status)
+    /// <summary>Completes the run with <paramref name="status"/> unless a step is in flight.</summary>
+    /// <param name="runId">The run to complete.</param>
+    /// <param name="status">The terminal run status.</param>
+    /// <param name="decidedOn">See <see cref="RunCompletion.DecidedOn"/>.</param>
+    private async Task TryCompleteRunAsync(Guid runId, string status, RunStepTally? decidedOn = null)
     {
         if (await HasInFlightWorkAsync(runId).ConfigureAwait(false))
         {
             return;
         }
 
-        await CompleteActiveRunAsync(runId, status).ConfigureAwait(false);
+        await CompleteActiveRunAsync(new RunCompletion(runId, status) { DecidedOn = decidedOn }).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// Moves a still-<c>Running</c> run to <paramref name="status"/> and, when this call won that
-    /// transition, publishes <see cref="RunCompletedEvent"/>. Performs no in-flight check of its own.
+    /// Moves a still-<c>Running</c> run to its terminal status and, when this call won that transition,
+    /// publishes <see cref="RunCompletedEvent"/>.
     /// </summary>
-    /// <param name="runId">The run to complete.</param>
-    /// <param name="status">The terminal run status.</param>
+    /// <param name="completion">The run, its terminal status, and what must still hold.</param>
     /// <remarks>
     /// Callers must have established on a fresh snapshot that nothing is in flight —
     /// <see cref="TryCompleteRunAsync"/> does it with <see cref="HasInFlightWorkAsync(Guid)"/>, the graph
-    /// continuation with its own single-snapshot gate.
+    /// continuation with its own single-snapshot gate. The built-in stores check it once more as they write;
+    /// a store that relies on the default <see cref="IFlowRunStore.TryCompleteRunAsync"/> does not.
     /// </remarks>
-    private async Task CompleteActiveRunAsync(Guid runId, string status)
+    private async Task CompleteActiveRunAsync(RunCompletion completion)
     {
         // Idempotent, race-safe completion: only the call that actually transitions the run out of
-        // Running publishes the lifecycle event and bumps telemetry. Collapses the race between the
-        // graph continuation and the periodic timeout sweep (single- or multi-instance) without a
-        // distributed lock — the TOCTOU between HasInFlightWorkAsync and the write is closed by the
-        // guarded transition inside CompleteRunIfActiveAsync.
-        if (!await _runStore.CompleteRunIfActiveAsync(runId, status).ConfigureAwait(false))
+        // Running publishes the lifecycle event and bumps telemetry. Collapses the races between the graph
+        // continuation, the periodic timeout sweep and an operator's retry (single- or multi-instance)
+        // without a distributed lock: the store refuses when the steps are not the ones the caller read.
+        if (!await _runStore.TryCompleteRunAsync(completion).ConfigureAwait(false))
         {
             return;
         }
+
+        var (runId, status) = completion;
 
         if (_observabilityOptions.EnableOpenTelemetry)
         {
