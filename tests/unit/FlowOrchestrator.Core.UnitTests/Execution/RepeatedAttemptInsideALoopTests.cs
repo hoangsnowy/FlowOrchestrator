@@ -791,11 +791,22 @@ public sealed partial class RepeatedAttemptInsideALoopTests
         public async Task RetryAsync(Guid runId, string key) => await _engine.RetryStepAsync(_flow.Id, runId, key);
 
         /// <summary>A worker claims the step, records its start, and is never heard of again; so is its message.</summary>
-        public async Task DieInHandlerAsync(Guid runId, string key)
+        public async Task DieInHandlerAsync(Guid runId, string key, string messageId = "dead-message")
         {
             Queue.RemoveAll(s => s.Key == key);
             Assert.NotNull(await Store.TryAcquireStepLeaseAsync(runId, key, "dead", TimeSpan.FromMinutes(1)));
-            await Store.RecordStepStartAsync(runId, key, "Work", null, "dead-message");
+            await Store.RecordStepStartAsync(runId, key, "Work", null, messageId);
+        }
+
+        /// <summary>The id a queued message is delivered under, each time.</summary>
+        public string IdOf(IStepInstance message)
+        {
+            if (!_sent.TryGetValue(message, out var sent))
+            {
+                _sent[message] = sent = (Guid.NewGuid().ToString("N"), new Dictionary<string, object?>(message.Inputs));
+            }
+
+            return sent.Id;
         }
 
         /// <summary>As <see cref="DieInHandlerAsync"/> for a loop step whose output is saved and whose iterations' entry step x is queued.</summary>

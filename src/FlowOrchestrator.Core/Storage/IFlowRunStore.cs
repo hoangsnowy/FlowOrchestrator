@@ -478,25 +478,25 @@ public interface IFlowRunStore
     /// </remarks>
     async Task<StepRetryReset> TryRetryStepAsync(StepRetry retry)
     {
-        var previous = await GetStepAsync(retry.RunId, retry.StepKey).ConfigureAwait(false);
         if (!await RetryStepAsync(retry.RunId, retry.StepKey).ConfigureAwait(false))
         {
             return StepRetryReset.NotFailed;
         }
 
+        if (retry.Dependents.Count > 0)
+        {
+            await ResetCascadeSkippedDependentsAsync(retry.RunId, retry.Dependents).ConfigureAwait(false);
+        }
+
         try
         {
-            if (retry.Dependents.Count > 0)
-            {
-                await ResetCascadeSkippedDependentsAsync(retry.RunId, retry.Dependents).ConfigureAwait(false);
-            }
-
             await TryRecordDispatchAsync(retry.RunId, retry.StepKey).ConfigureAwait(false);
         }
         catch (Exception)
         {
-            // Catch-all-and-rethrow: never swallowed. Nobody would run the step, and as long as it is Running nobody can retry it.
-            await TryCompleteRunningStepAsync(retry.RunId, retry.StepKey, nameof(StepStatus.Failed), previous?.OutputJson, previous?.ErrorMessage).ConfigureAwait(false);
+            // Catch-all-and-rethrow: never swallowed. The row may be there although the call failed. It would tell the engine that
+            // the step is taken care of, but this store's LeaseUnsentDispatchesAsync does not know of steps that are Running.
+            await ReleaseDispatchAsync(retry.RunId, retry.StepKey).ConfigureAwait(false);
             throw;
         }
 

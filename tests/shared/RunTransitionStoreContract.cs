@@ -19,6 +19,9 @@ public abstract class RunTransitionStoreContract
     /// <summary>Creates the backend's stores over a migrated database.</summary>
     internal abstract FrontierStores CreateStores();
 
+    /// <summary>How many deadlocks the server has resolved so far; <c>0</c> for a store that cannot tell.</summary>
+    protected virtual Task<long> DeadlocksAsync() => Task.FromResult(0L);
+
     private static StepSkip Skip(Guid runId, string key = "b", bool takeOver = false) => new(runId, key, "Work", Reason)
     {
         RuledOutBy = new StepPrerequisite("a", StepStatus.Failed),
@@ -478,12 +481,13 @@ public abstract class RunTransitionStoreContract
     }
 
     [Fact]
-    public async Task RetryBesideStepsThatStart_NobodyIsHeldUpForGood()
+    public async Task RetryBesideStepsThatStart_NoDeadlock()
     {
         // Arrange - z failed, and three steps were skipped because of that. By their names the steps that start come before those, and
         // those before z: the order in which a store that goes through its tables twice deadlocks.
         var stores = CreateStores();
         string[] dependents = ["m1", "m2", "m3"];
+        var deadlocks = await DeadlocksAsync();
         for (var i = 0; i < Repetitions; i++)
         {
             var runId = Guid.NewGuid();
@@ -497,7 +501,7 @@ public abstract class RunTransitionStoreContract
                 Assert.True(await stores.Runtime.TryRecordSkippedStepAsync(Skip(runId, key) with { RuledOutBy = new StepPrerequisite("z", StepStatus.Failed) }));
             }
 
-            // Act - a deadlock throws.
+            // Act - a store may repeat what a deadlock has ended, so ask the server as well.
             var retry = Task.Run(() => stores.Run.TryRetryStepAsync(new StepRetry(runId, "z") { Dependents = dependents }));
             await Task.WhenAll([retry, .. Enumerable.Range(0, 4).Select(worker => Task.Run(async () =>
             {
@@ -515,6 +519,8 @@ public abstract class RunTransitionStoreContract
             Assert.Equal(17, rows.Count);
             Assert.All(rows.Values, status => Assert.Equal(StepStatus.Running, status));
         }
+
+        Assert.Equal(deadlocks, await DeadlocksAsync());
     }
 
     [Fact]

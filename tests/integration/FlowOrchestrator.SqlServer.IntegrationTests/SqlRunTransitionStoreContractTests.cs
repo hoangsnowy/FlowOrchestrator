@@ -13,6 +13,9 @@ public sealed class SqlRunTransitionStoreContractTests(SqlServerFixture fixture)
 {
     internal override FrontierStores CreateStores() => SqlTransitionStores.Create(fixture.ConnectionString);
 
+    /// <inheritdoc/>
+    protected override Task<long> DeadlocksAsync() => SqlTransitionStores.DeadlocksAsync(fixture.ConnectionString);
+
     /// <summary>The retry of 2.0.3: it locks the step before the run.</summary>
     private const string RetryOf203 = """
         SET XACT_ABORT ON; BEGIN TRANSACTION;
@@ -35,6 +38,7 @@ public sealed class SqlRunTransitionStoreContractTests(SqlServerFixture fixture)
     {
         // Arrange
         var store = new SqlFlowRunStore(fixture.ConnectionString);
+        var before = await DeadlocksAsync();
         for (var round = 0; round < 150; round++)
         {
             var runId = await StartWithFailedStepAsync(store);
@@ -65,6 +69,8 @@ public sealed class SqlRunTransitionStoreContractTests(SqlServerFixture fixture)
             Assert.Equal(1, await retry);
             Assert.Equal("Running", await store.GetRunStatusAsync(runId));
         }
+
+        TestContext.Current.TestOutputHelper?.WriteLine($"{await DeadlocksAsync() - before} deadlocks, none of which reached a caller");
     }
 
     [Fact]
@@ -167,11 +173,22 @@ public sealed class SqlRunTransitionStoreContractSnapshotTests(SqlServerFixture 
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 
     internal override FrontierStores CreateStores() => SqlTransitionStores.Create(_connectionString);
+
+    /// <inheritdoc/>
+    protected override Task<long> DeadlocksAsync() => SqlTransitionStores.DeadlocksAsync(_connectionString);
 }
 
-/// <summary>Creates the stores over one database.</summary>
+/// <summary>Creates the stores over one database, and watches its server.</summary>
 internal static class SqlTransitionStores
 {
+    /// <summary>The number of deadlocks since the server started. Every test class has a server of its own.</summary>
+    public static async Task<long> DeadlocksAsync(string connectionString)
+    {
+        await using var connection = new SqlConnection(connectionString);
+        return await connection.ExecuteScalarAsync<long>(
+            "SELECT cntr_value FROM sys.dm_os_performance_counters WHERE counter_name LIKE 'Number of Deadlocks/sec%' AND instance_name LIKE '[_]Total%'");
+    }
+
     public static FrontierStores Create(string connectionString)
     {
         var store = new SqlFlowRunStore(connectionString);

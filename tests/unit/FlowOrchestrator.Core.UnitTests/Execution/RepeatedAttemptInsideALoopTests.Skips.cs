@@ -523,6 +523,97 @@ public sealed partial class RepeatedAttemptInsideALoopTests
         Assert.Equal(expectedStatus, await rig.Store.GetRunStatusAsync(rig.LastRunId));
     }
 
+    /// <summary>The same, but another step of the run finds the deadline passed first and records the timeout.</summary>
+    [Fact]
+    public async Task RetryIsSentLate_AfterAnotherStepRecordedTheTimeout_TheStepRuns()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, n) => key == "s" && n == 1 ? StepStatus.Failed : key == "b" ? StepStatus.Pending : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["s"] = Work(), ["b"] = Work(), ["j"] = Work("s") }));
+        await rig.TriggerAsync();
+        await rig.RunAsync("s");
+        await rig.RunAsync("b");
+        rig.OnSend = message =>
+        {
+            rig.OnSend = null;
+            rig.Queue.Remove(message);
+            return FailAsync();
+        };
+        await rig.RetryAsync(rig.LastRunId, "s");
+        await rig.Store.ExtendDeadlineAsync(rig.LastRunId, DateTimeOffset.UtcNow.AddSeconds(-1));
+
+        // Act
+        await rig.RunAsync("b");
+        await SettleAsync(rig);
+
+        // Assert
+        Assert.Equal("b=Skipped j=Succeeded s=Succeeded", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+        Assert.NotEqual("Running", await rig.Store.GetRunStatusAsync(rig.LastRunId));
+    }
+
+    /// <summary>A retried step kills its worker, and the run's time is up by the time the broker delivers the message again.</summary>
+    [Fact]
+    public async Task RetriedStepKillsItsWorker_TheTimeoutOfTheRunStillEndsIt()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, n) => key == "s" && n == 1 ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["s"] = Work() }));
+        await rig.TriggerAsync();
+        await rig.RunAsync("s");
+        await rig.RetryAsync(rig.LastRunId, "s");
+        var message = rig.Queue.Single();
+        await rig.DieInHandlerAsync(rig.LastRunId, "s", rig.IdOf(message));
+        await rig.Store.ExtendDeadlineAsync(rig.LastRunId, DateTimeOffset.UtcNow.AddSeconds(-1));
+        await rig.SweepAsync();     // an hour passes: the lease has expired
+        rig.Queue.Clear();
+        rig.Queue.Add(message);
+
+        // Act
+        await rig.RunAsync("s");
+
+        // Assert
+        Assert.Equal(["s"], rig.Executed);
+        Assert.Equal("TimedOut", await rig.Store.GetRunStatusAsync(rig.LastRunId));
+    }
+
+    /// <summary>
+    /// The store fails once as a retried or waiting step starts, and the message is gone, as with the in-memory runtime. The step has a row, so it
+    /// does not read as due; the sweep has to find it.
+    /// </summary>
+    [Theory]
+    [InlineData(nameof(IFlowRunStore.RecordStepStartAsync), false)]
+    [InlineData(nameof(IFlowRunStore.GetStepAsync), false)]
+    [InlineData(nameof(IFlowRunStore.RecordStepStartAsync), true)]
+    public async Task StartOfAStepWithARowFailsOnce_AndTheMessageIsGone_TheStepRunsAfterAll(string failing, bool waits)
+    {
+        // Arrange
+        var rig = new Rig { Outcome = (key, n) => key == "s" && n == 1 ? waits ? StepStatus.Pending : StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["s"] = Work(), ["j"] = Work("s") }));
+        await rig.TriggerAsync();
+        await rig.RunAsync("s");
+        if (!waits)
+        {
+            await rig.RetryAsync(rig.LastRunId, "s");
+        }
+
+        var failed = false;
+        Before(rig, (method, _) => method == failing, () =>
+        {
+            failed = true;
+            return FailAsync();
+        });
+        await rig.RunAsync("s");
+        rig.Queue.Clear();
+
+        // Act
+        await SettleAsync(rig);
+
+        // Assert
+        Assert.True(failed);
+        Assert.Equal("j=Succeeded s=Succeeded", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+        Assert.Equal("Succeeded", await rig.Store.GetRunStatusAsync(rig.LastRunId));
+    }
+
     /// <summary>
     /// A WaitForSignal timed out and is retried, and the process ends right after the reset, before the expired wait is removed. The step must
     /// wait again, not fail with the old timeout.

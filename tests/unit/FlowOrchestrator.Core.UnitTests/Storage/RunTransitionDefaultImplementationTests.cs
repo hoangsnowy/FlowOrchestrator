@@ -105,30 +105,21 @@ public sealed class RunTransitionDefaultImplementationTests
         });
     }
 
-    [Theory]
-    [InlineData(nameof(IFlowRunStore.ResetCascadeSkippedDependentsAsync))]
-    [InlineData(nameof(IFlowRunStore.TryRecordDispatchAsync))]
-    public async Task Retry_ThatFailsHalfWay_PutsTheStepBack(string failing)
+    [Fact]
+    public async Task Retry_WhoseDispatchCannotBeRecorded_LeavesNoLedgerRow()
     {
-        // Arrange - a store of 2.0 has no sweep that finds a step like that.
+        // Arrange - the row may have been written although the call failed. The engine then puts the step back, unless a worker has it.
         var store = Substitute.For<IFlowRunStore>();
-        store.GetStepAsync(RunId, "a").Returns(new FlowStepRecord { RunId = RunId, StepKey = "a", Status = "Failed", OutputJson = "{}", ErrorMessage = "boom" });
         store.RetryStepAsync(RunId, "a").Returns(true);
-        if (failing == nameof(IFlowRunStore.TryRecordDispatchAsync))
-        {
-            store.TryRecordDispatchAsync(RunId, "a").ThrowsAsync(new TimeoutException());
-        }
-        else
-        {
-            store.ResetCascadeSkippedDependentsAsync(RunId, Arg.Any<IReadOnlyCollection<string>>()).ThrowsAsync(new TimeoutException());
-        }
+        store.TryRecordDispatchAsync(RunId, "a").ThrowsAsync(new TimeoutException());
 
         // Act
         await Assert.ThrowsAsync<TimeoutException>(
             () => DefaultBody<StepRetry, StepRetryReset>(store, nameof(IFlowRunStore.TryRetryStepAsync))(new StepRetry(RunId, "a") { Dependents = ["b"] }));
 
         // Assert
-        await store.Received(1).TryCompleteRunningStepAsync(RunId, "a", "Failed", "{}", "boom");
+        await store.Received(1).ReleaseDispatchAsync(RunId, "a");
+        await store.DidNotReceiveWithAnyArgs().TryCompleteRunningStepAsync(default, default!, default!, default, default);
     }
 
     [Fact]

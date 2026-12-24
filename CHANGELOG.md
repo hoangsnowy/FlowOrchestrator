@@ -59,6 +59,9 @@ the retried step has succeeded.
 
 ### Known limits
 
+- A retry whose own message cannot be sent can still get lost when a worker is late in finishing what the attempt before had begun:
+  the step stays `Running`, or the rest of its loop iteration is not done. In random tests in which 8 % of all calls fail, 2 of 30,000
+  runs ended like that.
 - During a rolling deploy that changes a flow, replicas of the two versions can disagree about which steps are left. One of them
   can complete the run while the other still has a step to send or has just sent it; that step then runs in a run that is over. As in 2.0.
 - While replicas of 2.0 are still running, they complete, skip and retry as 2.0 does.

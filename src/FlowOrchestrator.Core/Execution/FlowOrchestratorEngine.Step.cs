@@ -139,7 +139,7 @@ internal sealed partial class FlowOrchestratorEngine
             catch (Exception)
             {
                 // Catch-all-and-rethrow: never swallowed, cancellation included.
-                await ReleaseAfterFailedStartAsync(ctx.RunId, step.Key, lease).ConfigureAwait(false);
+                await ReleaseAfterFailedStartAsync(ctx.RunId, step.Key, lease, hasRow: isRetry || isRecheck).ConfigureAwait(false);
                 throw;
             }
 
@@ -168,7 +168,7 @@ internal sealed partial class FlowOrchestratorEngine
             {
                 // Catch-all-and-rethrow, as above: logged, released, never swallowed.
                 EngineLog.StepStartTrackingFailed(_logger, ex);
-                await ReleaseAfterFailedStartAsync(ctx.RunId, step.Key, lease).ConfigureAwait(false);
+                await ReleaseAfterFailedStartAsync(ctx.RunId, step.Key, lease, hasRow: isRetry || isRecheck).ConfigureAwait(false);
                 throw;
             }
 
@@ -806,20 +806,23 @@ internal sealed partial class FlowOrchestratorEngine
     /// <remarks>
     /// <see cref="RetryStepAsync"/> gives the run a new deadline and removes the expired wait of a <c>WaitForSignal</c>, but the deadline
     /// may have passed again, and the process may have ended before the wait was removed. The step would be skipped as timed out, after
-    /// which it can no longer be retried, or fail at once. A cancel is left alone. Only while the step is Running, as the reset left it:
-    /// a step that waits again has a wait of its own. Two or three point reads, for the first message of a retry only.
+    /// which it can no longer be retried, or fail at once. A cancel is left alone. Only while the step is as the reset left it, Running
+    /// and with the message of an earlier attempt on its row: an attempt whose worker died has used its time, and has a wait of its own.
+    /// Two or three point reads, for the first message of a retry only.
     /// </remarks>
     private async Task PrepareRetriedAttemptAsync(IExecutionContext ctx, string stepKey)
     {
-        var rows = await _runtimeStore.GetStepStatusesAsync(ctx.RunId, [stepKey]).ConfigureAwait(false);
-        if (!rows.TryGetValue(stepKey, out var status) || status != StepStatus.Running)
+        var row = await _runStore.GetStepAsync(ctx.RunId, stepKey).ConfigureAwait(false);
+        if (!string.Equals(row?.Status, nameof(StepStatus.Running), StringComparison.Ordinal)
+            || (ctx.JobId is not null && string.Equals(row!.JobId, ctx.JobId, StringComparison.Ordinal)))
         {
             return;
         }
 
         await DisarmUndeliveredSignalWaiterAsync(ctx.RunId, stepKey).ConfigureAwait(false);
         var control = await _runControlStore.GetRunControlAsync(ctx.RunId).ConfigureAwait(false);
-        if (control is { CancelRequested: false } && (control.TimedOutAtUtc is not null || control.TimeoutAtUtc <= DateTimeOffset.UtcNow))
+        // The store sets CancelRequested for a timeout as well, and keeps a cancel by the user when the deadline is extended.
+        if (control?.TimedOutAtUtc is not null || (control is { CancelRequested: false } && control.TimeoutAtUtc <= DateTimeOffset.UtcNow))
         {
             await _runControlStore.ExtendDeadlineAsync(ctx.RunId, ResolveTimeoutAtUtc(ctx.TriggerData)).ConfigureAwait(false);
         }
@@ -930,11 +933,12 @@ internal sealed partial class FlowOrchestratorEngine
     /// <summary>
     /// Best-effort release of the execution claim and the dispatch-ledger row of a step whose start
     /// (run-control read or start write) threw after the claim was won, so the step is neither claimed
-    /// nor reserved while it has no status row. O(1): two point deletes, on the failure path only.
+    /// nor reserved while it has no status row. O(1): two or three point writes, on the failure path only.
     /// </summary>
     /// <param name="runId">The run owning the step.</param>
     /// <param name="stepKey">The step whose start failed.</param>
     /// <param name="lease">The attempt's lease; <see langword="null"/> when leases are off.</param>
+    /// <param name="hasRow">Whether the step has a status row: it was retried, or waits.</param>
     /// <remarks>
     /// <para>
     /// The claim goes first. The runtime's retry of the job then claims the step again and runs it; the
@@ -943,18 +947,35 @@ internal sealed partial class FlowOrchestratorEngine
     /// runtime's own retry is still pending, is absorbed by the claim.
     /// </para>
     /// <para>
+    /// A step that has a row is never "ready", so nobody would find it without a ledger row. Its row is written anew instead,
+    /// without a job id, for the unsent-dispatch sweep. That goes first: when it fails, the lease stays and the sweep of
+    /// expired leases sends the step.
+    /// </para>
+    /// <para>
     /// Swallows its own failure (logged): it must never mask the original exception, which the caller
     /// rethrows. If the store is down hard enough that the claim release fails too, the claim is orphaned
     /// and <see cref="IFlowRunRuntimeStore.ReleaseOrphanedClaimsAsync"/> releases it once it is older than
     /// <c>FlowRunControlOptions.OrphanedClaimTimeout</c>.
     /// </para>
     /// </remarks>
-    private async Task ReleaseAfterFailedStartAsync(Guid runId, string stepKey, StepLease? lease)
+    private async Task ReleaseAfterFailedStartAsync(Guid runId, string stepKey, StepLease? lease, bool hasRow)
     {
         try
         {
+            if (hasRow && lease is not null)
+            {
+                await _runStore.ReleaseDispatchAsync(runId, stepKey, CancellationToken.None).ConfigureAwait(false);
+                await _runStore.TryRecordDispatchAsync(runId, stepKey, CancellationToken.None).ConfigureAwait(false);
+                await ReleaseClaimAsync(runId, stepKey, lease).ConfigureAwait(false);
+                return;
+            }
+
             await ReleaseClaimAsync(runId, stepKey, lease).ConfigureAwait(false);
             await _runStore.ReleaseDispatchAsync(runId, stepKey, CancellationToken.None).ConfigureAwait(false);
+            if (hasRow)
+            {
+                await _runStore.TryRecordDispatchAsync(runId, stepKey, CancellationToken.None).ConfigureAwait(false);
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

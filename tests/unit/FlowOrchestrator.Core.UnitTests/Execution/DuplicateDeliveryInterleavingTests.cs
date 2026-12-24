@@ -114,9 +114,7 @@ public sealed class DuplicateDeliveryInterleavingTests
 
             if (faults)
             {
-                // A failed retry is the caller's to repeat; only the engine's own work must recover.
                 sim.RecoverWithoutRestart(last, workers);
-                sim.Violations.RemoveAll(v => v.StartsWith("operation", StringComparison.Ordinal));
             }
             else
             {
@@ -149,7 +147,8 @@ public sealed class DuplicateDeliveryInterleavingTests
                 problems.Add($"{over} iterations active, limit {limit}");
             }
 
-            problems.AddRange(sim.Violations);
+            // A failed retry is the caller's to repeat; only the engine's own work must recover.
+            problems.AddRange(sim.Violations.Where(v => !faults || !v.StartsWith("operation", StringComparison.Ordinal)));
 
             // A finished run is never changed. One that was closed over an open row is left out: a cancelled run whose worker
             // failed. So are retries: an operator's retry can reopen a run at the very moment it is being closed, and the retried
