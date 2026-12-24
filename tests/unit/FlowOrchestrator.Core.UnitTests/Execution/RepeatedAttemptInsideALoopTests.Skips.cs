@@ -467,6 +467,44 @@ public sealed partial class RepeatedAttemptInsideALoopTests
         Assert.Equal(["s", "s", "j"], rig.Executed);
     }
 
+    /// <summary>
+    /// a failed, e handles that, and a's message is due again because sending e failed. The operator retries a, and the store fails before anything
+    /// is changed. Such a retry leaves the run alone; a's message sends e.
+    /// </summary>
+    [Fact]
+    public async Task RetryThatChangedNothing_LeavesTheNextStepToTheWorker()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, _) => key == "a" ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["a"] = Work(), ["e"] = After("a", StepStatus.Failed) }));
+        await rig.TriggerAsync();
+        rig.OnSend = message =>
+        {
+            rig.OnSend = null;
+            rig.Queue.Remove(message);
+            return FailAsync();
+        };
+        await rig.RunAsync("a");
+        Assert.Equal(["a"], rig.Keys);
+        Before(rig, static (_, args) => args is [StepRetry], FailAsync);
+
+        // Act - should the retry send e, a's message finds it taken and ends, and the sending fails.
+        rig.OnSend = async message =>
+        {
+            rig.OnSend = null;
+            rig.Queue.Remove(message);
+            await rig.RunAsync("a");
+            await FailAsync();
+        };
+        await Assert.ThrowsAsync<TimeoutException>(() => rig.RetryAsync(rig.LastRunId, "a"));
+        rig.OnSend = null;
+        await SettleAsync(rig);
+
+        // Assert
+        Assert.Equal("a=Failed e=Succeeded", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+        Assert.NotEqual("Running", await rig.Store.GetRunStatusAsync(rig.LastRunId));
+    }
+
     /// <summary>The in-memory runtime over a durable store: the retried step is still in the channel when the process ends.</summary>
     [Fact]
     public async Task RetriedStepIsQueued_WhenTheInMemoryRuntimeRestarts_ItRunsAfterTheRestart()

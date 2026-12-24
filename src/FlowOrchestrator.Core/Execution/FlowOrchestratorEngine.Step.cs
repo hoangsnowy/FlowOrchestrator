@@ -729,37 +729,28 @@ internal sealed partial class FlowOrchestratorEngine
     /// With the built-in stores either nothing has changed, or everything has and only the answer was lost: then the step has a
     /// ledger row, and the unsent-dispatch sweep sends it. A store that uses the default
     /// <see cref="IFlowRunStore.TryRetryStepAsync"/> can stop half way, with the run open and the skips after the step cleared.
-    /// Best effort, on the failure path only: a few point reads, and its own failure is logged.
+    /// A step that is still Failed is left to whoever is continuing the run from it: doing that here as well could take the next step
+    /// from that worker, and nobody repeats this when it fails. Three point reads, on the failure path only.
     /// </remarks>
     private async Task UndoHalfDoneRetryAsync(IExecutionContext ctx, IFlowDefinition flow, string stepKey, FlowStepRecord previous)
     {
         try
         {
             var rows = await _runtimeStore.GetStepStatusesAsync(ctx.RunId, [stepKey]).ConfigureAwait(false);
-            if (!rows.TryGetValue(stepKey, out var status) || (status != StepStatus.Failed && status != StepStatus.Running))
+            if (!rows.TryGetValue(stepKey, out var status) || status != StepStatus.Running
+                || await _runStore.IsStepDispatchedAsync(ctx.RunId, stepKey).ConfigureAwait(false)
+                || await _runtimeStore.IsStepClaimedAsync(ctx.RunId, stepKey).ConfigureAwait(false))
             {
                 return;
-            }
-
-            if (status == StepStatus.Running)
-            {
-                if (await _runStore.IsStepDispatchedAsync(ctx.RunId, stepKey).ConfigureAwait(false)
-                    || await _runtimeStore.IsStepClaimedAsync(ctx.RunId, stepKey).ConfigureAwait(false)
-                    || !await PutBackToFailedAsync(ctx.RunId, stepKey, previous).ConfigureAwait(false))
-                {
-                    return;
-                }
-            }
-
-            if (await _runtimeStore.GetRunStatusAsync(ctx.RunId).ConfigureAwait(false) == "Running")
-            {
-                await ContinueFromFailureAsync(ctx, flow, stepKey, previous).ConfigureAwait(false);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             EngineLog.RetryRestoreFailed(_logger, ex, stepKey);
+            return;
         }
+
+        await RestoreFailedAfterUndispatchedRetryAsync(ctx, flow, stepKey, previous).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -779,23 +770,21 @@ internal sealed partial class FlowOrchestratorEngine
     {
         try
         {
-            if (await PutBackToFailedAsync(ctx.RunId, stepKey, previous).ConfigureAwait(false))
+            if (!await _runStore.TryCompleteRunningStepAsync(
+                    ctx.RunId, stepKey, nameof(StepStatus.Failed), previous.OutputJson, previous.ErrorMessage).ConfigureAwait(false))
             {
-                await ContinueFromFailureAsync(ctx, flow, stepKey, previous).ConfigureAwait(false);
+                return;
             }
+
+            var step = new StepInstance(stepKey, previous.StepType) { RunId = ctx.RunId };
+            await RunGraphContinuationAsync(
+                ctx, flow, step, new StepResult { Key = stepKey, Status = StepStatus.Failed }, redelivered: true).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             EngineLog.RetryRestoreFailed(_logger, ex, stepKey);
         }
     }
-
-    private Task<bool> PutBackToFailedAsync(Guid runId, string stepKey, FlowStepRecord previous)
-        => _runStore.TryCompleteRunningStepAsync(runId, stepKey, nameof(StepStatus.Failed), previous.OutputJson, previous.ErrorMessage);
-
-    private Task ContinueFromFailureAsync(IExecutionContext ctx, IFlowDefinition flow, string stepKey, FlowStepRecord previous)
-        => RunGraphContinuationAsync(
-            ctx, flow, new StepInstance(stepKey, previous.StepType) { RunId = ctx.RunId }, new StepResult { Key = stepKey, Status = StepStatus.Failed }, redelivered: true);
 
     /// <summary>
     /// Prepares the first execution of a step that an operator retried, when its message comes late: from the sweep, because it could
