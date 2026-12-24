@@ -607,35 +607,28 @@ public sealed class RepeatedAttemptInsideALoopTests
         await rig.DeployAsync(LoopFlow("1", items, int.MaxValue, new StepCollection { ["w"] = Work(), ["u"] = Work("w") }));
         var runId = await rig.TriggerAsync();
         await rig.RunAsync("each");
-        for (var i = 0; i < items; i++)
-        {
-            await rig.RunAsync(rig.Queue[0].Key);
-        }
+        _ = await CostOfEachAsync(rig, items, _ => rig.RunAsync(rig.Queue[0].Key));
 
         await rig.RestartInMemoryAsync();
         Assert.Equal(items, rig.Queue.Count);
-        rig.Cost = 0;
-        for (var i = 0; i < items; i++)
-        {
-            await rig.RunAsync(rig.Queue[0].Key);
-        }
-
-        var restart = rig.Cost;
+        var redelivered = await CostOfEachAsync(rig, items, _ => rig.RunAsync(rig.Queue[0].Key));
 
         // The signals: a nudge each, as the dispatcher sends it; the last iteration keeps waiting.
-        for (var i = 0; i < items - 1; i++)
-        {
-            await rig.NudgeAsync(runId, $"each.{i}.w");
-        }
+        _ = await CostOfEachAsync(rig, items - 1, i => rig.NudgeAsync(runId, $"each.{i}.w"));
+        var lateTimeout = await CostOfEachAsync(rig, items - 1, i => rig.RunAsync($"each.{i}.w"));
+        return (redelivered, lateTimeout);
+    }
 
+    /// <summary>Handles <paramref name="count"/> messages and returns the average cost of one.</summary>
+    private static async Task<long> CostOfEachAsync(Rig rig, int count, Func<int, Task> handle)
+    {
         rig.Cost = 0;
-        for (var i = 0; i < items - 1; i++)
+        for (var i = 0; i < count; i++)
         {
-            await rig.RunAsync($"each.{i}.w");
+            await handle(i);
         }
 
-        var late = rig.Cost;
-        return ((long)Math.Round((double)restart / items), (long)Math.Round((double)late / (items - 1)));
+        return (long)Math.Round((double)rig.Cost / count);
     }
 
     /// <summary>
