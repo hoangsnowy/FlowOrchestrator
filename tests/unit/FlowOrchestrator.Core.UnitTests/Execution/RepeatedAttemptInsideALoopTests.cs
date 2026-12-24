@@ -20,7 +20,7 @@ namespace FlowOrchestrator.Core.Tests.Execution;
 /// A step of a loop runs a second time: its worker died, an operator retried it, or its message came back. The loop keeps its
 /// limit, goes on while other iterations wait, and what the first attempt left half done is finished.
 /// </summary>
-public sealed class RepeatedAttemptInsideALoopTests
+public sealed partial class RepeatedAttemptInsideALoopTests
 {
     private static readonly Guid FlowId = new("5f0e0000-0000-4000-8099-0000000000bf");
 
@@ -728,6 +728,9 @@ public sealed class RepeatedAttemptInsideALoopTests
         public List<IStepInstance> Queue { get; } = [];
         public List<string> Keys => Queue.ConvertAll(s => s.Key);
         public List<string> Executed { get; } = [];
+
+        /// <summary>The inputs each step's handler got last.</summary>
+        public Dictionary<string, Dictionary<string, object?>> Inputs { get; } = [];
         public Func<string, int, StepStatus> Outcome { get; init; } = static (_, _) => StepStatus.Succeeded;
         public Func<IStepInstance, Task>? OnSend { get; set; }
         public Func<string, Task>? InHandler { get; set; }
@@ -913,6 +916,7 @@ public sealed class RepeatedAttemptInsideALoopTests
             public async ValueTask<IStepResult> ExecuteAsync(IServiceProvider sp, IExecutionContext ctx, IFlowDefinition flow, IStepInstance step)
             {
                 owner.Executed.Add(step.Key);
+                owner.Inputs[step.Key] = new Dictionary<string, object?>(step.Inputs);
                 if (owner.InHandler is { } inHandler)
                 {
                     await inHandler(step.Key);

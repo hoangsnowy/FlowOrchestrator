@@ -11,28 +11,31 @@ namespace FlowOrchestrator.ServiceBus.UnitTests;
 
 /// <summary>
 /// Verifies that <see cref="ServiceBusFlowProcessorHostedService"/> consults
-/// <see cref="IFlowStore"/> at startup and creates processors only for enabled flows.
+/// <see cref="IFlowStore"/> at startup and creates processors only for enabled flows, but a subscription for every flow.
 /// </summary>
 /// <remarks>
-/// We can't fully boot the hosted service without a live SB endpoint, but we can drive the
-/// branch where <c>StartAsync</c> would call <c>EnsureSubscriptionAsync</c> and observe the
-/// admin client. A disabled flow must NOT cause an admin call; an enabled flow must.
+/// A topic drops a message that no subscription takes. Without one, the steps of a flow that was enabled after the host had
+/// started were lost.
 /// </remarks>
 public class ServiceBusFlowProcessorSkipDisabledTests
 {
-    [Fact]
-    public async Task StartAsync_DisabledFlow_DoesNotCallEnsureSubscription()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StartAsync_DisabledFlow_GetsASubscriptionButNoProcessor(bool autoCreateTopology)
     {
         // Arrange
         var (flowEnabled, flowDisabled, repo, store) = TwoFlowsOneDisabled();
         var topology = new TopologyManagerSpy();
+        var client = Substitute.For<ServiceBusClient>();
+        client.CreateProcessor(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<ServiceBusProcessorOptions>()).Returns(_ => Substitute.For<ServiceBusProcessor>());
 
-        var sut = new ServiceBusFlowProcessorHostedService(
-            client: new ServiceBusClient(FakeConnString),
+        await using var sut = new ServiceBusFlowProcessorHostedService(
+            client: client,
             options: new ServiceBusRuntimeOptions
             {
                 ConnectionString = FakeConnString,
-                AutoCreateTopology = true,
+                AutoCreateTopology = autoCreateTopology,
             },
             topology: topology,
             flows: repo,
@@ -40,13 +43,13 @@ public class ServiceBusFlowProcessorSkipDisabledTests
             scopeFactory: Substitute.For<IServiceScopeFactory>(),
             logger: NullLogger<ServiceBusFlowProcessorHostedService>.Instance);
 
-        // Act — StartAsync will fail when it actually tries CreateProcessor on the fake conn,
-        // but we only need to observe topology calls before that point.
-        try { await sut.StartAsync(CancellationToken.None); } catch (Exception ex) when (ex is not OperationCanceledException) { /* expected — fake conn */ }
+        // Act
+        await sut.StartAsync(CancellationToken.None);
 
         // Assert
-        Assert.Contains(flowEnabled.Id, topology.EnsuredSubscriptions);
-        Assert.DoesNotContain(flowDisabled.Id, topology.EnsuredSubscriptions);
+        Assert.Equal(autoCreateTopology ? [flowEnabled.Id, flowDisabled.Id] : [], topology.EnsuredSubscriptions);
+        client.Received(1).CreateProcessor(Arg.Any<string>(), topology.SubscriptionName(flowEnabled.Id), Arg.Any<ServiceBusProcessorOptions>());
+        client.DidNotReceive().CreateProcessor(Arg.Any<string>(), topology.SubscriptionName(flowDisabled.Id), Arg.Any<ServiceBusProcessorOptions>());
     }
 
     private const string FakeConnString =

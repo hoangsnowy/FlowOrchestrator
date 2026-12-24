@@ -25,6 +25,7 @@ internal sealed partial class FlowOrchestratorEngine
         step = ResolveStep(flow, step);
         var isRecheck = step.Inputs.Remove(RecheckInput);
         var isRetry = step.Inputs.Remove(RetryInput);
+        var onlyIfDue = step.Inputs.Remove(IfDueInput);
 
         // IStepInstance is itself an IExecutionContext, so a handler can read the trigger payload off
         // the step. Runtimes that rebuild the step from a slim envelope (Service Bus, and the InMemory
@@ -63,10 +64,21 @@ internal sealed partial class FlowOrchestratorEngine
             // FindStep — a dictionary hit for a top-level key, O(key length) for a loop child — the same
             // lookup the executor repeats. The flow-store read happens only on the miss.
             if (flow.Manifest.Steps.FindStep(step.Key) is null
-                && await TryHandBackStepUnknownToManifestAsync(ctx, flow, step, isRecheck, isRetry).ConfigureAwait(false))
+                && await TryHandBackStepUnknownToManifestAsync(ctx, flow, step, isRecheck, isRetry, onlyIfDue).ConfigureAwait(false))
             {
                 activity?.SetTag("flow.step.handed_back", true);
                 return null;
+            }
+
+            if (onlyIfDue)
+            {
+                if (await SkipUnlessDueAsync(ctx, flow, step).ConfigureAwait(false) is not { } due)
+                {
+                    activity?.SetTag("flow.step.not_due", true);
+                    return null;
+                }
+
+                step = due;
             }
 
             // Execute-time claim guard (v1.22+). Atomic INSERT into FlowStepClaims; only the first
@@ -1041,6 +1053,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="step">The step this worker was handed.</param>
     /// <param name="isRecheck">Whether the message carries <see cref="RecheckInput"/>.</param>
     /// <param name="isRetry">Whether the message carries <see cref="RetryInput"/>.</param>
+    /// <param name="onlyIfDue">Whether the message carries <see cref="IfDueInput"/>.</param>
     /// <returns>
     /// <see langword="true"/> when the step was redelivered and the caller must exit without claiming it;
     /// <see langword="false"/> when this worker holds the registered manifest (the step was removed from the
@@ -1062,7 +1075,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// too: a Skipped row cannot be undone, a redelivery can be repeated.
     /// </para>
     /// </remarks>
-    private async Task<bool> TryHandBackStepUnknownToManifestAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, bool isRecheck, bool isRetry)
+    private async Task<bool> TryHandBackStepUnknownToManifestAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, bool isRecheck, bool isRetry, bool onlyIfDue = false)
     {
         bool anotherVersionRegistered;
         try
@@ -1095,6 +1108,11 @@ internal sealed partial class FlowOrchestratorEngine
             step.Inputs[RetryInput] = true;
         }
 
+        if (onlyIfDue)
+        {
+            step.Inputs[IfDueInput] = true;
+        }
+
         // The ledger row is held; DispatchReservedStepAsync releases it if the runtime rejects the message,
         // and the throw makes the runtime retry this delivery.
         await DispatchReservedStepAsync(ctx, flow, step, UnknownStepRedeliveryDelay).ConfigureAwait(false);
@@ -1122,6 +1140,13 @@ internal sealed partial class FlowOrchestratorEngine
     private const string RetryInput = "__retry";
 
     /// <summary>
+    /// Input that marks the message of a step sent again because a replica that wanted to skip it could not record that
+    /// (<see cref="RecordClaimedSkipAsync"/>). Whether the step runs is for the manifest of the replica that gets it to say.
+    /// Removed before the inputs are used; see <see cref="SkipUnlessDueAsync"/>.
+    /// </summary>
+    private const string IfDueInput = "__ifDue";
+
+    /// <summary>
     /// Returns <paramref name="step"/> with the type and inputs of this replica's manifest when it was delivered without them;
     /// otherwise <paramref name="step"/> itself.
     /// </summary>
@@ -1134,17 +1159,21 @@ internal sealed partial class FlowOrchestratorEngine
     private static IStepInstance ResolveStep(IFlowDefinition flow, IStepInstance step)
         => step.Type != UnresolvedStepType || flow.Manifest.Steps.FindStep(step.Key) is not { } metadata || metadata.Type == UnresolvedStepType
             ? step
-            : new StepInstance(step.Key, metadata.Type)
-            {
-                RunId = step.RunId,
-                PrincipalId = step.PrincipalId,
-                TriggerData = step.TriggerData,
-                TriggerHeaders = step.TriggerHeaders,
-                JobId = step.JobId,
-                ScheduledTime = step.ScheduledTime,
-                Index = step.Index,
-                Inputs = new Dictionary<string, object?>(metadata.Inputs)
-            };
+            : WithManifestInputs(step, metadata);
+
+    /// <summary>A copy of <paramref name="step"/> with the type and inputs that <paramref name="metadata"/> declares.</summary>
+    private static StepInstance WithManifestInputs(IStepInstance step, StepMetadata metadata)
+        => new(step.Key, metadata.Type)
+        {
+            RunId = step.RunId,
+            PrincipalId = step.PrincipalId,
+            TriggerData = step.TriggerData,
+            TriggerHeaders = step.TriggerHeaders,
+            JobId = step.JobId,
+            ScheduledTime = step.ScheduledTime,
+            Index = step.Index,
+            Inputs = new Dictionary<string, object?>(metadata.Inputs)
+        };
 
     /// <summary>Whether the store has a terminal status for a step. One keyed read of one row, after a failed write only.</summary>
     private async Task<bool> IsRecordedTerminalAsync(Guid runId, string stepKey)

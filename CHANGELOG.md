@@ -86,6 +86,14 @@ Every step message carried a copy of the payload, which the engine does not use:
 above 256 KB, the limit of the Standard tier, failed to start a run, and smaller ones made every message larger than needed.
 The messages no longer contain it. Replicas from 2.0.0 on read both forms.
 
+### Fixed — with Service Bus, a flow enabled after the host had started lost its runs
+
+A flow that is disabled when a host starts gets no processor there, and until now it got no subscription either. When it was
+enabled later, the topic dropped its step messages and the runs stayed `Running`. With `AutoCreateTopology` on, every
+registered flow now gets its subscription. The steps wait on it for a host that starts after the flow was enabled, so
+restart the hosts after enabling a flow that was disabled when they started. If you create the topology yourself, create a
+subscription for disabled flows too.
+
 ### Fixed — a Service Bus host that stopped while it was busy could overrun its shutdown timeout
 
 - **The flows stopped one after another.** Each waited for its own running steps, while the flows after it went on starting
