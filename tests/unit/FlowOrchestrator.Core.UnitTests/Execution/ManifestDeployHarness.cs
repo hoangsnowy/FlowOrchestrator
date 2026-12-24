@@ -39,6 +39,12 @@ internal sealed class ManifestDeployHarness
     /// <summary>Handler type of the signal-gated step.</summary>
     public const string GateType = "Gate";
 
+    /// <summary>
+    /// One for all instances: each telemetry registers a meter with the process for good. An OTLP host needs time quadratic in their
+    /// number to start, and a few thousand of them kept the unit job busy for minutes.
+    /// </summary>
+    private static readonly FlowOrchestratorTelemetry Telemetry = new();
+
     private readonly List<IStepInstance> _queue = [];
     private readonly List<(int Replica, string StepKey)> _executions = [];
     private readonly Dictionary<int, FlowOrchestratorEngine> _engines = [];
@@ -313,7 +319,7 @@ internal sealed class ManifestDeployHarness
             [Store],
             new FlowRunControlOptions(),
             new FlowObservabilityOptions { EnableOpenTelemetry = false },
-            new FlowOrchestratorTelemetry(),
+            Telemetry,
             NullLogger<FlowOrchestratorEngine>.Instance,
             NoopFlowEventNotifier.Instance);
     }

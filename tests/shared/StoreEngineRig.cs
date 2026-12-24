@@ -23,6 +23,12 @@ namespace FlowOrchestrator.Testing.Shared;
 /// </remarks>
 internal sealed class StoreEngineRig
 {
+    /// <summary>
+    /// One for all instances: each telemetry registers a meter with the process for good. An OTLP host needs time quadratic in their
+    /// number to start, and a few thousand of them kept the unit job busy for minutes.
+    /// </summary>
+    private static readonly FlowOrchestratorTelemetry Telemetry = new();
+
     private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(60);
 
     private readonly IFlowDefinition _flow;
@@ -78,7 +84,7 @@ internal sealed class StoreEngineRig
             [controlStore],
             controlOptions,
             new FlowObservabilityOptions { EnableOpenTelemetry = false },
-            new FlowOrchestratorTelemetry(),
+            Telemetry,
             NullLogger<FlowOrchestratorEngine>.Instance,
             NoopFlowEventNotifier.Instance,
             signalStore: null,
