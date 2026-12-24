@@ -64,24 +64,7 @@ public sealed class RetryAndFaultFuzzTests
         var sim = new InterleavingSim(seed, faultRate: faultRate > 0 ? faultRate : 1e-9) { TraceSuffix = $".{shape}.{versionCount}.{faultRate:0.00}" };
         var random = sim.Random;
         var bad = new List<string>();
-        var limit = random.Next(1, 4);
-        var items = random.Next(1, 5);
-        var names = new[] { "a", "b", "c", "d", "e" };
-        var flows = new List<IFlowDefinition>();
-        for (var v = 0; v < versionCount; v++)
-        {
-            var body = Body(random, names, nested: shape == "nested");
-            if (shape == "top")
-            {
-                flows.Add(Flow(FlowId, $"{v + 1}", body));
-                continue;
-            }
-
-            var loop = Loop(limit, body);
-            loop.ForEach = Enumerable.Range(0, items).Cast<object?>().ToList();
-            flows.Add(Flow(FlowId, $"{v + 1}", new StepCollection { ["each"] = loop, ["z"] = Work("each") }));
-        }
-
+        var flows = Versions(random, shape, versionCount);
         var runId = Guid.Empty;
         sim.Outcome = (key, n) =>
         {
@@ -96,71 +79,7 @@ public sealed class RetryAndFaultFuzzTests
 
         await sim.StartReplicaAsync(0, flows[0], recover: false);
         runId = sim.Trigger(0);
-        var held = new List<(IStepInstance Step, string MessageId)>();
-        var queue = Field<List<(IStepInstance Step, string MessageId)>>(sim, "_queue");
-        var deployed = 1;
-        var retries = 0;
-        for (var i = 0; i < 20_000; i++)
-        {
-            if (deployed < versionCount && random.Next(60) == 0)
-            {
-                await sim.StartReplicaAsync(deployed, flows[deployed], recover: false);
-                deployed++;
-            }
-
-            if (retries < 12 && random.Next(4) == 0)
-            {
-                // Mostly a step whose dependents are still queued: the retry then meets what followed from the failure.
-                var replica = random.Next(deployed);
-                var steps = flows[replica].Manifest.Steps;
-                var queued = sim.QueuedKeys;
-                var failed = sim.Statuses(runId)
-                    .Where(p => p.Value == StepStatus.Failed && steps.FindStep(p.Key) is not null && (random.Next(12) == 0 || queued.Any(q => IsAfter(steps, q, p.Key))))
-                    .Select(p => p.Key).Order(StringComparer.Ordinal).ToList();
-                if (failed.Count > 0)
-                {
-                    retries++;
-                    var key = failed[random.Next(failed.Count)];
-                    sim.Retry(replica, runId, key);
-                    if (random.Next(5) > 0)
-                    {
-                        // The queue is slow: what follows from the failure arrives after the retry.
-                        held.AddRange(queue.Where(m => IsAfter(steps, m.Step.Key, key)));
-                        queue.RemoveAll(m => IsAfter(steps, m.Step.Key, key));
-                    }
-                }
-            }
-
-            if (random.Next(120) == 0)
-            {
-                // A minute passes. Workers that are alive renew their leases; then a host sweeps.
-                await LetTimePassAsync(sim, flows[random.Next(deployed)]);
-            }
-
-            if (held.Count > 0 && random.Next(150) == 0)
-            {
-                queue.AddRange(held);
-                held.Clear();
-            }
-
-            if (!sim.Step(workers: 3))
-            {
-                if (held.Count == 0)
-                {
-                    break;
-                }
-
-                queue.AddRange(held);
-                held.Clear();
-            }
-        }
-
-        if (deployed < versionCount)
-        {
-            await sim.StartReplicaAsync(deployed, flows[deployed], recover: false);
-        }
-
-        queue.AddRange(held);
+        await InterleaveAsync(sim, flows, runId);
         for (var v = 0; v < versionCount - 1; v++)
         {
             sim.StopReplica(v);
@@ -183,6 +102,110 @@ public sealed class RetryAndFaultFuzzTests
         // A retry that could not be sent throws to the operator; that is no violation.
         bad.AddRange(sim.Violations.Where(v => !v.Contains(nameof(TimeoutException), StringComparison.Ordinal)));
         return bad;
+    }
+
+    /// <summary>The versions of one flow, each with a random body.</summary>
+    private static List<IFlowDefinition> Versions(Random random, string shape, int count)
+    {
+        var limit = random.Next(1, 4);
+        var items = random.Next(1, 5);
+        var flows = new List<IFlowDefinition>();
+        for (var v = 1; v <= count; v++)
+        {
+            var body = Body(random, ["a", "b", "c", "d", "e"], nested: shape == "nested");
+            if (shape != "top")
+            {
+                var loop = Loop(limit, body);
+                loop.ForEach = Enumerable.Range(0, items).Cast<object?>().ToList();
+                body = new StepCollection { ["each"] = loop, ["z"] = Work("each") };
+            }
+
+            flows.Add(Flow(FlowId, $"{v}", body));
+        }
+
+        return flows;
+    }
+
+    /// <summary>Runs until nothing is queued, while the other versions are deployed, steps are retried, and time passes.</summary>
+    private static async Task InterleaveAsync(InterleavingSim sim, List<IFlowDefinition> flows, Guid runId)
+    {
+        var random = sim.Random;
+        var held = new List<(IStepInstance Step, string MessageId)>();
+        var queue = Field<List<(IStepInstance Step, string MessageId)>>(sim, "_queue");
+        var deployed = 1;
+        var retries = 0;
+        for (var i = 0; i < 20_000; i++)
+        {
+            if (deployed < flows.Count && random.Next(60) == 0)
+            {
+                await sim.StartReplicaAsync(deployed, flows[deployed], recover: false);
+                deployed++;
+            }
+
+            if (retries < 12 && random.Next(4) == 0 && RetrySomeStep(sim, flows, random.Next(deployed), runId, queue, held))
+            {
+                retries++;
+            }
+
+            if (random.Next(120) == 0)
+            {
+                // A minute passes. Workers that are alive renew their leases; then a host sweeps.
+                await LetTimePassAsync(sim, flows[random.Next(deployed)]);
+            }
+
+            var stepped = (held.Count == 0 || random.Next(150) != 0) && sim.Step(workers: 3);
+            if (!stepped)
+            {
+                if (held.Count == 0)
+                {
+                    break;
+                }
+
+                queue.AddRange(held);
+                held.Clear();
+            }
+        }
+
+        if (deployed < flows.Count)
+        {
+            await sim.StartReplicaAsync(deployed, flows[deployed], recover: false);
+        }
+
+        queue.AddRange(held);
+    }
+
+    /// <summary>
+    /// Retries a failed step, mostly one whose dependents are still queued: the retry then meets what followed from the failure. Often the
+    /// queue is slow as well, and those dependents arrive after the retry.
+    /// </summary>
+    private static bool RetrySomeStep(
+        InterleavingSim sim,
+        List<IFlowDefinition> flows,
+        int replica,
+        Guid runId,
+        List<(IStepInstance Step, string MessageId)> queue,
+        List<(IStepInstance Step, string MessageId)> held)
+    {
+        var random = sim.Random;
+        var steps = flows[replica].Manifest.Steps;
+        var queued = sim.QueuedKeys;
+        var failed = sim.Statuses(runId)
+            .Where(p => p.Value == StepStatus.Failed && steps.FindStep(p.Key) is not null && (random.Next(12) == 0 || queued.Any(q => IsAfter(steps, q, p.Key))))
+            .Select(p => p.Key).Order(StringComparer.Ordinal).ToList();
+        if (failed.Count == 0)
+        {
+            return false;
+        }
+
+        var key = failed[random.Next(failed.Count)];
+        sim.Retry(replica, runId, key);
+        if (random.Next(5) > 0)
+        {
+            held.AddRange(queue.Where(m => IsAfter(steps, m.Step.Key, key)));
+            queue.RemoveAll(m => IsAfter(steps, m.Step.Key, key));
+        }
+
+        return true;
     }
 
     private static string Rows(InterleavingSim sim, Guid runId)

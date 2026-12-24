@@ -810,8 +810,14 @@ internal sealed partial class FlowOrchestratorEngine
 
         await DisarmUndeliveredSignalWaiterAsync(ctx.RunId, stepKey).ConfigureAwait(false);
         var control = await _runControlStore.GetRunControlAsync(ctx.RunId).ConfigureAwait(false);
+        if (control is null)
+        {
+            return;
+        }
+
         // The store sets CancelRequested for a timeout as well, and keeps a cancel by the user when the deadline is extended.
-        if (control?.TimedOutAtUtc is not null || (control is { CancelRequested: false } && control.TimeoutAtUtc <= DateTimeOffset.UtcNow))
+        var isTimeUp = control.TimedOutAtUtc is not null || (!control.CancelRequested && control.TimeoutAtUtc <= DateTimeOffset.UtcNow);
+        if (isTimeUp)
         {
             await _runControlStore.ExtendDeadlineAsync(ctx.RunId, ResolveTimeoutAtUtc(ctx.TriggerData)).ConfigureAwait(false);
         }

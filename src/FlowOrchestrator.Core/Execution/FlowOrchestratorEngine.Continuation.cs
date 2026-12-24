@@ -741,19 +741,10 @@ internal sealed partial class FlowOrchestratorEngine
     /// <returns><see langword="true"/> when there was one.</returns>
     private async Task<bool> AddSkippedByOthersAsync(Guid runId, List<string> refused, List<string> skipped)
     {
-        var any = false;
         var rows = await _runtimeStore.GetStepStatusesAsync(runId, refused).ConfigureAwait(false);
-        // foreach on purpose (CLAUDE.md hot-path rule): no closure per blocked step.
-        foreach (var key in refused)
-        {
-            if (rows.TryGetValue(key, out var status) && status == StepStatus.Skipped)
-            {
-                skipped.Add(key);
-                any = true;
-            }
-        }
-
-        return any;
+        var before = skipped.Count;
+        skipped.AddRange(refused.Where(key => rows.TryGetValue(key, out var status) && status == StepStatus.Skipped));
+        return skipped.Count > before;
     }
 
     /// <summary>
