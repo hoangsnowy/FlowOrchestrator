@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Dapper;
+using FlowOrchestrator.Core.Storage;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 
@@ -69,6 +70,66 @@ public sealed class SqlMigratorConcurrentStartTests : IClassFixture<SqlServerFix
         Assert.Equal(0, falseBuildFailures);
         Assert.Equal(2, await SearchIndexCountAsync(cs));
     }
+
+    [Fact]
+    public async Task Upgrade_from_2_1_beside_an_open_transaction_lets_writers_through_and_finishes_when_it_ends()
+    {
+        // Arrange — the schema of 2.1 with a run in it, and a transaction that has written to FlowRuns and stays open.
+        var cs = await CreateSeededDatabaseWithoutSearchIndexesAsync(seedRuns: 1);
+        using (var initial = new FlowOrchestratorSqlMigrator(cs, new CapturingLogger()))
+        {
+            await initial.StartAsync(CancellationToken.None);
+            await initial.BackgroundIndexBuild;
+        }
+
+        var oldRun = Guid.NewGuid();
+        await using var holder = new SqlConnection(cs);
+        await holder.OpenAsync();
+        await holder.ExecuteAsync(
+            """
+            DROP TABLE FlowManifestVersions, FlowStepParks;
+            ALTER TABLE FlowRuns DROP COLUMN ManifestHash, FlowVersion;
+            ALTER TABLE FlowServers DROP COLUMN HonoursPins;
+            """);
+        await InsertRunAsOf21Async(holder, oldRun);
+        await using var open = holder.BeginTransaction();
+        await holder.ExecuteAsync("UPDATE FlowRuns SET FlowName = 'held' WHERE Id = @oldRun", new { oldRun }, open);
+        var log = new CapturingLogger();
+        using var upgrade = new FlowOrchestratorSqlMigrator(cs, log);
+
+        // Act — a host of 2.1 goes on writing while the new host waits for the table.
+        var start = upgrade.StartAsync(CancellationToken.None);
+        while (!log.Entries.Any(e => e.EventId == 7221) && !start.IsCompleted)
+        {
+            await Task.Delay(50);
+        }
+
+        var writtenBeside = await OutcomeWithinBudgetAsync(Task.Run(async () =>
+        {
+            await using var writer = new SqlConnection(cs);
+            await InsertRunAsOf21Async(writer, Guid.NewGuid());
+        }));
+        var waited = !start.IsCompleted;
+        await open.CommitAsync();
+        var startFailure = await OutcomeWithinBudgetAsync(start);
+
+        // Assert
+        Assert.True(waited, "The migration did not have to wait, so the test proved nothing.");
+        Assert.True(writtenBeside is null, $"A write waited behind the migration: {writtenBeside}");
+        Assert.True(startFailure is null, startFailure);
+        var store = new SqlFlowRunStore(cs);
+        Assert.Equal(new RunPin { RunExists = true }, await store.GetRunPinAsync(oldRun));
+        await InsertRunAsOf21Async(holder, Guid.NewGuid());
+        await upgrade.BackgroundIndexBuild.WaitAsync(Budget);
+    }
+
+    /// <summary>The insert of 2.1, whose hosts go on running beside a migrated schema.</summary>
+    private static Task InsertRunAsOf21Async(SqlConnection connection, Guid runId) => connection.ExecuteAsync(
+        """
+        INSERT INTO FlowRuns (Id, FlowId, FlowName, Status, TriggerKey, TriggerDataJson, BackgroundJobId, StartedAt, SourceRunId)
+        VALUES (@runId, @runId, 'Upgrade', 'Running', 'manual', NULL, NULL, SYSDATETIMEOFFSET(), NULL)
+        """,
+        new { runId });
 
     [Fact]
     public async Task Host_starting_beside_an_in_flight_online_build_neither_waits_nor_stalls_writers_nor_builds_again()

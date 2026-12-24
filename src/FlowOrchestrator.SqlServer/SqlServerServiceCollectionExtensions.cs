@@ -33,6 +33,7 @@ public static class SqlServerServiceCollectionExtensions
         builder.Services.AddSingleton<IFlowRunRuntimeStore>(sp => sp.GetRequiredService<SqlFlowRunStore>());
         builder.Services.AddSingleton<IFlowRunControlStore>(sp => sp.GetRequiredService<SqlFlowRunStore>());
         builder.Services.AddSingleton<IFlowRetentionStore>(sp => sp.GetRequiredService<SqlFlowRunStore>());
+        builder.Services.AddSingleton<IFlowManifestPinStore>(sp => sp.GetRequiredService<SqlFlowRunStore>());
 
         builder.Services.AddSingleton<SqlOutputsRepository>(_ => new SqlOutputsRepository(connectionString));
         builder.Services.AddSingleton<IOutputsRepository>(sp => sp.GetRequiredService<SqlOutputsRepository>());

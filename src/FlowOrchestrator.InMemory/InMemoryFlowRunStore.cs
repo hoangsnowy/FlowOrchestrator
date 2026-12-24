@@ -11,7 +11,7 @@ namespace FlowOrchestrator.InMemory;
 /// Uses <see cref="System.Collections.Concurrent.ConcurrentDictionary{TKey,TValue}"/> for concurrent access.
 /// All data is held in process memory and lost on restart.
 /// </summary>
-internal sealed class InMemoryFlowRunStore :
+internal sealed partial class InMemoryFlowRunStore :
     IFlowRunStore,
     IFlowRunRuntimeStore,
     IFlowRunControlStore,
@@ -960,6 +960,7 @@ internal sealed class InMemoryFlowRunStore :
                     || entry.JobId is not null
                     || entry.At > cutoff
                     || _stepClaims.ContainsKey(key)
+                    || IsParked(key)
                     || (_steps.TryGetValue(key, out var step) && !IsOpenStatus(step.Status))
                     || !_stepDispatches.TryUpdate(key, entry with { At = now }, entry))
                 {
@@ -1360,6 +1361,7 @@ internal sealed class InMemoryFlowRunStore :
                     || expiresAt >= now
                     || (state.RedeliveredAt is { } at && at > backoffCutoff)
                     || !_stepClaims.ContainsKey(key)
+                    || IsParked(key)
                     || !_runs.TryGetValue(key.RunId, out var run)
                     || run.Status != "Running"
                     || (_steps.TryGetValue(key, out var step) && IsTerminal(step.Status)))
@@ -1821,6 +1823,8 @@ internal sealed class InMemoryFlowRunStore :
             _dispatchesByRun.TryRemove(runId, out _);
             _openStepsByRun.TryRemove(runId, out _);
             _loopProgressByRun.TryRemove(runId, out _);
+            _pins.TryRemove(runId, out _);
+            _parksByRun.TryRemove(runId, out _);
         }
 
         foreach (var key in _steps.Keys.Where(k => obsolete.Contains(k.RunId)).ToArray())

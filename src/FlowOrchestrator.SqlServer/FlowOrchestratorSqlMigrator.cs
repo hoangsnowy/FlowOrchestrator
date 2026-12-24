@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -165,6 +166,8 @@ public sealed partial class FlowOrchestratorSqlMigrator : IHostedService, IDispo
             cmd.CommandText = MigrationSql;
             await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
+
+        await AddPinColumnsAsync(cancellationToken).ConfigureAwait(false);
 
         // Separate batch: the computed columns reference FlowRuns columns, which must exist when it compiles.
         await using (var cmd = conn.CreateCommand())
@@ -514,6 +517,9 @@ public sealed partial class FlowOrchestratorSqlMigrator : IHostedService, IDispo
     [LoggerMessage(EventId = 7207, Level = LogLevel.Warning, Message = "FlowRuns has {Rows} rows and this SQL Server edition cannot build indexes online, so the run-search indexes were not built at startup. Run search works but is slower until you run, in a maintenance window: {Ddl}")]
     private partial void LogIndexesSkipped(long rows, string ddl);
 
+    [LoggerMessage(EventId = 7221, Level = LogLevel.Information, Message = "Adding the columns for pinned runs has to wait for a transaction that is using FlowRuns or FlowServers: {Reason} Trying again.")]
+    private partial void LogPinColumnsWaiting(string reason);
+
     [LoggerMessage(EventId = 7216, Level = LogLevel.Information, Message = "Building the open-step index IX_FlowSteps_RunId_Open online in the background ({Rows} steps); the completion gate's open-row check reads each run's rows until it exists.")]
     private partial void LogBuildingOpenStepIndexOnline(long rows);
 
@@ -858,5 +864,93 @@ public sealed partial class FlowOrchestratorSqlMigrator : IHostedService, IDispo
         -- The server that ran each attempt (2.0); NULL on skips and on rows written before the column existed.
         IF COL_LENGTH(N'FlowStepAttempts', N'ServerId') IS NULL
             ALTER TABLE [FlowStepAttempts] ADD [ServerId] NVARCHAR(128) NULL;
+
+        -- Pinned runs (2.2): the versions of each flow's steps. SnapshotJson is hashed again when it is read, so it is kept as written.
+        IF NOT EXISTS (SELECT * FROM sys.tables WHERE name = 'FlowManifestVersions')
+        BEGIN
+            CREATE TABLE [FlowManifestVersions] (
+                [FlowId]         UNIQUEIDENTIFIER NOT NULL,
+                [ManifestHash]   CHAR(64) COLLATE Latin1_General_BIN2 NOT NULL,
+                [FlowVersion]    NVARCHAR(64)     NOT NULL,
+                [FormatVersion]  TINYINT          NOT NULL,
+                [SnapshotJson]   NVARCHAR(MAX)    NOT NULL,
+                [CreatedAt]      DATETIMEOFFSET   NOT NULL DEFAULT SYSDATETIMEOFFSET(),
+                CONSTRAINT PK_FlowManifestVersions PRIMARY KEY ([FlowId], [ManifestHash])
+            );
+        END
+
+        -- Steps of pinned runs that this deployment cannot run, with the message that was to start them. Normally empty.
+        IF NOT EXISTS (SELECT * FROM sys.tables WHERE name = 'FlowStepParks')
+        BEGIN
+            CREATE TABLE [FlowStepParks] (
+                [RunId]          UNIQUEIDENTIFIER NOT NULL,
+                [StepKey]        NVARCHAR(256)    NOT NULL,
+                [ParkId]         UNIQUEIDENTIFIER NOT NULL,
+                [FlowId]         UNIQUEIDENTIFIER NOT NULL,
+                [StepType]       NVARCHAR(256)    NOT NULL,
+                [InputsJson]     NVARCHAR(MAX)    NULL,
+                [IsRetry]        BIT              NOT NULL,
+                [Reason]         TINYINT          NOT NULL,
+                [Detail]         NVARCHAR(512)    NULL,
+                [FirstParkedAt]  DATETIMEOFFSET   NOT NULL,
+                [NextAttemptAt]  DATETIMEOFFSET   NOT NULL,
+                [WokenAt]        DATETIMEOFFSET   NULL,
+                [ReportedAt]     DATETIMEOFFSET   NULL,
+                CONSTRAINT PK_FlowStepParks PRIMARY KEY ([RunId], [StepKey])
+            );
+            CREATE INDEX IX_FlowStepParks_NextAttemptAt ON [FlowStepParks]([NextAttemptAt]);
+        END
         """;
+
+    /// <summary>
+    /// The columns 2.2 adds to tables of earlier versions. Not part of <see cref="MigrationSql"/>: adding a column needs the whole table for a moment,
+    /// and while that request waits for a transaction that is open on <c>FlowRuns</c>, every other statement on the table waits behind it.
+    /// <see cref="AddPinColumnsAsync"/> gives up after a short wait and tries again. <c>ManifestHash</c> is NULL for a run that follows the latest
+    /// manifest; without a default, no row is rewritten.
+    /// </summary>
+    internal const string PinColumnsSql = """
+        SET LOCK_TIMEOUT 2000;
+        IF COL_LENGTH(N'FlowRuns', N'ManifestHash') IS NULL
+            ALTER TABLE [FlowRuns] ADD [ManifestHash] CHAR(64) COLLATE Latin1_General_BIN2 NULL;
+        IF COL_LENGTH(N'FlowRuns', N'FlowVersion') IS NULL
+            ALTER TABLE [FlowRuns] ADD [FlowVersion] NVARCHAR(64) NULL;
+        IF COL_LENGTH(N'FlowServers', N'HonoursPins') IS NULL
+            ALTER TABLE [FlowServers] ADD [HonoursPins] BIT NULL;
+        """;
+
+    /// <summary>SQL Server's "lock request time out period exceeded" error number.</summary>
+    private const int LockTimeoutErrorNumber = 1222;
+
+    /// <summary>"Column names in each table must be unique": another host added the column between the check and the statement.</summary>
+    private const int DuplicateColumnErrorNumber = 2705;
+
+    /// <summary>How long <see cref="AddPinColumnsAsync"/> goes on trying.</summary>
+    private static readonly TimeSpan PinColumnsTimeout = TimeSpan.FromMinutes(1);
+
+    /// <summary>Adds the columns of <see cref="PinColumnsSql"/>, again and again while a table is busy.</summary>
+    /// <param name="cancellationToken">Host start-up cancellation.</param>
+    /// <remarks>On a schema that has them, one round trip that locks nothing.</remarks>
+    private async Task AddPinColumnsAsync(CancellationToken cancellationToken)
+    {
+        var started = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            try
+            {
+                // A connection of its own, for the lock timeout.
+                await using var conn = new SqlConnection(_connectionString);
+                await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+                await using var cmd = conn.CreateCommand();
+                cmd.CommandText = PinColumnsSql;
+                await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (SqlException ex) when (ex.Number is LockTimeoutErrorNumber or DeadlockVictimErrorNumber or DuplicateColumnErrorNumber
+                && Stopwatch.GetElapsedTime(started) < PinColumnsTimeout)
+            {
+                LogPinColumnsWaiting(ex.Message);
+                await Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
 }

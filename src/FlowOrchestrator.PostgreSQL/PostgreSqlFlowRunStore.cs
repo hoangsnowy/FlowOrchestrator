@@ -10,7 +10,7 @@ namespace FlowOrchestrator.PostgreSQL;
 /// Dapper-based PostgreSQL implementation of all run storage interfaces.
 /// Uses PostgreSQL's <c>INSERT ... ON CONFLICT DO NOTHING</c> for atomic step claim deduplication.
 /// </summary>
-internal sealed class PostgreSqlFlowRunStore :
+internal sealed partial class PostgreSqlFlowRunStore :
     IFlowRunStore,
     IFlowRunRuntimeStore,
     IFlowRunControlStore,
@@ -801,6 +801,7 @@ internal sealed class PostgreSqlFlowRunStore :
                   AND NOT EXISTS (
                       SELECT 1 FROM flow_step_claims c
                       WHERE c.run_id = d.run_id AND c.step_key = d.step_key)
+                  AND NOT EXISTS (SELECT 1 FROM flow_step_parks p WHERE p.run_id = d.run_id AND p.step_key = d.step_key)
                   AND NOT EXISTS (
                       SELECT 1 FROM flow_steps s
                       WHERE s.run_id = d.run_id AND s.step_key = d.step_key AND s.status NOT IN ('Pending', 'Running'))
@@ -1348,6 +1349,7 @@ internal sealed class PostgreSqlFlowRunStore :
                   AND EXISTS (
                       SELECT 1 FROM flow_step_claims c
                       WHERE c.run_id = l.run_id AND c.step_key = l.step_key)
+                  AND NOT EXISTS (SELECT 1 FROM flow_step_parks p WHERE p.run_id = l.run_id AND p.step_key = l.step_key)
                   AND NOT EXISTS (
                       SELECT 1 FROM flow_steps s
                       WHERE s.run_id = l.run_id AND s.step_key = l.step_key AND s.status NOT IN ('Running', 'Pending'))
@@ -1951,6 +1953,12 @@ internal sealed class PostgreSqlFlowRunStore :
             DELETE FROM flow_signal_waiters fsw
             USING flow_runs fr
             WHERE fr.id = fsw.run_id
+              AND fr.completed_at IS NOT NULL
+              AND fr.completed_at < @CutoffUtc;
+
+            DELETE FROM flow_step_parks fsp
+            USING flow_runs fr
+            WHERE fr.id = fsp.run_id
               AND fr.completed_at IS NOT NULL
               AND fr.completed_at < @CutoffUtc;
 

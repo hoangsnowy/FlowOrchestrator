@@ -48,6 +48,12 @@ public sealed record FlowServerRecord
     public int FlowCount { get; init; }
 
     /// <summary>
+    /// Whether the process executes pinned runs on their own manifest version (<c>UseManifestPinning()</c>). <see langword="null"/>
+    /// means that it does not: a version before 2.2, or a store that does not keep the value.
+    /// </summary>
+    public bool? HonoursPins { get; init; }
+
+    /// <summary>
     /// The store's clock at the moment <see cref="IFlowServerStore.GetServersAsync"/> read the row, or
     /// <see langword="null"/> when the store does not report it.
     /// </summary>

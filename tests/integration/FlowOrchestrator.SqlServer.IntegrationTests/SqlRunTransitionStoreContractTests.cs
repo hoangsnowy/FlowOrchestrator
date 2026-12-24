@@ -150,24 +150,11 @@ public sealed class SqlRunTransitionStoreContractTests(SqlServerFixture fixture)
 public sealed class SqlRunTransitionStoreContractSnapshotTests(SqlServerFixture fixture)
     : RunTransitionStoreContract, IClassFixture<SqlServerFixture>, IAsyncLifetime
 {
-    private const string Database = "transitions_rcsi";
     private string _connectionString = string.Empty;
 
     /// <inheritdoc/>
     public async ValueTask InitializeAsync()
-    {
-        _connectionString = new SqlConnectionStringBuilder(fixture.ConnectionString) { InitialCatalog = Database }.ConnectionString;
-        await using var master = new SqlConnection(fixture.ConnectionString);
-        if (await master.ExecuteScalarAsync<int?>("SELECT DB_ID(@Database)", new { Database }) is not null)
-        {
-            return;
-        }
-
-        await master.ExecuteAsync($"CREATE DATABASE [{Database}]; ALTER DATABASE [{Database}] SET READ_COMMITTED_SNAPSHOT ON;");
-        var migrator = new FlowOrchestratorSqlMigrator(_connectionString, NullLogger<FlowOrchestratorSqlMigrator>.Instance);
-        await migrator.StartAsync(CancellationToken.None);
-        await migrator.BackgroundIndexBuild;
-    }
+        => _connectionString = await SqlTransitionStores.EnsureSnapshotDatabaseAsync(fixture.ConnectionString);
 
     /// <inheritdoc/>
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
@@ -187,6 +174,24 @@ internal static class SqlTransitionStores
         await using var connection = new SqlConnection(connectionString);
         return await connection.ExecuteScalarAsync<long>(
             "SELECT cntr_value FROM sys.dm_os_performance_counters WHERE counter_name LIKE 'Number of Deadlocks/sec%' AND instance_name LIKE '[_]Total%'");
+    }
+
+    /// <summary>Creates a second, migrated database with <c>READ_COMMITTED_SNAPSHOT</c> on the same server, once.</summary>
+    /// <returns>Its connection string.</returns>
+    public static async Task<string> EnsureSnapshotDatabaseAsync(string serverConnectionString)
+    {
+        const string database = "transitions_rcsi";
+        var connectionString = new SqlConnectionStringBuilder(serverConnectionString) { InitialCatalog = database }.ConnectionString;
+        await using var master = new SqlConnection(serverConnectionString);
+        if (await master.ExecuteScalarAsync<int?>("SELECT DB_ID(@database)", new { database }) is null)
+        {
+            await master.ExecuteAsync($"CREATE DATABASE [{database}]; ALTER DATABASE [{database}] SET READ_COMMITTED_SNAPSHOT ON;");
+            var migrator = new FlowOrchestratorSqlMigrator(connectionString, NullLogger<FlowOrchestratorSqlMigrator>.Instance);
+            await migrator.StartAsync(CancellationToken.None);
+            await migrator.BackgroundIndexBuild;
+        }
+
+        return connectionString;
     }
 
     public static FrontierStores Create(string connectionString)

@@ -14,7 +14,7 @@ namespace FlowOrchestrator.SqlServer;
 /// Step claim deduplication uses a <c>MERGE WITH (HOLDLOCK, UPDLOCK)</c> insert-if-absent, so concurrent
 /// claimers of one step get exactly one <see langword="true"/> and never a duplicate-key error.
 /// </summary>
-internal sealed class SqlFlowRunStore :
+internal sealed partial class SqlFlowRunStore :
     IFlowRunStore,
     IFlowRunRuntimeStore,
     IFlowRunControlStore,
@@ -54,24 +54,32 @@ internal sealed class SqlFlowRunStore :
     public async Task<FlowRunRecord> StartRunAsync(Guid flowId, string flowName, Guid runId, string triggerKey, string? triggerData, string? jobId, Guid? sourceRunId = null)
     {
         await using var conn = new SqlConnection(_connectionString);
+        return await InsertRunAsync(conn, flowId, flowName, runId, triggerKey, triggerData, jobId, sourceRunId, manifestHash: null, flowVersion: null, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    /// <summary>Inserts a run, pinned to a version or not, and makes it searchable.</summary>
+    private async Task<FlowRunRecord> InsertRunAsync(
+        SqlConnection conn, Guid flowId, string flowName, Guid runId, string triggerKey, string? triggerData, string? jobId, Guid? sourceRunId,
+        string? manifestHash, string? flowVersion, CancellationToken cancellationToken)
+    {
         var tokens = _tokenIndex?.TokenizeRun(triggerData);
-        if (tokens is null)
+        var parameters = new
         {
-            await conn.ExecuteAsync("""
-                INSERT INTO FlowRuns (Id, FlowId, FlowName, Status, TriggerKey, TriggerDataJson, BackgroundJobId, StartedAt, SourceRunId)
-                VALUES (@Id, @FlowId, @FlowName, 'Running', @TriggerKey, @TriggerDataJson, @BackgroundJobId, SYSDATETIMEOFFSET(), @SourceRunId)
-                """, new { Id = runId, FlowId = flowId, FlowName = flowName, TriggerKey = triggerKey, TriggerDataJson = triggerData, BackgroundJobId = jobId, SourceRunId = sourceRunId });
-        }
-        else
-        {
-            // Same round trip; the token insert is its own best-effort statement after the run row.
-            await conn.ExecuteAsync("""
-                DECLARE @SearchStartedAt DATETIMEOFFSET = SYSDATETIMEOFFSET();
-                INSERT INTO FlowRuns (Id, FlowId, FlowName, Status, TriggerKey, TriggerDataJson, BackgroundJobId, StartedAt, SourceRunId)
-                VALUES (@SearchRunId, @FlowId, @FlowName, 'Running', @TriggerKey, @TriggerDataJson, @BackgroundJobId, @SearchStartedAt, @SourceRunId);
-                """ + SqlServerRunSearchTokenIndex.InsertTokensSql,
-                new { SearchRunId = runId, FlowId = flowId, FlowName = flowName, TriggerKey = triggerKey, TriggerDataJson = triggerData, BackgroundJobId = jobId, SourceRunId = sourceRunId, SearchTokens = tokens });
-        }
+            SearchRunId = runId,
+            FlowId = flowId,
+            FlowName = flowName,
+            TriggerKey = triggerKey,
+            TriggerDataJson = triggerData,
+            BackgroundJobId = jobId,
+            SourceRunId = sourceRunId,
+            ManifestHash = manifestHash is null ? new DbString { IsAnsi = true, IsFixedLength = true, Length = 64 } : Hash(manifestHash),
+            FlowVersion = flowVersion,
+            SearchTokens = tokens
+        };
+
+        // Same round trip; the token insert is its own best-effort statement after the run row. XACT_ABORT, so that it does not run for an
+        // id that is another run's.
+        await conn.ExecuteAsync(new CommandDefinition(tokens is null ? InsertRunSql : InsertRunSql + SqlServerRunSearchTokenIndex.InsertTokensSql, parameters, cancellationToken: cancellationToken)).ConfigureAwait(false);
 
         var run = (await GetRunCoreAsync(conn, runId))!;
         if (_externalIndex is { } index)
@@ -82,6 +90,14 @@ internal sealed class SqlFlowRunStore :
 
         return run;
     }
+
+    private const string InsertRunSql = """
+            SET XACT_ABORT ON;
+            DECLARE @SearchStartedAt DATETIMEOFFSET = SYSDATETIMEOFFSET();
+            INSERT INTO FlowRuns (Id, FlowId, FlowName, Status, TriggerKey, TriggerDataJson, BackgroundJobId, StartedAt, SourceRunId, ManifestHash, FlowVersion)
+            VALUES (@SearchRunId, @FlowId, @FlowName, 'Running', @TriggerKey, @TriggerDataJson, @BackgroundJobId, @SearchStartedAt, @SourceRunId, @ManifestHash, @FlowVersion);
+
+            """;
 
     /// <summary>Awaits a write to an external search index and swallows its failure: an index must never fail the durable write it follows.</summary>
     private static async ValueTask IndexBestEffortAsync(Func<ValueTask> write)
@@ -901,6 +917,7 @@ internal sealed class SqlFlowRunStore :
               AND NOT EXISTS (
                   SELECT 1 FROM FlowStepClaims AS c
                   WHERE c.RunId = d.RunId AND c.StepKey = d.StepKey)
+              AND NOT EXISTS (SELECT 1 FROM FlowStepParks AS p WHERE p.RunId = d.RunId AND p.StepKey = d.StepKey)
               AND NOT EXISTS (
                   SELECT 1 FROM FlowSteps AS s
                   WHERE s.RunId = d.RunId AND s.StepKey = d.StepKey AND s.Status NOT IN ('Pending', 'Running'));
@@ -1530,6 +1547,7 @@ internal sealed class SqlFlowRunStore :
               AND EXISTS (
                   SELECT 1 FROM FlowStepClaims AS c
                   WHERE c.RunId = l.RunId AND c.StepKey = l.StepKey)
+              AND NOT EXISTS (SELECT 1 FROM FlowStepParks AS p WHERE p.RunId = l.RunId AND p.StepKey = l.StepKey)
               AND NOT EXISTS (
                   SELECT 1 FROM FlowSteps AS s
                   WHERE s.RunId = l.RunId AND s.StepKey = l.StepKey AND s.Status NOT IN ('Running', 'Pending'));
@@ -2149,6 +2167,12 @@ internal sealed class SqlFlowRunStore :
             DELETE fsw
             FROM FlowSignalWaiters fsw
             INNER JOIN FlowRuns fr ON fr.Id = fsw.RunId
+            WHERE fr.CompletedAt IS NOT NULL
+              AND fr.CompletedAt < @CutoffUtc;
+
+            DELETE fsp
+            FROM FlowStepParks fsp
+            INNER JOIN FlowRuns fr ON fr.Id = fsp.RunId
             WHERE fr.CompletedAt IS NOT NULL
               AND fr.CompletedAt < @CutoffUtc;
 
