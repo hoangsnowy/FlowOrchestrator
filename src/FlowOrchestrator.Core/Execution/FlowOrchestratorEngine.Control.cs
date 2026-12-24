@@ -231,15 +231,14 @@ internal sealed partial class FlowOrchestratorEngine
     /// <summary>Completes the run with <paramref name="status"/> unless a step is in flight.</summary>
     /// <param name="runId">The run to complete.</param>
     /// <param name="status">The terminal run status.</param>
-    /// <param name="decidedOn">See <see cref="RunCompletion.DecidedOn"/>.</param>
-    private async Task TryCompleteRunAsync(Guid runId, string status, IReadOnlyDictionary<string, StepStatus>? decidedOn = null)
+    private async Task TryCompleteRunAsync(Guid runId, string status)
     {
         if (await HasInFlightWorkAsync(runId).ConfigureAwait(false))
         {
             return;
         }
 
-        await CompleteActiveRunAsync(new RunCompletion(runId, status) { DecidedOn = decidedOn }).ConfigureAwait(false);
+        await CompleteActiveRunAsync(new RunCompletion(runId, status)).ConfigureAwait(false);
     }
 
     /// <summary>
