@@ -27,6 +27,12 @@ namespace FlowOrchestrator.Core.Tests.Execution;
 /// </remarks>
 internal sealed class LoopBarrierEngineHarness
 {
+    /// <summary>
+    /// One for all instances: each telemetry registers a meter with the process for good. An OTLP host needs time quadratic in their
+    /// number to start, and a few thousand of them kept the unit job busy for minutes.
+    /// </summary>
+    private static readonly FlowOrchestratorTelemetry Telemetry = new();
+
     private readonly IFlowDefinition _flow;
     private readonly List<IStepInstance> _pending = [];
     private readonly List<string> _enqueued = [];
@@ -132,7 +138,7 @@ internal sealed class LoopBarrierEngineHarness
             [controlStore?.Invoke(Store) ?? Store],
             runControlOptions ?? new FlowRunControlOptions(),
             new FlowObservabilityOptions { EnableOpenTelemetry = false },
-            new FlowOrchestratorTelemetry(),
+            Telemetry,
             Substitute.For<ILogger<FlowOrchestratorEngine>>(),
             eventNotifier ?? NoopFlowEventNotifier.Instance);
     }
