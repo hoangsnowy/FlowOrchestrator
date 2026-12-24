@@ -18,7 +18,8 @@ namespace FlowOrchestrator.ServiceBus;
 /// registered flow at <see cref="StartAsync"/> time when
 /// <see cref="ServiceBusRuntimeOptions.AutoCreateTopology"/> is true. Subscriptions filter on
 /// the message's <c>FlowId</c> application property so steps for one flow never enter another
-/// flow's processor.
+/// flow's processor. A flow that is disabled gets its subscription as well, but no processor: the topic drops a message that
+/// no subscription takes, so the steps of a flow that is enabled later would be lost.
 /// <para>
 /// Hot-add of flows at runtime is not supported in this version — the set of processors is
 /// fixed at <see cref="StartAsync"/>.
@@ -84,17 +85,6 @@ internal sealed partial class ServiceBusFlowProcessorHostedService : IHostedServ
 
         foreach (var flow in _flows.Flows)
         {
-            // Skip processor creation for disabled flows. Re-enabling at runtime requires
-            // an app restart for the SB processor to come up — documented as a hotfix-time
-            // limitation; full hot-reload is a follow-up.
-            if (disabledIds.Contains(flow.Id))
-            {
-                _logger.LogInformation(
-                    "Skipping Service Bus processor for flow {FlowId}: flow is disabled.",
-                    flow.Id);
-                continue;
-            }
-
             // Per-flow isolation: a topology or StartProcessing failure for ONE flow (e.g. a
             // transient management-plane error on EnsureSubscriptionAsync, or a topic that was
             // deleted out-of-band) must not abort host startup and take down processing for the
@@ -105,6 +95,14 @@ internal sealed partial class ServiceBusFlowProcessorHostedService : IHostedServ
                 if (_options.AutoCreateTopology)
                 {
                     await _topology.EnsureSubscriptionAsync(flow.Id, cancellationToken).ConfigureAwait(false);
+                }
+
+                // No processor for a disabled flow. When it is enabled later, its steps wait on the subscription for a host
+                // that starts after that.
+                if (disabledIds.Contains(flow.Id))
+                {
+                    LogDisabledFlowSkipped(_logger, flow.Id);
+                    continue;
                 }
 
                 var processor = _client.CreateProcessor(
@@ -135,7 +133,7 @@ internal sealed partial class ServiceBusFlowProcessorHostedService : IHostedServ
                 // OperationCanceledException catch above. The `when` filter keeps this off
                 // CodeQL's generic-catch rule, matching the repo's established convention.
                 _logger.LogError(ex,
-                    "Failed to start Service Bus processor for flow {FlowId}; skipping it. Other flows are unaffected.",
+                    "Could not set up the Service Bus subscription or processor of flow {FlowId}; skipping it. Other flows are unaffected.",
                     flow.Id);
             }
         }
@@ -278,6 +276,9 @@ internal sealed partial class ServiceBusFlowProcessorHostedService : IHostedServ
             try { await processor.DisposeAsync().AsTask().WaitAsync(DisposeTimeout).ConfigureAwait(false); } catch (Exception ex) when (ex is not null) { /* swallow */ }
         }
     }
+
+    [LoggerMessage(EventId = 3173, Level = LogLevel.Information, Message = "No Service Bus processor for flow {FlowId}: the flow is disabled. When it is enabled, its steps wait on their subscription until a host is started.")]
+    private static partial void LogDisabledFlowSkipped(ILogger logger, Guid flowId);
 
     [LoggerMessage(EventId = 3156, Level = LogLevel.Warning, Message = "The Service Bus processor of flow {FlowId} still had steps running when the host's shutdown timeout ran out. They are cut off and run again once their execution lease expires. Raise HostOptions.ShutdownTimeout above the duration of the longest step.")]
     private static partial void LogStopTimedOut(ILogger logger, Exception ex, Guid flowId);

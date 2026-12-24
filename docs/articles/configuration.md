@@ -111,7 +111,11 @@ the at-least-once delivery model of Service Bus correct.
 `AutoCreateTopology = true` (default) creates topic / queue / subscriptions via
 `ServiceBusAdministrationClient` at startup — requires Manage rights on the connection
 string. Set to `false` when topology is provisioned via IaC (Bicep / Terraform) and the
-deploy identity has only Send / Listen rights.
+deploy identity has only Send / Listen rights. Create a subscription for every registered flow then,
+also for disabled ones: the topic drops messages that no subscription takes.
+
+A host starts a processor only for the flows that are enabled at that moment. When you enable a flow
+later, its steps wait on the subscription until a host is started, so restart the hosts afterwards.
 
 ### ServiceBusRuntimeOptions
 

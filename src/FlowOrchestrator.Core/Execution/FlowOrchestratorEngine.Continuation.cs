@@ -815,14 +815,16 @@ internal sealed partial class FlowOrchestratorEngine
                     await _runtimeStore.ReleaseStepClaimAsync(runId, stepKey).ConfigureAwait(false);
                     if (await _runStore.IsStepDispatchedAsync(runId, stepKey).ConfigureAwait(false))
                     {
-                        // Without a type: the replica that gets it takes the type and inputs from its own manifest.
+                        // Without a type: the replica that gets it takes the type and inputs from its own manifest. One of 2.0.2 or
+                        // earlier does not, and executes the step with the inputs of the message.
                         var sentElsewhere = new StepInstance(stepKey, UnresolvedStepType)
                         {
                             RunId = runId,
                             PrincipalId = ctx.PrincipalId,
                             TriggerData = ctx.TriggerData,
                             TriggerHeaders = ctx.TriggerHeaders,
-                            ScheduledTime = DateTimeOffset.UtcNow
+                            ScheduledTime = DateTimeOffset.UtcNow,
+                            Inputs = flow.Manifest.Steps.FindStep(stepKey) is { } metadata ? new Dictionary<string, object?>(metadata.Inputs) : []
                         };
                         await DispatchReservedStepAsync(ctx, flow, sentElsewhere, delay: null).ConfigureAwait(false);
                     }

@@ -690,6 +690,49 @@ public sealed class RepeatedAttemptInsideALoopTests
         Assert.True(rowBeforeStart == "none" && others == "", $"d was {rowBeforeStart} when its handler started; also queued [{others}]; rows {Rows(await rig.Store.GetStepStatusesAsync(runId))}");
     }
 
+    /// <summary>
+    /// The older version runs d on its own and has sent it; the newer one skips it after a's failure and cannot record that, so it sends
+    /// the step again. A replica of this package takes the inputs from its own manifest. One of 2.0.2 takes those of the message.
+    /// </summary>
+    [Fact]
+    public async Task SkipCannotBeRecorded_TheMessageSentAgain_CarriesInputsForA202Replica()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, _) => key == "a" ? StepStatus.Failed : StepStatus.Succeeded };
+        static StepMetadata To(string to, params string[] after)
+        {
+            var step = Work(after);
+            step.Inputs["to"] = to;
+            return step;
+        }
+
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["a"] = Work(), ["d"] = To("older") }));
+        var runId = await rig.TriggerAsync();
+        var older = rig.Current;
+        await rig.DeployAsync(Flow(FlowId, "2", new StepCollection { ["a"] = Work(), ["d"] = To("newer", "a") }));
+        rig.BeforeCall = async (method, _) =>
+        {
+            if (method == nameof(IFlowRunRuntimeStore.RecordSkippedStepAsync))
+            {
+                // d's own message arrives and ends at the claim.
+                rig.BeforeCall = null;
+                await rig.RunAsync("d");
+                throw new TimeoutException("The store is failing over.");
+            }
+        };
+        await rig.RunAsync("a");
+
+        // Act
+        var message = Assert.Single(rig.Queue, step => step.Key == "d");
+        rig.Current = older;
+        await rig.RunAsync("d");
+
+        // Assert
+        Assert.Equal("newer", Assert.Single(message.Inputs).Value);
+        Assert.Equal("older", Assert.Single(rig.Inputs["d"]).Value);
+        Assert.Equal(StepStatus.Succeeded, (await rig.Store.GetStepStatusesAsync(runId))["d"]);
+    }
+
     private static string Rows(IReadOnlyDictionary<string, StepStatus> rows) => string.Join(" ", rows.OrderBy(s => s.Key, StringComparer.Ordinal).Select(s => $"{s.Key}={s.Value}"));
 
     private sealed class Rig
@@ -728,6 +771,9 @@ public sealed class RepeatedAttemptInsideALoopTests
         public List<IStepInstance> Queue { get; } = [];
         public List<string> Keys => Queue.ConvertAll(s => s.Key);
         public List<string> Executed { get; } = [];
+
+        /// <summary>The inputs each step's handler got last.</summary>
+        public Dictionary<string, Dictionary<string, object?>> Inputs { get; } = [];
         public Func<string, int, StepStatus> Outcome { get; init; } = static (_, _) => StepStatus.Succeeded;
         public Func<IStepInstance, Task>? OnSend { get; set; }
         public Func<string, Task>? InHandler { get; set; }
@@ -913,6 +959,7 @@ public sealed class RepeatedAttemptInsideALoopTests
             public async ValueTask<IStepResult> ExecuteAsync(IServiceProvider sp, IExecutionContext ctx, IFlowDefinition flow, IStepInstance step)
             {
                 owner.Executed.Add(step.Key);
+                owner.Inputs[step.Key] = new Dictionary<string, object?>(step.Inputs);
                 if (owner.InHandler is { } inHandler)
                 {
                     await inHandler(step.Key);
