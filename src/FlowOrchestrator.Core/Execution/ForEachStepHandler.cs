@@ -64,9 +64,13 @@ public sealed class ForEachStepHandler : IStepHandler
         for (var index = 0; index < window; index++)
         {
             var item = items[index];
+            var isShared = false;
 
             foreach (var (childKey, childMetadata) in entryChildren)
             {
+                // Each entry step gets an item of its own; most loops have one, which takes the one in the list.
+                item = isShared ? ForEachSourceResolver.CopyContainers(item) : item;
+                isShared = true;
                 var runtimeChildKey = $"{step.Key}.{index}.{childKey}";
                 children.Add(new StepDispatchRequest(
                     StepKey: runtimeChildKey,

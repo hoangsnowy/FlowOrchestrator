@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using FlowOrchestrator.Serialization.Internal;
 
 namespace FlowOrchestrator.Core.Execution.Internal;
@@ -53,6 +54,7 @@ internal static class ForEachSourceResolver
     /// Materialises an arbitrary source value into a list of items the handler can iterate.
     /// Returns an empty list for <see langword="null"/> or non-enumerable inputs.
     /// </summary>
+    /// <remarks>The items are the caller's own: literal ones are copied (<see cref="CopyContainers"/>).</remarks>
     public static List<object?> ToItemList(object? source)
     {
         if (source is null)
@@ -80,7 +82,7 @@ internal static class ForEachSourceResolver
 
         if (source is IEnumerable<object?> objectSequence)
         {
-            return objectSequence.ToList();
+            return objectSequence.Select(CopyContainers).ToList();
         }
 
         if (source is System.Collections.IEnumerable sequence and not string)
@@ -88,7 +90,7 @@ internal static class ForEachSourceResolver
             var list = new List<object?>();
             foreach (var item in sequence)
             {
-                list.Add(item);
+                list.Add(CopyContainers(item));
             }
             return list;
         }
@@ -101,7 +103,7 @@ internal static class ForEachSourceResolver
     /// </summary>
     /// <param name="source">The resolved iteration source (a <see cref="JsonElement"/> array, a list, or any enumerable).</param>
     /// <param name="index">The zero-based iteration index.</param>
-    /// <param name="item">The materialised item on success; <see langword="null"/> otherwise.</param>
+    /// <param name="item">The materialised item on success, the caller's own copy; <see langword="null"/> otherwise.</param>
     /// <returns><see langword="false"/> when the source is not a collection or the index is out of range.</returns>
     /// <remarks>
     /// <see cref="LoopScopeInputs"/> calls this once per loop-child execution, so materialising the
@@ -140,7 +142,7 @@ internal static class ForEachSourceResolver
                 return false;
             }
 
-            item = list[index];
+            item = CopyContainers(list[index]);
             return true;
         }
 
@@ -152,6 +154,54 @@ internal static class ForEachSourceResolver
 
         item = items[index];
         return true;
+    }
+
+    /// <summary>
+    /// Copies a loop item, so that a handler that changes it changes neither the manifest, which every later run reads, nor the item
+    /// of another step.
+    /// </summary>
+    /// <param name="value">An item, or a value inside one.</param>
+    /// <returns>
+    /// A copy of dictionaries, lists, arrays and <see cref="JsonNode"/>s, however deeply nested. Values that cannot change are returned
+    /// as they are, and so are objects of any other type: they cannot be copied faithfully.
+    /// </returns>
+    /// <remarks>O(values in the item).</remarks>
+    public static object? CopyContainers(object? value)
+    {
+        switch (value)
+        {
+            case Dictionary<string, object?> map:
+                var mapCopy = new Dictionary<string, object?>(map.Count, map.Comparer);
+                foreach (var (key, entry) in map)
+                {
+                    mapCopy[key] = CopyContainers(entry);
+                }
+
+                return mapCopy;
+            case List<object?> list:
+                var listCopy = new List<object?>(list.Count);
+                foreach (var entry in list)
+                {
+                    listCopy.Add(CopyContainers(entry));
+                }
+
+                return listCopy;
+            case object?[] array:
+                // Clone() keeps the element type, which a caller may cast to.
+                var arrayCopy = (object?[])array.Clone();
+                for (var i = 0; i < arrayCopy.Length; i++)
+                {
+                    arrayCopy[i] = CopyContainers(arrayCopy[i]);
+                }
+
+                return arrayCopy;
+            case Array values:
+                return values.Clone();
+            case JsonNode node:
+                return node.DeepClone();
+            default:
+                return value;
+        }
     }
 
     /// <summary>
