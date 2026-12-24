@@ -316,7 +316,7 @@ From the dashboard, open a failed run and click **Retry** on the failed step. Th
 POST /flows/api/runs/{runId}/steps/{stepKey}/retry
 ```
 
-FlowOrchestrator resets the step (only a `Failed` step: anything else answers `400`), preserves all prior step outputs, and re-dispatches the step via the runtime adapter from the failure point. The response returns once the attempt is queued; the step runs on the runtime, not inside the request. When the queue cannot take it at that moment, the retry is accepted all the same and the step is sent within 90 seconds (with the default `UnsentDispatchTimeout`). Of two concurrent retries of the same step one is accepted and the other answers `409`. Steps that already succeeded are not re-executed.
+FlowOrchestrator resets the step (only a `Failed` step: anything else answers `400`), preserves all prior step outputs, and re-dispatches the step via the runtime adapter from the failure point. The response returns once the attempt is queued; the step runs on the runtime, not inside the request. When the queue cannot take it at that moment, the retry is accepted all the same, and the step is sent 60 to 90 seconds later, or as soon after that as the queue is back (`FlowRunControlOptions.UnsentDispatchTimeout`). Of two concurrent retries of the same step one is accepted and the other answers `409`. Steps that already succeeded are not re-executed.
 
 ## Cancel a Running Flow
 

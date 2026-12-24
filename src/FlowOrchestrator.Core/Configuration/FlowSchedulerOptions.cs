@@ -90,6 +90,10 @@ public sealed class FlowRunControlOptions
     /// twice; the execution claim lets only one delivery run the step. Lower values recover faster and
     /// duplicate more often.
     /// </para>
+    /// <para>
+    /// An operator's retry relies on this sweep as well: when the runtime cannot take the step, the retry is accepted and the sweep
+    /// sends the step. With the sweep off, the step goes back to <c>Failed</c> and the retry throws.
+    /// </para>
     /// </remarks>
     public TimeSpan? UnsentDispatchTimeout { get; set; } = DefaultUnsentDispatchTimeout;
 

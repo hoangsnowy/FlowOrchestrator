@@ -4,9 +4,9 @@ namespace FlowOrchestrator.SqlServer;
 
 /// <summary>Runs a statement again when SQL Server ended it as a deadlock victim.</summary>
 /// <remarks>
-/// For the transactions that lock the run before its steps. Replicas of 2.0 lock a step before its run when an operator retries it, so
-/// the two can deadlock during a rolling deploy. The newer side volunteers as the victim (<see cref="PriorityLow"/>) and starts over: a
-/// victim is rolled back as a whole, and every one of these statements decides anew.
+/// For transactions that decide anew each time they run; a victim is rolled back as a whole. Replicas of 2.0 lock a step before its run
+/// when an operator retries it, and those of 2.1 the run first, so the two can deadlock during a rolling deploy. The newer side then
+/// volunteers as the victim (<see cref="PriorityLow"/>).
 /// </remarks>
 internal static class SqlDeadlockRetry
 {

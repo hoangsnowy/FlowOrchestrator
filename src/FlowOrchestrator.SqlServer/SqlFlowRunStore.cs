@@ -712,7 +712,31 @@ internal sealed class SqlFlowRunStore :
             SET XACT_ABORT ON;
             BEGIN TRANSACTION;
 
-            """ + ExclusiveRunLockSql + ClearCascadeSkipsSql + """
+            """ + ExclusiveRunLockSql + """
+            DECLARE @Reset TABLE (StepKey NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
+
+            DELETE FROM FlowSteps
+            OUTPUT deleted.StepKey INTO @Reset (StepKey)
+            WHERE RunId = @RunId
+              AND StepKey IN @StepKeys
+              AND Status = 'Skipped'
+              AND ErrorMessage = @Reason;
+
+            DELETE fsc
+            FROM FlowStepClaims AS fsc
+            INNER JOIN @Reset AS r ON r.StepKey = fsc.StepKey
+            WHERE fsc.RunId = @RunId;
+
+            UPDATE fsl SET ExpiresAt = NULL
+            FROM FlowStepLeases AS fsl
+            INNER JOIN @Reset AS r ON r.StepKey = fsl.StepKey
+            WHERE fsl.RunId = @RunId;
+
+            DELETE fsd
+            FROM FlowStepDispatches AS fsd
+            INNER JOIN @Reset AS r ON r.StepKey = fsd.StepKey
+            WHERE fsd.RunId = @RunId;
+
             -- ForEach low-water marks (#302): after the rows are gone, in the same transaction.
             IF EXISTS (SELECT 1 FROM @Reset)
                 UPDATE FlowLoopProgress SET SettledPrefix = 0, Epoch = Epoch + 1 WHERE RunId = @RunId;
@@ -751,15 +775,29 @@ internal sealed class SqlFlowRunStore :
             IF @Won > 0
             BEGIN
                 UPDATE FlowRuns SET Status = 'Running', CompletedAt = NULL WHERE Id = @RunId;
-                DELETE FROM FlowStepClaims WHERE RunId = @RunId AND StepKey = @StepKey;
-                UPDATE FlowStepLeases SET ExpiresAt = NULL WHERE RunId = @RunId AND StepKey = @StepKey;
 
-                UPDATE FlowStepDispatches SET DispatchedAt = SYSDATETIMEOFFSET(), DispatchJobId = NULL
-                WHERE RunId = @RunId AND StepKey = @StepKey;
-                IF @@ROWCOUNT = 0
-                    INSERT INTO FlowStepDispatches (RunId, StepKey) VALUES (@RunId, @StepKey);
+                -- One table after the other, for the retried step and the cleared skips together. A worker that starts another
+                -- step of the run locks a range of the claims and then one of the leases; going back to the claims for the skips
+                -- after the leases of the retried step deadlocks with it.
+                DECLARE @Reset TABLE (StepKey NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
 
-                {ClearCascadeSkipsSql}
+                DELETE FROM FlowSteps
+                OUTPUT deleted.StepKey INTO @Reset (StepKey)
+                WHERE RunId = @RunId
+                  AND StepKey IN @StepKeys
+                  AND Status = 'Skipped'
+                  AND ErrorMessage = @Reason;
+
+                INSERT INTO @Reset (StepKey) VALUES (@StepKey);
+
+                DELETE c FROM FlowStepClaims AS c INNER JOIN @Reset AS r ON r.StepKey = c.StepKey WHERE c.RunId = @RunId;
+
+                UPDATE l SET ExpiresAt = NULL
+                FROM FlowStepLeases AS l INNER JOIN @Reset AS r ON r.StepKey = l.StepKey WHERE l.RunId = @RunId;
+
+                DELETE d FROM FlowStepDispatches AS d INNER JOIN @Reset AS r ON r.StepKey = d.StepKey WHERE d.RunId = @RunId;
+                INSERT INTO FlowStepDispatches (RunId, StepKey) VALUES (@RunId, @StepKey);
+
                 -- ForEach low-water marks (#302): after the rows are reopened and gone, in the same transaction.
                 UPDATE FlowLoopProgress SET SettledPrefix = 0, Epoch = Epoch + 1 WHERE RunId = @RunId;
             END
@@ -767,37 +805,6 @@ internal sealed class SqlFlowRunStore :
             COMMIT TRANSACTION;
             SELECT @Won;
             """;
-
-    /// <summary>
-    /// Deletes the rows of the steps in <c>@StepKeys</c> that were skipped for <c>@Reason</c>, with their claims, leases and ledger
-    /// rows; <c>@Reset</c> has their keys afterwards.
-    /// </summary>
-    private const string ClearCascadeSkipsSql = """
-            DECLARE @Reset TABLE (StepKey NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
-
-            DELETE FROM FlowSteps
-            OUTPUT deleted.StepKey INTO @Reset (StepKey)
-            WHERE RunId = @RunId
-              AND StepKey IN @StepKeys
-              AND Status = 'Skipped'
-              AND ErrorMessage = @Reason;
-
-            DELETE fsc
-            FROM FlowStepClaims AS fsc
-            INNER JOIN @Reset AS r ON r.StepKey = fsc.StepKey
-            WHERE fsc.RunId = @RunId;
-
-            UPDATE fsl SET ExpiresAt = NULL
-            FROM FlowStepLeases AS fsl
-            INNER JOIN @Reset AS r ON r.StepKey = fsl.StepKey
-            WHERE fsl.RunId = @RunId;
-
-            DELETE fsd
-            FROM FlowStepDispatches AS fsd
-            INNER JOIN @Reset AS r ON r.StepKey = fsd.StepKey
-            WHERE fsd.RunId = @RunId;
-
-        """;
 
     public async Task<bool> TryRecordDispatchAsync(Guid runId, string stepKey, CancellationToken ct = default)
     {
@@ -1261,9 +1268,13 @@ internal sealed class SqlFlowRunStore :
     /// the same lease row before it writes the status — so a completion that committed first is always seen,
     /// under locking read committed and under RCSI alike. The lease row is upserted on a fresh claim so its fence
     /// keeps rising across attempts (a Pending re-poll or a manual retry deletes the claim, never the lease row).
-    /// Expiry is measured on <c>SYSDATETIMEOFFSET()</c>.
+    /// Expiry is measured on <c>SYSDATETIMEOFFSET()</c>. Starts over when it ends as a deadlock victim: a runtime whose messages are
+    /// not delivered again would otherwise never start the step.
     /// </remarks>
-    public async Task<StepLease?> TryAcquireStepLeaseAsync(Guid runId, string stepKey, string ownerId, TimeSpan duration)
+    public Task<StepLease?> TryAcquireStepLeaseAsync(Guid runId, string stepKey, string ownerId, TimeSpan duration)
+        => SqlDeadlockRetry.RunAsync(() => AcquireStepLeaseAsync(runId, stepKey, ownerId, duration));
+
+    private async Task<StepLease?> AcquireStepLeaseAsync(Guid runId, string stepKey, string ownerId, TimeSpan duration)
     {
         await using var conn = new SqlConnection(_connectionString);
         try

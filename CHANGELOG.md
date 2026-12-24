@@ -31,11 +31,13 @@ Inside a `ForEach`, a retry leaves the skips that are already recorded as they a
 
 A retry resets the step and then sends it. When the store or the queue failed in between, or the process ended, the step could stay
 `Running` with nobody to run it. It could not be retried again, because it was not `Failed`, and neither a restart nor a cancel helped.
-The reset now records that the step is to be sent, and the sweep that already looks for steps that were never sent finds it.
+The reset now records that the step is to be sent, and the sweep that already looks for steps that were never sent finds it. With
+the in-memory runtime over a database, a restart while a retried step was queued had the same effect; startup recovery now sends it.
 
-- **Changed:** when the queue cannot take the step at that moment, the retry is accepted and the step is sent within 90 seconds
-  (`UnsentDispatchTimeout`; Warning 3028). The step used to go back to `Failed`, and the request failed. That is still so when the sweep is
-  turned off.
+- **Changed:** when the queue cannot take the step at that moment, the retry is accepted all the same (Warning 3028), and the sweep
+  sends the step 60 to 90 seconds later, or as soon after that as the queue is back (`UnsentDispatchTimeout`). The step used to go back
+  to `Failed`, and the request failed. That is still so when the sweep is turned off.
+- A retried step whose message comes only after the run's new deadline runs all the same, unless the run was cancelled.
 
 ### Fixed — an error branch could run although it was to be skipped, when the store failed at that moment
 

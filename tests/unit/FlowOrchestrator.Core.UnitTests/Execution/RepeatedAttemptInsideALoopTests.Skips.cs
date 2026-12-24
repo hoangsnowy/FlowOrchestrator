@@ -467,6 +467,121 @@ public sealed partial class RepeatedAttemptInsideALoopTests
         Assert.Equal(["s", "s", "j"], rig.Executed);
     }
 
+    /// <summary>The in-memory runtime over a durable store: the retried step is still in the channel when the process ends.</summary>
+    [Fact]
+    public async Task RetriedStepIsQueued_WhenTheInMemoryRuntimeRestarts_ItRunsAfterTheRestart()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, n) => key == "s" && n == 1 ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["s"] = Work(), ["j"] = Work("s") }));
+        await rig.TriggerAsync();
+        await rig.RunAsync("s");
+        await rig.RetryAsync(rig.LastRunId, "s");
+
+        // Act - the queue is gone, and startup recovery runs.
+        await rig.RestartInMemoryAsync();
+        await SettleAsync(rig);
+
+        // Assert
+        Assert.Equal("j=Succeeded s=Succeeded", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+        Assert.Equal("Succeeded", await rig.Store.GetRunStatusAsync(rig.LastRunId));
+        Assert.Equal(["s", "s", "j"], rig.Executed);
+    }
+
+    /// <summary>
+    /// The queue is down when a step is retried, and by the time the sweep sends it the run's new deadline has passed as well. The operator was
+    /// told that the step runs again; skipped as timed out it could not even be retried once more. A cancel in the meantime does count.
+    /// </summary>
+    [Theory]
+    [InlineData(false, "j=Succeeded s=Succeeded", "Succeeded")]
+    [InlineData(true, "s=Skipped", "Cancelled")]
+    public async Task RetryIsSentLate_AfterTheDeadlineOfTheRun_TheStepRuns_UnlessTheRunWasCancelled(bool cancelled, string expectedRows, string expectedStatus)
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, n) => key == "s" && n == 1 ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["s"] = Work(), ["j"] = Work("s") }));
+        await rig.TriggerAsync();
+        await rig.RunAsync("s");
+        rig.OnSend = _ =>
+        {
+            rig.OnSend = null;
+            rig.Queue.Clear();
+            return FailAsync();
+        };
+        await rig.RetryAsync(rig.LastRunId, "s");
+        await rig.Store.ExtendDeadlineAsync(rig.LastRunId, DateTimeOffset.UtcNow.AddSeconds(-1));
+        if (cancelled)
+        {
+            await rig.Store.RequestCancelAsync(rig.LastRunId, "operator");
+        }
+
+        // Act
+        await SettleAsync(rig);
+
+        // Assert
+        Assert.Equal(expectedRows, Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+        Assert.Equal(expectedStatus, await rig.Store.GetRunStatusAsync(rig.LastRunId));
+    }
+
+    /// <summary>
+    /// A WaitForSignal timed out and is retried, and the process ends right after the reset, before the expired wait is removed. The step must
+    /// wait again, not fail with the old timeout.
+    /// </summary>
+    [Fact]
+    public async Task RetryOfATimedOutSignalStep_IsSentByTheSweep_TheStepWaitsAgain()
+    {
+        // Arrange
+        var rig = new Rig();
+        var wait = new StepMetadata { Type = WaitForSignalHandler.StepTypeName, Inputs = new Dictionary<string, object?> { ["signalName"] = "go", ["timeoutSeconds"] = 60 } };
+        await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["w"] = wait, ["z"] = Work("w") }));
+        await rig.TriggerAsync();
+        await rig.RunAsync("w");
+        var timeout = rig.Queue.Single();
+        await rig.SweepAsync();     // an hour passes
+        rig.Queue.RemoveAll(step => !ReferenceEquals(step, timeout));
+        await rig.RunAsync("w");
+        Assert.Equal("w=Failed z=Skipped", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+        rig.AfterReset = FailAsync;
+        await Assert.ThrowsAsync<TimeoutException>(() => rig.RetryAsync(rig.LastRunId, "w"));
+        await rig.SweepAsync();
+
+        // Act
+        await rig.RunAsync("w");
+
+        // Assert
+        Assert.Equal("w=Pending", Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+    }
+
+    /// <summary>
+    /// In a loop, a and b rule c out at the same moment, and d follows from that. b's worker records the skip of c first and fails; its message is
+    /// lost. a's worker, which came second, goes on from c.
+    /// </summary>
+    [Fact]
+    public async Task AnotherWorkerRecordsTheSkipFirst_AndGoesAway_TheRunStillEnds()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, _) => key is "each.0.a" or "each.0.b" ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(LoopFlow("1", 1, 1, new StepCollection { ["a"] = Work(), ["b"] = Work(), ["c"] = Work("a", "b"), ["d"] = After("c", StepStatus.Skipped) }));
+        await rig.TriggerAsync();
+        await rig.RunAsync("each");
+        Before(rig, static (_, args) => args is [StepSkip { StepKey: "each.0.c" }], async () =>
+        {
+            Before(rig, static (method, args) => method == nameof(IFlowRunStore.TryRecordDispatchAsync) && "each.0.d".Equals(args[1]), FailAsync);
+            await rig.RunAsync("each.0.b");
+            Assert.Equal(1, rig.Queue.RemoveAll(static step => step.Key == "each.0.b"));
+        });
+
+        // Act
+        await rig.RunAsync("each.0.a");
+        await SettleAsync(rig);
+
+        // Assert
+        Assert.Equal(
+            "each=Succeeded each.0.a=Failed each.0.b=Failed each.0.c=Skipped each.0.d=Succeeded z=Succeeded",
+            Rows(await rig.Store.GetStepStatusesAsync(rig.LastRunId)));
+        Assert.NotEqual("Running", await rig.Store.GetRunStatusAsync(rig.LastRunId));
+    }
+
     /// <summary>
     /// a failed, h handled that, and x was skipped. A worker is about to complete the run; meanwhile a is retried and skips itself, and x
     /// fails. One step of each status, as before, but not the same ones.

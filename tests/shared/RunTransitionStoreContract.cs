@@ -478,6 +478,46 @@ public abstract class RunTransitionStoreContract
     }
 
     [Fact]
+    public async Task RetryBesideStepsThatStart_NobodyIsHeldUpForGood()
+    {
+        // Arrange - z failed, and three steps were skipped because of that. By their names the steps that start come before those, and
+        // those before z: the order in which a store that goes through its tables twice deadlocks.
+        var stores = CreateStores();
+        string[] dependents = ["m1", "m2", "m3"];
+        for (var i = 0; i < Repetitions; i++)
+        {
+            var runId = Guid.NewGuid();
+            await stores.Run.StartRunAsync(Guid.NewGuid(), "Transitions", runId, "manual", null, null);
+            Assert.True(await stores.Run.TryRecordDispatchAsync(runId, "z"));
+            var lease = await stores.Runtime.TryAcquireStepLeaseAsync(runId, "z", "worker", TimeSpan.FromMinutes(1));
+            await stores.Run.RecordStepStartAsync(runId, "z", "Work", null, null);
+            Assert.True(await stores.Runtime.TryRecordLeasedStepCompleteAsync(lease!, "Failed", null, "boom"));
+            foreach (var key in dependents)
+            {
+                Assert.True(await stores.Runtime.TryRecordSkippedStepAsync(Skip(runId, key) with { RuledOutBy = new StepPrerequisite("z", StepStatus.Failed) }));
+            }
+
+            // Act - a deadlock throws.
+            var retry = Task.Run(() => stores.Run.TryRetryStepAsync(new StepRetry(runId, "z") { Dependents = dependents }));
+            await Task.WhenAll([retry, .. Enumerable.Range(0, 4).Select(worker => Task.Run(async () =>
+            {
+                for (var n = 0; n < 4; n++)
+                {
+                    var key = $"b{worker}{n}";
+                    Assert.NotNull(await stores.Runtime.TryAcquireStepLeaseAsync(runId, key, "worker", TimeSpan.FromMinutes(1)));
+                    await stores.Run.RecordStepStartAsync(runId, key, "Work", null, null);
+                }
+            }))]);
+
+            // Assert
+            Assert.Equal(StepRetryReset.ResetAndRecorded, await retry);
+            var rows = await stores.Runtime.GetStepStatusesAsync(runId);
+            Assert.Equal(17, rows.Count);
+            Assert.All(rows.Values, status => Assert.Equal(StepStatus.Running, status));
+        }
+    }
+
+    [Fact]
     public async Task SkipsOfOneRunAtOnce_AllSucceed_BesideRetriesAndCompletions()
     {
         // Arrange - forty steps ruled out by a, skipped by eight workers, while the run is completed and a is retried again and again.

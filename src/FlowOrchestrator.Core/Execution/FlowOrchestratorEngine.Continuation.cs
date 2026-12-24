@@ -188,9 +188,10 @@ internal sealed partial class FlowOrchestratorEngine
                             wroteSinceEnqueue = true;
                             continue;
 
-                        // The worker holding the claim records the skip and continues from it. Dispatching the step here
-                        // would queue a delivery that can only lose the claim and exit without a continuation.
+                        // Another worker has the step. Dispatching it here would queue a delivery that can only lose the
+                        // claim and exit without a continuation. If it is skipped, continue from it: see SkipBlockedStepsAsync.
                         case WhenOutcome.TakenByAnotherWorker:
+                            wroteSinceEnqueue |= await AddSkippedByOthersAsync(runId, [readyStepKey], next ??= []).ConfigureAwait(false);
                             continue;
                     }
 
@@ -707,16 +708,47 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="evaluation">Names the steps whose dependencies reached a terminal status they do not accept.</param>
     /// <param name="skipped">Receives the key of every step this call skipped, for the next pass's frontier.</param>
     /// <param name="redelivered">See <see cref="TryRecordSkipAsync"/>.</param>
-    /// <returns><see langword="true"/> when this call skipped a step.</returns>
-    /// <remarks>O(1) store calls per blocked step.</remarks>
+    /// <returns><see langword="true"/> when a step was skipped.</returns>
+    /// <remarks>
+    /// A step that another worker has skipped first counts as well: that worker may fail before it has continued from the skip, and its
+    /// message may then be dropped, or go to a replica that does not know the step. Two workers that continue from the same step do no
+    /// harm. O(1) store calls per blocked step, and one keyed read when a skip was refused.
+    /// </remarks>
     private async Task<bool> SkipBlockedStepsAsync(IExecutionContext ctx, IFlowDefinition flow, FlowGraphEvaluation evaluation, List<string> skipped, bool redelivered)
     {
         var any = false;
+        List<string>? refused = null;
         for (var i = 0; i < evaluation.BlockedStepKeys.Count; i++)
         {
             if (await TrySkipBlockedStepAsync(ctx, flow, evaluation, i, redelivered).ConfigureAwait(false))
             {
                 skipped.Add(evaluation.BlockedStepKeys[i]);
+                any = true;
+            }
+            else
+            {
+                (refused ??= []).Add(evaluation.BlockedStepKeys[i]);
+            }
+        }
+
+        return refused is null ? any : await AddSkippedByOthersAsync(ctx.RunId, refused, skipped).ConfigureAwait(false) || any;
+    }
+
+    /// <summary>Adds those of <paramref name="refused"/> that another worker has recorded Skipped to <paramref name="skipped"/>.</summary>
+    /// <param name="runId">The run.</param>
+    /// <param name="refused">Steps this worker wanted to skip.</param>
+    /// <param name="skipped">Receives the steps to continue from.</param>
+    /// <returns><see langword="true"/> when there was one.</returns>
+    private async Task<bool> AddSkippedByOthersAsync(Guid runId, List<string> refused, List<string> skipped)
+    {
+        var any = false;
+        var rows = await _runtimeStore.GetStepStatusesAsync(runId, refused).ConfigureAwait(false);
+        // foreach on purpose (CLAUDE.md hot-path rule): no closure per blocked step.
+        foreach (var key in refused)
+        {
+            if (rows.TryGetValue(key, out var status) && status == StepStatus.Skipped)
+            {
+                skipped.Add(key);
                 any = true;
             }
         }
