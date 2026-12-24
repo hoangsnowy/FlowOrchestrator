@@ -6,6 +6,45 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+Retrying a failed step while its run is about to end. Two new members in the store interfaces, both with a default
+implementation; no schema change.
+
+### Fixed — a run could end with the wrong status when a failed step was retried at that moment
+
+When the last step of a run has failed, the engine reads the steps, decides that the run is over, and completes it. If you
+retried the step between the reading and the writing, the run became `Failed` while the step was running again, and stayed so
+when the retry succeeded. After a further retry it could also stay `Running` until a host restarted. The store now completes a
+run only while its steps are still the ones the engine has read. This affected every runtime and store, and automated retries
+more than people.
+
+### Fixed — a step could stay Skipped although the step before it succeeded on a retry
+
+The same moment, one step earlier: the engine had decided to skip a step because the one before it had failed, you retried that
+one, and only then the skip was recorded. The retry clears the skips that followed from the failure, but it could not clear
+one that came later. The step stayed `Skipped`, and the run ended without it. A skip is now only recorded while the step that
+caused it still has the status that caused it.
+
+### Fixed — an error branch could run although it was to be skipped, when the store failed at that moment
+
+This is the first of the known limits of 2.0.3. Claiming a step and recording it as skipped were two writes. When the second
+failed, the step was sent once more, and could then run. The two are one write now, so that a failure leaves nothing behind and
+nothing has to be sent again. A run also no longer needs a restart when both the skip and the release of its claim failed.
+
+An error branch that is in the queue already when you retry the failed step still runs, as before.
+
+### Added — `IFlowRunStore.TryCompleteRunAsync` and `IFlowRunRuntimeStore.TryRecordSkippedStepAsync`
+
+- **If you wrote your own store,** it compiles unchanged and behaves as before, because the default implementations are the
+  separate writes of 2.0. Override both to get the fixes; [Storage](docs/articles/storage.md#members-with-default-implementations--override-them)
+  says what they must guarantee.
+- **If you wrap a built-in store,** forward both members. Otherwise the engine gets the defaults, not the store's own.
+
+### Known limits
+
+- During a rolling deploy that changes a flow, replicas of the two versions can disagree about which steps are left. One of them
+  can complete the run while the other still sends a step, which then runs in a run that is over. As in 2.0.
+- While replicas of 2.0 are still running, they complete and skip as 2.0 does.
+
 ## [2.0.3] - 2026-12-24
 
 What happens to runs and schedules when the store or the broker is unavailable for a moment, when a host stops, and when

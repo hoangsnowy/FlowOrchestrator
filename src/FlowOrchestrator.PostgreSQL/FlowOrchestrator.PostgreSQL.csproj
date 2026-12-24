@@ -27,6 +27,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="FlowOrchestrator.PostgreSQL.UnitTests" />
+    <InternalsVisibleTo Include="FlowOrchestrator.Benchmarks" />
     <InternalsVisibleTo Include="FlowOrchestrator.PostgreSQL.IntegrationTests" />
     <!-- The run-search harness measures the shipped query text and waits for the background index build. -->
     <InternalsVisibleTo Include="FlowOrchestrator.SearchBench" />

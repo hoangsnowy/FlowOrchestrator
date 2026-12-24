@@ -51,3 +51,6 @@
 
 - name: "ForEach: a loop body that a deploy changed (2026-12-23)"
   href: foreach-added-body-step-2026-12-23.md
+
+- name: "Completing a run and skipping a step conditionally (2026-12-24)"
+  href: conditional-run-transitions-2026-12-24.md

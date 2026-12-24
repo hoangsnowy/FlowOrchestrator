@@ -232,15 +232,14 @@ internal sealed class PostgreSqlFlowRunStore :
             WHERE r.id = @RunId AND r.status = 'Running'
               AND now.open = 0
               AND (@Succeeded::int IS NULL OR (now.succeeded = @Succeeded::int AND now.failed = @Failed::int AND now.skipped = @Skipped::int))
-              AND (@IgnoreUnstarted OR (
-                  NOT EXISTS (
-                      SELECT 1 FROM flow_step_dispatches d
-                      WHERE d.run_id = @RunId
-                        AND NOT EXISTS (SELECT 1 FROM flow_steps s WHERE s.run_id = d.run_id AND s.step_key = d.step_key))
-                  AND NOT EXISTS (
-                      SELECT 1 FROM flow_step_claims c
-                      WHERE c.run_id = @RunId
-                        AND NOT EXISTS (SELECT 1 FROM flow_steps s WHERE s.run_id = c.run_id AND s.step_key = c.step_key))))
+              -- EXCEPT, not a correlated NOT EXISTS: until the tables are analysed the planner runs that as a nested loop over
+              -- every step of the run (1 500 steps: 220 ms).
+              AND (@IgnoreUnstarted OR NOT EXISTS (
+                  (SELECT step_key FROM flow_step_dispatches WHERE run_id = @RunId
+                   UNION ALL
+                   SELECT step_key FROM flow_step_claims WHERE run_id = @RunId)
+                  EXCEPT
+                  SELECT step_key FROM flow_steps WHERE run_id = @RunId))
             RETURNING 1;
             """,
             new

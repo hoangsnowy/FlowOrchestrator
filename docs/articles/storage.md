@@ -202,15 +202,21 @@ Register these the same way — directly on `options.Services`.
 
 ### Members with default implementations — override them
 
-Two interface members ship with default implementations so that a store written against an earlier
-version still compiles. Both defaults are correct and both are slow, and neither will warn you:
+Some interface members ship with default implementations so that a store written against an earlier
+version still compiles. None of them will warn you. The first two keep the gaps of 2.0, the others are correct but slow:
 
 | Member | Default | Why override |
 |---|---|---|
+| `IFlowRunStore.TryCompleteRunAsync(completion)` (2.1) | Calls `CompleteRunIfActiveAsync` and checks nothing else | The engine reads the steps, decides that the run is over, and calls this. When an operator retries a step in between, the run is completed while the step runs again. Repeat the checks and write the status in one transaction that serialises with `RetryStepAsync` of the same run: lock the run's row first in both. |
+| `IFlowRunRuntimeStore.TryRecordSkippedStepAsync(skip)` (2.1) | Claims the step, records the skip, and gives the claim back when that fails | With two writes, a step can be left claimed by nobody when the store fails in between, and a step can stay skipped because of a failure that has been retried since. Write the claim, the step row and the attempt row in one transaction, and only while `RuledOutBy` still has its status. |
 | `IFlowRunRuntimeStore.IsStepClaimedAsync(runId, stepKey)` | Calls `GetClaimedStepKeysAsync` and scans the result | Claims are deliberately never released on terminal status, so the claim set holds one key per executed step and grows with the run. The default therefore fetches every key to answer a single-key question — **on every signal delivery**. Override with a point lookup on the `(RunId, StepKey)` primary key. |
 | `IFlowRunStore.GetRunAsync(runId)` | Calls `GetRunDetailAsync` | `GetRunDetailAsync` issues three queries and returns every step and attempt row *including* their unbounded JSON columns. Callers that need only the run header — the signal dispatcher, several dashboard endpoints — then pay for the whole graph. On SQL Server this read has been observed to time out on a 150-iteration `ForEach` under load. Override with a single-row read. |
 
-The built-in SQL Server, PostgreSQL and in-memory stores override both.
+The built-in SQL Server, PostgreSQL and in-memory stores override all of them.
+
+> [!IMPORTANT]
+> A **decorator** around a store, for example one that adds logging or metrics, must forward these members too. If it does not,
+> the engine gets the default implementation of the interface instead of the store's own.
 
 ---
 

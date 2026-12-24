@@ -149,6 +149,7 @@ public sealed class RunLineageEndpointTests : IDisposable
             .Returns(new FlowRunRecord { Id = runId, FlowId = Guid.NewGuid(), Status = "Running" });
         _server.RunControlStore.RequestCancelAsync(runId, Arg.Any<string?>()).Returns(true);
         _server.RuntimeStore.GetStepStatusesAsync(runId).Returns(new Dictionary<string, StepStatus>());
+        _server.FlowRunStore.TryCompleteRunAsync(Arg.Any<RunCompletion>()).Returns(true);
 
         // Act
         var response = await _client.PostAsync($"/flows/api/runs/{runId}/cancel", null);
@@ -162,6 +163,27 @@ public sealed class RunLineageEndpointTests : IDisposable
     }
 
     [Fact]
+    public async Task POST_cancel_leaves_the_run_to_the_engine_when_a_step_starts_at_that_moment()
+    {
+        // Arrange - no step is active when the endpoint looks, but the store finds one as it is about to complete the run.
+        var runId = Guid.NewGuid();
+        _server.FlowRunStore.GetRunDetailAsync(runId)
+            .Returns(new FlowRunRecord { Id = runId, FlowId = Guid.NewGuid(), Status = "Running" });
+        _server.RunControlStore.RequestCancelAsync(runId, Arg.Any<string?>()).Returns(true);
+        _server.RuntimeStore.GetStepStatusesAsync(runId).Returns(new Dictionary<string, StepStatus>());
+        _server.FlowRunStore.TryCompleteRunAsync(Arg.Any<RunCompletion>()).Returns(false);
+
+        // Act
+        var response = await _client.PostAsync($"/flows/api/runs/{runId}/cancel", null);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.False(doc.RootElement.GetProperty("closedImmediately").GetBoolean());
+        Assert.True(doc.RootElement.GetProperty("accepted").GetBoolean());
+    }
+
+    [Fact]
     public async Task POST_cancel_force_closes_even_when_RequestCancel_returns_false()
     {
         // Arrange — old zombie with no FlowRunControls row → RequestCancelAsync returns false,
@@ -171,6 +193,7 @@ public sealed class RunLineageEndpointTests : IDisposable
             .Returns(new FlowRunRecord { Id = runId, FlowId = Guid.NewGuid(), Status = "Running" });
         _server.RunControlStore.RequestCancelAsync(runId, Arg.Any<string?>()).Returns(false);
         _server.RuntimeStore.GetStepStatusesAsync(runId).Returns(new Dictionary<string, StepStatus>());
+        _server.FlowRunStore.TryCompleteRunAsync(Arg.Any<RunCompletion>()).Returns(true);
 
         // Act
         var response = await _client.PostAsync($"/flows/api/runs/{runId}/cancel", null);
