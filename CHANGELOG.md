@@ -6,6 +6,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-24
+
 Retrying a failed step while something else happens to its run. Three new members in the store interfaces, each with a default
 implementation; no schema change.
 
