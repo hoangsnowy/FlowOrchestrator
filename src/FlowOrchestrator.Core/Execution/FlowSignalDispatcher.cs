@@ -163,7 +163,7 @@ internal sealed class FlowSignalDispatcher : IFlowSignalDispatcher
             // handed to a replica that has it. Without the nudge the accepted signal changes nothing until the step's
             // safety-net delivery, up to 24 hours later.
             stepType = parked.StepType;
-            inputs = ReadInputs(parked.InputJson);
+            inputs = StepInputsJson.Read(parked.InputJson);
         }
         else
         {
@@ -216,20 +216,6 @@ internal sealed class FlowSignalDispatcher : IFlowSignalDispatcher
         }
 
         return result;
-    }
-
-    /// <summary>Reads the inputs recorded on a step row back into the shapes a handler receives.</summary>
-    /// <param name="inputJson">The row's input JSON, or <see langword="null"/>.</param>
-    /// <returns>The inputs; empty when the row recorded none or something other than an object.</returns>
-    private static IDictionary<string, object?> ReadInputs(string? inputJson)
-    {
-        if (string.IsNullOrWhiteSpace(inputJson))
-        {
-            return new Dictionary<string, object?>();
-        }
-
-        using var document = JsonDocument.Parse(inputJson);
-        return JsonValueMaterializer.Materialize(document.RootElement) as Dictionary<string, object?> ?? [];
     }
 
     /// <summary>

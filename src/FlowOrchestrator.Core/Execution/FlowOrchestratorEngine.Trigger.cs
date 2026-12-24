@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using FlowOrchestrator.Core.Abstractions;
+using FlowOrchestrator.Core.Execution.Internal;
 using FlowOrchestrator.Core.Notifications;
 using FlowOrchestrator.Core.Observability;
 using FlowOrchestrator.Core.Storage;
@@ -29,10 +30,10 @@ internal sealed partial class FlowOrchestratorEngine
         // BeginScope ensures every nested log line in this run carries RunId/FlowId,
         // including logs emitted by user-written step handlers further down the stack.
         using var _scope = EngineLogScope.Begin(_logger, triggerContext.RunId, triggerContext.Flow.Id, stepKey: null, attempt: null,
-            flowName: triggerContext.Flow.GetType().Name, triggerKey: triggerContext.Trigger.Key);
+            flowName: triggerContext.Flow.DisplayName(), triggerKey: triggerContext.Trigger.Key);
 
         activity?.SetTag("flow.id", triggerContext.Flow.Id.ToString());
-        activity?.SetTag("flow.name", triggerContext.Flow.GetType().Name);
+        activity?.SetTag("flow.name", triggerContext.Flow.DisplayName());
         activity?.SetTag("run.id", triggerContext.RunId.ToString());
         activity?.SetTag("trigger.key", triggerContext.Trigger.Key);
         activity?.SetTag("trigger.type", triggerContext.Trigger.Type);
@@ -49,6 +50,9 @@ internal sealed partial class FlowOrchestratorEngine
                 activity?.SetTag("flow.disabled", true);
                 return new FlowTriggerResult(null, Disabled: true);
             }
+
+            // Before the idempotency key is taken: when the version cannot be stored, nothing has happened yet.
+            var pinned = await PinNewRunAsync(triggerContext, ct).ConfigureAwait(false);
 
             var idempotencyKey = TryGetIdempotencyKey(triggerContext.TriggerHeaders);
             var registeredIdempotencyKey = false;
@@ -78,26 +82,21 @@ internal sealed partial class FlowOrchestratorEngine
             var anyEntryScheduled = false;
             var anyEntrySkipped = false;
             List<string>? skippedEntryKeys = null;
+            var hasRun = false;
             try
             {
                 var triggerDataJson = SafeSerialize(triggerContext.Trigger.Data);
 
-                try
+                if (pinned is null)
                 {
-                    await _runStore.StartRunAsync(
-                        triggerContext.Flow.Id,
-                        triggerContext.Flow.GetType().Name,
-                        triggerContext.RunId,
-                        triggerContext.Trigger.Key,
-                        triggerDataJson,
-                        triggerContext.JobId,
-                        triggerContext.SourceRunId).ConfigureAwait(false);
+                    await StartUnpinnedRunAsync(triggerContext, triggerDataJson).ConfigureAwait(false);
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+                else
                 {
-                    EngineLog.RunStartTrackingFailed(_logger, ex);
+                    await StartPinnedRunAsync(triggerContext, pinned, triggerDataJson).ConfigureAwait(false);
                 }
 
+                hasRun = true;
                 var timeoutAt = ResolveTimeoutAtUtc(triggerContext.TriggerData);
                 await _runControlStore.ConfigureRunAsync(
                     triggerContext.RunId,
@@ -141,7 +140,16 @@ internal sealed partial class FlowOrchestratorEngine
                 // start work, so a caller retrying the failed delivery is silently absorbed. Neutralise the
                 // dead run and release the key, then rethrow so the caller still sees the failure.
                 // Catch-and-rethrow: never swallowed.
-                await AbandonUnstartedRunAsync(triggerContext, idempotencyKey!).ConfigureAwait(false);
+                if (hasRun)
+                {
+                    await AbandonUnstartedRunAsync(triggerContext, idempotencyKey!).ConfigureAwait(false);
+                }
+                else
+                {
+                    // The run's id may be another run's, which is not to be cancelled.
+                    await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey!).ConfigureAwait(false);
+                }
+
                 throw;
             }
 
@@ -174,7 +182,7 @@ internal sealed partial class FlowOrchestratorEngine
             {
                 RunId = triggerContext.RunId,
                 FlowId = triggerContext.Flow.Id,
-                FlowName = triggerContext.Flow.GetType().Name,
+                FlowName = triggerContext.Flow.DisplayName(),
                 TriggerKey = triggerContext.Trigger.Key
             }, ct).ConfigureAwait(false);
 
@@ -330,14 +338,138 @@ internal sealed partial class FlowOrchestratorEngine
         {
             await _runControlStore.RequestCancelAsync(runId, "Trigger failed before any step was dispatched.").ConfigureAwait(false);
             await _runStore.CompleteRunIfActiveAsync(runId, StepStatus.Failed.ToString()).ConfigureAwait(false);
-            await _runControlStore
-                .ReleaseIdempotencyKeyAsync(triggerContext.Flow.Id, triggerContext.Trigger.Key, idempotencyKey, runId)
-                .ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // Best-effort compensation on a path that is already failing: logged, never masks the original.
             EngineLog.IdempotencyKeyReleaseFailed(_logger, ex, runId);
+            return;
+        }
+
+        await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey).ConfigureAwait(false);
+    }
+
+    /// <summary>Frees the idempotency key of a trigger that is failing, so that the caller can send the same request again. Best-effort.</summary>
+    private async Task ReleaseIdempotencyKeyAsync(ITriggerContext triggerContext, string idempotencyKey)
+    {
+        try
+        {
+            await _runControlStore
+                .ReleaseIdempotencyKeyAsync(triggerContext.Flow.Id, triggerContext.Trigger.Key, idempotencyKey, triggerContext.RunId)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            EngineLog.IdempotencyKeyReleaseFailed(_logger, ex, triggerContext.RunId);
+        }
+    }
+
+    /// <summary>
+    /// Pins the run that is being started, if its flow is pinned here: stores the current version if need be, and hands the run a view of it.
+    /// </summary>
+    /// <returns>The view, which <paramref name="triggerContext"/> has as its flow from now on, or <see langword="null"/>.</returns>
+    /// <remarks>
+    /// Also on the current version a pinned run is executed from the view, so that a handler gets the same kinds of values before and after a deploy.
+    /// One write per version and process, and none after that.
+    /// </remarks>
+    private async ValueTask<PinnedFlowDefinition?> PinNewRunAsync(ITriggerContext triggerContext, CancellationToken ct)
+    {
+        var registered = triggerContext.Flow.GetRegisteredDefinition();
+        if (!HonoursPins || !_manifests!.Options.IsPinned(registered))
+        {
+            return null;
+        }
+
+        var current = _manifests.GetCurrent(registered);
+        await current.EnsureSavedAsync(_pinStore!, ct).ConfigureAwait(false);
+        triggerContext.Flow = current.View;
+        return current.View;
+    }
+
+    /// <summary>Creates the run. A failure is only logged: the steps run all the same.</summary>
+    private async Task StartUnpinnedRunAsync(ITriggerContext triggerContext, string? triggerDataJson)
+    {
+        try
+        {
+            await _runStore.StartRunAsync(
+                triggerContext.Flow.Id,
+                triggerContext.Flow.DisplayName(),
+                triggerContext.RunId,
+                triggerContext.Trigger.Key,
+                triggerDataJson,
+                triggerContext.JobId,
+                triggerContext.SourceRunId).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            EngineLog.RunStartTrackingFailed(_logger, ex);
+        }
+    }
+
+    /// <summary>Creates the run with its pin. A failure here fails the trigger: without its row, the run would have lost its pin.</summary>
+    /// <remarks>
+    /// A write that reports a failure may have gone through, so it is made once more: the store tells whether the run is there already.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">The id belongs to another run.</exception>
+    private async Task StartPinnedRunAsync(ITriggerContext triggerContext, PinnedFlowDefinition view, string? triggerDataJson)
+    {
+        var run = new PinnedRunStart
+        {
+            FlowId = view.Id,
+            FlowName = view.DisplayName(),
+            RunId = triggerContext.RunId,
+            TriggerKey = triggerContext.Trigger.Key,
+            TriggerDataJson = triggerDataJson,
+            JobId = triggerContext.JobId,
+            SourceRunId = triggerContext.SourceRunId,
+            ManifestHash = view.ManifestHash,
+            FlowVersion = view.Version
+        };
+        PinnedRunStartResult result;
+        try
+        {
+            result = await _pinStore!.StartPinnedRunAsync(run).ConfigureAwait(false);
+        }
+        catch (Exception first)
+        {
+            // Any failure, cancellation included: no token was passed.
+            EngineLog.RunStartTrackingFailed(_logger, first);
+            try
+            {
+                result = await _pinStore!.StartPinnedRunAsync(run).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // Catch-and-rethrow: never swallowed.
+                await CloseRunThatMayHaveStartedAsync(run).ConfigureAwait(false);
+                throw;
+            }
+        }
+
+        if (result == PinnedRunStartResult.RunIdInUse)
+        {
+            throw new InvalidOperationException($"Run {run.RunId} exists already, and belongs to another flow or is on another manifest version. Nothing was started.");
+        }
+    }
+
+    /// <summary>
+    /// Fails a run whose creation was reported as failed twice, if it is there and has not begun. Otherwise startup recovery would start it later, without its
+    /// trigger payload. Best-effort.
+    /// </summary>
+    private async Task CloseRunThatMayHaveStartedAsync(PinnedRunStart run)
+    {
+        try
+        {
+            if ((await _pinStore!.GetRunPinAsync(run.RunId).ConfigureAwait(false)).ManifestHash == run.ManifestHash
+                && (await _runStore.GetRunAsync(run.RunId).ConfigureAwait(false))?.FlowId == run.FlowId
+                && !await HasStartedWorkAsync(run.RunId).ConfigureAwait(false))
+            {
+                await _runStore.CompleteRunIfActiveAsync(run.RunId, StepStatus.Failed.ToString()).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            EngineLog.UnstartedRunNotClosed(_logger, ex, run.RunId);
         }
     }
 

@@ -27,6 +27,7 @@ internal sealed class RunRecoverer
     private readonly WhenSkipGate _whenGate;
     private readonly ILogger _logger;
     private readonly TimeSpan? _orphanedClaimTimeout;
+    private readonly IFlowManifestPinStore? _pinStore;
 
     /// <summary>Step type recorded for a redelivered step whose key the manifest no longer contains.</summary>
     private const string UnknownStepType = "Unknown";
@@ -43,6 +44,7 @@ internal sealed class RunRecoverer
     /// Age past which a claim with no step status row is released before the run is evaluated;
     /// <see langword="null"/> or non-positive turns the release off.
     /// </param>
+    /// <param name="pinStore">Knows which steps are parked; those are left to the park sweep.</param>
     public RunRecoverer(
         IFlowRunStore runStore,
         IFlowRunRuntimeStore runtimeStore,
@@ -51,7 +53,8 @@ internal sealed class RunRecoverer
         IOutputsRepository outputsRepository,
         WhenSkipGate whenGate,
         ILogger logger,
-        TimeSpan? orphanedClaimTimeout = null)
+        TimeSpan? orphanedClaimTimeout = null,
+        IFlowManifestPinStore? pinStore = null)
     {
         _runStore = runStore;
         _runtimeStore = runtimeStore;
@@ -61,6 +64,7 @@ internal sealed class RunRecoverer
         _whenGate = whenGate;
         _logger = logger;
         _orphanedClaimTimeout = orphanedClaimTimeout is { } timeout && timeout > TimeSpan.Zero ? timeout : null;
+        _pinStore = pinStore;
     }
 
     /// <summary>
@@ -69,23 +73,11 @@ internal sealed class RunRecoverer
     /// status from <see cref="RunTerminationClassifier.ComputeTerminalStatus"/>.
     /// </summary>
     /// <param name="run">The active run record being recovered.</param>
-    /// <param name="flow">The flow definition matching <paramref name="run"/>.</param>
+    /// <param name="flow">What <paramref name="run"/> is executed from: its own version when it is pinned.</param>
     /// <param name="ct">Cancellation token from the host's <c>StartAsync</c>.</param>
     public async Task RecoverRunAsync(FlowRunRecord run, IFlowDefinition flow, CancellationToken ct)
     {
-        // Orphaned claims first (RFC 2.0 S1b): a worker that died between winning a claim and writing the
-        // step's first status row left a claim that makes every later attempt exit and keeps the run in
-        // flight for ever. Releasing it (with its ledger row) makes the step plain "ready, never
-        // dispatched", which the pass below re-dispatches. A blocked or When-skipped step orphaned the same
-        // way stays without a row; the zombie check below then closes the run on the statuses it has.
-        if (_orphanedClaimTimeout is { } orphanAge)
-        {
-            var released = await _runtimeStore.ReleaseOrphanedClaimsAsync(run.Id, orphanAge).ConfigureAwait(false);
-            if (released.Count > 0)
-            {
-                HostingLog.RecoveryReleasedOrphanedClaims(_logger, released.Count, run.Id, string.Join(", ", released));
-            }
-        }
+        await ReleaseOrphanedClaimsAsync(run.Id).ConfigureAwait(false);
 
         var statuses = await _runtimeStore.GetStepStatusesAsync(run.Id).ConfigureAwait(false);
         var ledger = await _runStore.GetDispatchedStepKeysAsync(run.Id).ConfigureAwait(false);
@@ -287,6 +279,47 @@ internal sealed class RunRecoverer
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             HostingLog.RecoveryZombieCloseFailed(_logger, ex, run.Id);
+        }
+    }
+
+    /// <summary>
+    /// Sends the queued steps of a run again whose manifest version is not available. Nothing else can be decided about it: each of the steps is parked
+    /// when it is delivered, and goes on once the version is back.
+    /// </summary>
+    /// <param name="run">The active run record being recovered.</param>
+    /// <param name="registered">The registered flow, for the runtime to find the run's flow by.</param>
+    /// <remarks>Only does something on a runtime whose queue does not survive a restart.</remarks>
+    public async Task RedeliverWithoutManifestAsync(FlowRunRecord run, IFlowDefinition registered)
+    {
+        await ReleaseOrphanedClaimsAsync(run.Id).ConfigureAwait(false);
+        if (_dispatcher.LosesQueuedStepsOnRestart)
+        {
+            var statuses = await _runtimeStore.GetStepStatusesAsync(run.Id).ConfigureAwait(false);
+            var ledger = await _runStore.GetDispatchedStepKeysAsync(run.Id).ConfigureAwait(false);
+            await RedeliverLostQueuedStepsAsync(await BuildContextAsync(run).ConfigureAwait(false), registered, run, statuses, ledger).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Releases the claims of the run that a worker left behind which died between winning a claim and writing the step's first status row (RFC 2.0 S1b).
+    /// </summary>
+    /// <param name="runId">The run.</param>
+    /// <remarks>
+    /// Such a claim makes every later attempt exit and keeps the run in flight for ever. Releasing it (with its ledger row) makes the step plain "ready,
+    /// never dispatched", which the caller dispatches again. A blocked or When-skipped step orphaned the same way stays without a row; the zombie check
+    /// then closes the run on the statuses it has.
+    /// </remarks>
+    private async Task ReleaseOrphanedClaimsAsync(Guid runId)
+    {
+        if (_orphanedClaimTimeout is not { } orphanAge)
+        {
+            return;
+        }
+
+        var released = await _runtimeStore.ReleaseOrphanedClaimsAsync(runId, orphanAge).ConfigureAwait(false);
+        if (released.Count > 0)
+        {
+            HostingLog.RecoveryReleasedOrphanedClaims(_logger, released.Count, runId, string.Join(", ", released));
         }
     }
 
@@ -493,6 +526,8 @@ internal sealed class RunRecoverer
         var redelivered = 0;
         var failed = 0;
 
+        // A parked step is in the ledger as well. Its message is in the store and comes from the park sweep; a second one could start a second chain of polls.
+        var hasParks = _pinStore is not null && (await _pinStore.GetRunPinAsync(run.Id).ConfigureAwait(false)).HasParks;
         foreach (var stepKey in ledger)
         {
             var hasRow = statuses.TryGetValue(stepKey, out var status);
@@ -501,7 +536,8 @@ internal sealed class RunRecoverer
                 continue;  // terminal
             }
 
-            if (await _runtimeStore.IsStepClaimedAsync(run.Id, stepKey).ConfigureAwait(false))
+            if (await _runtimeStore.IsStepClaimedAsync(run.Id, stepKey).ConfigureAwait(false)
+                || (hasParks && await _pinStore!.GetParkIdAsync(run.Id, stepKey).ConfigureAwait(false) is not null))
             {
                 continue;
             }
@@ -526,6 +562,7 @@ internal sealed class RunRecoverer
             try
             {
                 // CancellationToken.None: the ledger row is already durable (RFC 2.0 P-1(d)).
+                ReservedInputs.Stamp(flow, step);
                 var jobId = await _dispatcher.EnqueueStepAsync(ctx, flow, step, CancellationToken.None).ConfigureAwait(false);
                 redelivered++;
                 HostingLog.RecoveryRedeliveredLostStep(_logger, stepKey, run.Id);
@@ -596,6 +633,7 @@ internal sealed class RunRecoverer
         // not reach the dispatch. A shutdown that cancelled it here would abort the hand-off after the row
         // was recorded. Cancellation is honoured above, before the row is written, and by the host loop
         // between runs.
+        ReservedInputs.Stamp(flow, step);
         string? jobId;
         try
         {

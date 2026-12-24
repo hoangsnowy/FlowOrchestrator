@@ -21,10 +21,16 @@ internal sealed partial class FlowOrchestratorEngine
             ? _telemetry.ActivitySource.StartActivity("flow.step", ActivityKind.Internal)
             : null;
 
+        // Which manifest the run is executed from, and whether this process can run the step there. Everything below uses that flow.
+        if (await AdmitAsync(ctx, flow, step).ConfigureAwait(false) is not { } message)
+        {
+            activity?.SetTag("flow.step.put_aside", true);
+            return null;
+        }
+
+        (flow, step) = (message.Flow, message.Step);
+        var (isRecheck, isRetry) = (message.IsRecheck, message.IsRetry);
         await EnsureTriggerDataAsync(ctx).ConfigureAwait(false);
-        step = ResolveStep(flow, step);
-        var isRecheck = step.Inputs.Remove(RecheckInput);
-        var isRetry = step.Inputs.Remove(RetryInput);
 
         // IStepInstance is itself an IExecutionContext, so a handler can read the trigger payload off
         // the step. Runtimes that rebuild the step from a slim envelope (Service Bus, and the InMemory
@@ -35,10 +41,10 @@ internal sealed partial class FlowOrchestratorEngine
         step.TriggerHeaders ??= ctx.TriggerHeaders;
         _contextAccessor.CurrentContext = ctx;
 
-        using var _scope = EngineLogScope.Begin(_logger, ctx.RunId, flow.Id, step.Key, attempt: null, flowName: flow.GetType().Name, stepType: step.Type);
+        using var _scope = EngineLogScope.Begin(_logger, ctx.RunId, flow.Id, step.Key, attempt: null, flowName: flow.DisplayName(), stepType: step.Type);
 
         activity?.SetTag("flow.id", flow.Id.ToString());
-        activity?.SetTag("flow.name", flow.GetType().Name);
+        activity?.SetTag("flow.name", flow.DisplayName());
         activity?.SetTag("run.id", ctx.RunId.ToString());
         activity?.SetTag("step.key", step.Key);
         activity?.SetTag("step.type", step.Type);
@@ -62,10 +68,17 @@ internal sealed partial class FlowOrchestratorEngine
             // nothing behind. Cost per step execution, independent of the run's size: one allocation-free
             // FindStep — a dictionary hit for a top-level key, O(key length) for a loop child — the same
             // lookup the executor repeats. The flow-store read happens only on the miss.
-            if (flow.Manifest.Steps.FindStep(step.Key) is null
-                && await TryHandBackStepUnknownToManifestAsync(ctx, flow, step, isRecheck, isRetry).ConfigureAwait(false))
+            if (message.Admission == Admission.Execute
+                && flow.Manifest.Steps.FindStep(step.Key) is null
+                && await TryHandBackStepUnknownToManifestAsync(ctx, flow, step, isRecheck, isRetry, message.ParkId).ConfigureAwait(false))
             {
                 activity?.SetTag("flow.step.handed_back", true);
+                return null;
+            }
+
+            if (message.Admission == Admission.ContinueOnly)
+            {
+                await ContinueAfterRedeliveryAsync(ctx, flow, step, isRecheck, isRetry).ConfigureAwait(false);
                 return null;
             }
 
@@ -82,19 +95,8 @@ internal sealed partial class FlowOrchestratorEngine
             // every redelivery exit, and the run stayed Running for ever. Every write this attempt makes from
             // now on is fenced by the lease, so an attempt that lost it cannot overwrite its successor's work.
             // O(1) per step execution: one claim statement, one keeper insert.
-            StepLease? lease = null;
-            bool claimed;
-            if (_leaseKeeper is { Duration: { } leaseDuration } keeper)
-            {
-                lease = await _runtimeStore.TryAcquireStepLeaseAsync(ctx.RunId, step.Key, keeper.OwnerId, leaseDuration).ConfigureAwait(false);
-                claimed = lease is not null;
-            }
-            else
-            {
-                claimed = await _runtimeStore.TryClaimStepAsync(ctx.RunId, step.Key).ConfigureAwait(false);
-            }
-
-            if (!claimed)
+            var (isClaimed, lease) = await ClaimAsync(ctx.RunId, step.Key, message.ParkId).ConfigureAwait(false);
+            if (!isClaimed)
             {
                 activity?.SetTag("flow.step.claim_lost", true);
                 if (_observabilityOptions.EnableOpenTelemetry)
@@ -129,17 +131,22 @@ internal sealed partial class FlowOrchestratorEngine
             string? controlStatus;
             try
             {
-                if (isRetry && !isRecheck)
+                if (isRetry && !isRecheck && message.Admission == Admission.Execute)
                 {
                     await PrepareRetriedAttemptAsync(ctx, step.Key).ConfigureAwait(false);
                 }
 
                 controlStatus = await ResolveTerminationStatusAsync(ctx.RunId).ConfigureAwait(false);
+                if (controlStatus is null && message.Admission == Admission.EndOnly)
+                {
+                    await ReleaseUnendedAsync(ctx, message, lease).ConfigureAwait(false);
+                    return null;
+                }
             }
             catch (Exception)
             {
                 // Catch-all-and-rethrow: never swallowed, cancellation included.
-                await ReleaseAfterFailedStartAsync(ctx.RunId, step.Key, lease, hasRow: isRetry || isRecheck).ConfigureAwait(false);
+                await ReleaseAfterFailedStartAsync(ctx.RunId, step.Key, lease, hasRow: isRetry || isRecheck, isParked: message.ParkId is not null).ConfigureAwait(false);
                 throw;
             }
 
@@ -158,17 +165,25 @@ internal sealed partial class FlowOrchestratorEngine
             //
             // Before 2.0 a failed start write was only logged and the handler ran anyway: the completion
             // UPDATE then matched no row, and the claim with no status row stranded the run (S1b).
+            var hasStarted = false;
             try
             {
                 var inputJson = SafeSerialize(step.Inputs);
                 await _runStore.RecordStepStartAsync(ctx.RunId, step.Key, step.Type, inputJson, ctx.JobId, _serverId)
                     .ConfigureAwait(false);
+                hasStarted = true;
+                if (message.ParkId is not null || message.HasParks)
+                {
+                    // Not before the row is there: until then the park is what brings the step back when this fails.
+                    await _pinStore!.ClearParkAsync(ctx.RunId, step.Key, lease).ConfigureAwait(false);
+                }
             }
             catch (Exception ex)
             {
                 // Catch-all-and-rethrow, as above: logged, released, never swallowed.
                 EngineLog.StepStartTrackingFailed(_logger, ex);
-                await ReleaseAfterFailedStartAsync(ctx.RunId, step.Key, lease, hasRow: isRetry || isRecheck).ConfigureAwait(false);
+                await ReleaseAfterFailedStartAsync(
+                    ctx.RunId, step.Key, lease, hasRow: hasStarted || isRetry || isRecheck, isParked: message.ParkId is not null && !hasStarted).ConfigureAwait(false);
                 throw;
             }
 
@@ -395,6 +410,13 @@ internal sealed partial class FlowOrchestratorEngine
                 bool reserved;
                 try
                 {
+                    if (message.IsPinned)
+                    {
+                        // A host that cannot run the step may have parked it between this delivery's look at the run and its claim. Nobody can
+                        // while the claim is held, so after this no park is left that would start a second chain of polls.
+                        await _pinStore!.ClearParkAsync(ctx.RunId, step.Key, lease).ConfigureAwait(false);
+                    }
+
                     await _runStore.ReleaseDispatchAsync(ctx.RunId, step.Key).ConfigureAwait(false);
                     reserved = await _runStore.TryRecordDispatchAsync(ctx.RunId, step.Key).ConfigureAwait(false);
                 }
@@ -567,8 +589,15 @@ internal sealed partial class FlowOrchestratorEngine
         activity?.SetTag("run.id", runId.ToString());
         activity?.SetTag("step.key", stepKey);
 
-        var flow = _flows.Find(flowId)
+        var registered = _flows.Find(flowId)
             ?? throw new InvalidOperationException($"Flow {flowId} not found.");
+
+        // The version the run is on: a step that a deploy removed can still be retried in a pinned run, with the inputs it had.
+        if ((await ResolveManifestAsync(runId, registered).ConfigureAwait(false)).Flow is not { } flow)
+        {
+            activity?.SetTag("flow.step.retry.outcome", nameof(StepRetryOutcome.ManifestUnavailable));
+            return new StepRetryResult(runId, stepKey, StepRetryOutcome.ManifestUnavailable);
+        }
 
         var stepMeta = flow.Manifest.Steps.FindStep(stepKey)
             ?? throw new InvalidOperationException($"Step '{stepKey}' not found in flow manifest.");
@@ -934,6 +963,9 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="stepKey">The step whose start failed.</param>
     /// <param name="lease">The attempt's lease; <see langword="null"/> when leases are off.</param>
     /// <param name="hasRow">Whether the step has a status row: it was retried, or waits.</param>
+    /// <param name="isParked">
+    /// Whether the step is still parked. Its park brings it back then, and its ledger row keeps the run open until it does.
+    /// </param>
     /// <remarks>
     /// <para>
     /// The claim goes first. The runtime's retry of the job then claims the step again and runs it; the
@@ -953,10 +985,16 @@ internal sealed partial class FlowOrchestratorEngine
     /// <c>FlowRunControlOptions.OrphanedClaimTimeout</c>.
     /// </para>
     /// </remarks>
-    private async Task ReleaseAfterFailedStartAsync(Guid runId, string stepKey, StepLease? lease, bool hasRow)
+    private async Task ReleaseAfterFailedStartAsync(Guid runId, string stepKey, StepLease? lease, bool hasRow, bool isParked)
     {
         try
         {
+            if (isParked)
+            {
+                await ReleaseClaimAsync(runId, stepKey, lease).ConfigureAwait(false);
+                return;
+            }
+
             if (hasRow && lease is not null)
             {
                 await _runStore.ReleaseDispatchAsync(runId, stepKey, CancellationToken.None).ConfigureAwait(false);
@@ -1046,6 +1084,7 @@ internal sealed partial class FlowOrchestratorEngine
             };
 
             // CancellationToken.None: the resume must outlive whatever invoked this attempt.
+            ReservedInputs.Stamp(flow, resume);
             await _dispatcher.EnqueueStepAsync(ctx, flow, resume, CancellationToken.None).ConfigureAwait(false);
             EngineLog.ResumedSignalDeliveredWhileClaimed(_logger, step.Key);
         }
@@ -1150,6 +1189,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="step">The step this worker was handed.</param>
     /// <param name="isRecheck">Whether the message carries <see cref="RecheckInput"/>.</param>
     /// <param name="isRetry">Whether the message carries <see cref="RetryInput"/>.</param>
+    /// <param name="parkId">The park the message was sent for. It sends the next one, so nothing is redelivered then.</param>
     /// <returns>
     /// <see langword="true"/> when the step was redelivered and the caller must exit without claiming it;
     /// <see langword="false"/> when this worker holds the registered manifest (the step was removed from the
@@ -1171,8 +1211,14 @@ internal sealed partial class FlowOrchestratorEngine
     /// too: a Skipped row cannot be undone, a redelivery can be repeated.
     /// </para>
     /// </remarks>
-    private async Task<bool> TryHandBackStepUnknownToManifestAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, bool isRecheck, bool isRetry)
+    private async Task<bool> TryHandBackStepUnknownToManifestAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, bool isRecheck, bool isRetry, Guid? parkId = null)
     {
+        if (flow is PinnedFlowDefinition)
+        {
+            // The version of the run is known, so a step it does not have is not for another replica either.
+            return false;
+        }
+
         bool anotherVersionRegistered;
         try
         {
@@ -1192,6 +1238,10 @@ internal sealed partial class FlowOrchestratorEngine
         }
 
         EngineLog.UnknownStepHandedBack(_logger, step.Key, flow.Id, UnknownStepRedeliveryDelay.TotalSeconds);
+        if (parkId is not null)
+        {
+            return true;
+        }
 
         // The message goes back under a new id, by which nobody can tell any more that it is the one that executed the step.
         if (isRecheck && !await MayHaveExecutedAsync(ctx, step.Key).ConfigureAwait(false))

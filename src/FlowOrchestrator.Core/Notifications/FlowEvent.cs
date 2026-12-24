@@ -1,3 +1,5 @@
+using FlowOrchestrator.Core.Storage;
+
 namespace FlowOrchestrator.Core.Notifications;
 
 /// <summary>
@@ -71,4 +73,36 @@ public sealed record RunCompletedEvent : FlowLifecycleEvent
 
     /// <summary>Terminal run status — same string written by <c>IFlowRunStore.CompleteRunAsync</c>.</summary>
     public string Status { get; init; } = string.Empty;
+}
+
+/// <summary>
+/// Emitted once when a step of a pinned run has not been able to run in this deployment for <c>ManifestPinningOptions.ParkReportAfter</c>: its handler or its
+/// manifest version is missing. The run goes on by itself once it is back.
+/// </summary>
+public sealed record RunBlockedEvent : FlowLifecycleEvent
+{
+    /// <inheritdoc/>
+    public override string Type => "run.blocked";
+
+    /// <summary>The flow of the run.</summary>
+    public Guid FlowId { get; init; }
+
+    /// <summary>The step that cannot run.</summary>
+    public string StepKey { get; init; } = string.Empty;
+
+    /// <summary>Why it cannot.</summary>
+    public RunBlockedReason Reason { get; init; }
+
+    /// <summary>What is missing.</summary>
+    public string? Detail { get; init; }
+}
+
+/// <summary>Emitted when an operator released a run from its manifest version. It follows the latest manifest from then on.</summary>
+public sealed record RunUnpinnedEvent : FlowLifecycleEvent
+{
+    /// <inheritdoc/>
+    public override string Type => "run.unpinned";
+
+    /// <summary>The version the run was pinned to.</summary>
+    public string ManifestHash { get; init; } = string.Empty;
 }

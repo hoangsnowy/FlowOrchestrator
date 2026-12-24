@@ -91,6 +91,7 @@ internal sealed partial class FlowOrchestratorEngine
     private async Task DispatchReservedStepAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, TimeSpan? delay, bool keepsReservation = false)
     {
         // O(1) per dispatch: one extra store call, and only on the failure path.
+        ReservedInputs.Stamp(flow, step);
         string? jobId;
         try
         {
@@ -423,6 +424,8 @@ internal sealed partial class FlowOrchestratorEngine
                 // remaining step is provably parked.
                 if (!stuck && !await TryForceCloseParkedRunAsync(run, terminalStatus).ConfigureAwait(false))
                 {
+                    // A step that this deployment cannot run ends on its next delivery, which can be minutes away.
+                    await WakeParksAsync(run.Id).ConfigureAwait(false);
                     continue;
                 }
 
@@ -531,12 +534,14 @@ internal sealed partial class FlowOrchestratorEngine
 
         if (runningKeys is not null)
         {
-            // O(1): FrozenDictionary lookup (1.x fetched every registered flow and scanned it).
-            if (!_flows.TryGetFlow(run.FlowId, out var flow))
+            // O(1): FrozenDictionary lookup (1.x fetched every registered flow and scanned it). For a pinned run its own version, which may have
+            // a loop that a deploy removed; null when that is not there.
+            if (!_flows.TryGetFlow(run.FlowId, out var registered))
             {
                 return false;
             }
 
+            var flow = (await ResolveManifestAsync(run.Id, registered).ConfigureAwait(false)).Flow;
             foreach (var runningKey in runningKeys)
             {
                 if (!await IsBarrierParkedLoopAsync(flow, run.Id, runningKey).ConfigureAwait(false))
@@ -575,17 +580,18 @@ internal sealed partial class FlowOrchestratorEngine
     /// a retry): it is scoped in the manifest and the fan-out output the barrier reads its iteration count
     /// back from is already persisted.
     /// </summary>
-    /// <param name="flow">The flow definition owning the run.</param>
+    /// <param name="flow">What the run is executed from; <see langword="null"/> when its version is not there. A loop is then told by its output alone.</param>
     /// <param name="runId">The run being inspected.</param>
     /// <param name="runningKey">Runtime key of a step currently in <see cref="StepStatus.Running"/>.</param>
-    private async Task<bool> IsBarrierParkedLoopAsync(IFlowDefinition flow, Guid runId, string runningKey)
+    private async Task<bool> IsBarrierParkedLoopAsync(IFlowDefinition? flow, Guid runId, string runningKey)
     {
-        if (flow.Manifest.Steps.FindStep(runningKey) is not IScopedStep)
+        if (flow is not null && flow.Manifest.Steps.FindStep(runningKey) is not IScopedStep)
         {
             return false;
         }
 
+        // Without the manifest the body version has to be there as well: a handler's own output may count iterations too.
         var output = await _outputsRepository.GetStepOutputAsync(runId, runningKey).ConfigureAwait(false);
-        return LoopBarrier.TryReadIterationCount(output, out _);
+        return LoopBarrier.TryReadIterationCount(output, out _) && (flow is not null || LoopBarrier.ReadBodyVersion(output) is not null);
     }
 }

@@ -37,6 +37,24 @@ FlowOrchestrator.Core.Execution.RunManifestStatus.FlowNotRegistered = 1 -> FlowO
 FlowOrchestrator.Core.Execution.RunManifestStatus.IntegrityMismatch = 3 -> FlowOrchestrator.Core.Execution.RunManifestStatus
 FlowOrchestrator.Core.Execution.RunManifestStatus.Resolved = 0 -> FlowOrchestrator.Core.Execution.RunManifestStatus
 FlowOrchestrator.Core.Execution.RunManifestStatus.VersionMissing = 2 -> FlowOrchestrator.Core.Execution.RunManifestStatus
+FlowOrchestrator.Core.Execution.StepRetryOutcome.ManifestUnavailable = 3 -> FlowOrchestrator.Core.Execution.StepRetryOutcome
+FlowOrchestrator.Core.Notifications.RunBlockedEvent
+FlowOrchestrator.Core.Notifications.RunBlockedEvent.Detail.get -> string?
+FlowOrchestrator.Core.Notifications.RunBlockedEvent.Detail.init -> void
+FlowOrchestrator.Core.Notifications.RunBlockedEvent.Equals(FlowOrchestrator.Core.Notifications.RunBlockedEvent? other) -> bool
+FlowOrchestrator.Core.Notifications.RunBlockedEvent.FlowId.get -> System.Guid
+FlowOrchestrator.Core.Notifications.RunBlockedEvent.FlowId.init -> void
+FlowOrchestrator.Core.Notifications.RunBlockedEvent.Reason.get -> FlowOrchestrator.Core.Storage.RunBlockedReason
+FlowOrchestrator.Core.Notifications.RunBlockedEvent.Reason.init -> void
+FlowOrchestrator.Core.Notifications.RunBlockedEvent.RunBlockedEvent() -> void
+FlowOrchestrator.Core.Notifications.RunBlockedEvent.StepKey.get -> string!
+FlowOrchestrator.Core.Notifications.RunBlockedEvent.StepKey.init -> void
+FlowOrchestrator.Core.Notifications.RunUnpinnedEvent
+FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.Equals(FlowOrchestrator.Core.Notifications.RunUnpinnedEvent? other) -> bool
+FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.ManifestHash.get -> string!
+FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.ManifestHash.init -> void
+FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.RunUnpinnedEvent() -> void
+FlowOrchestrator.Core.Observability.FlowOrchestratorTelemetry.StepParkedCounter.get -> System.Diagnostics.Metrics.Counter<long>!
 FlowOrchestrator.Core.Storage.BlockedRunPage
 FlowOrchestrator.Core.Storage.BlockedRunPage.<Clone>$() -> FlowOrchestrator.Core.Storage.BlockedRunPage!
 FlowOrchestrator.Core.Storage.BlockedRunPage.BlockedRunPage() -> void
@@ -241,6 +259,16 @@ FlowOrchestrator.Core.Storage.UnpinRunResult.Unpinned = 0 -> FlowOrchestrator.Co
 override FlowOrchestrator.Core.Execution.RunManifest.Equals(object? obj) -> bool
 override FlowOrchestrator.Core.Execution.RunManifest.GetHashCode() -> int
 override FlowOrchestrator.Core.Execution.RunManifest.ToString() -> string!
+override FlowOrchestrator.Core.Notifications.RunBlockedEvent.<Clone>$() -> FlowOrchestrator.Core.Notifications.RunBlockedEvent!
+override FlowOrchestrator.Core.Notifications.RunBlockedEvent.Equals(object? obj) -> bool
+override FlowOrchestrator.Core.Notifications.RunBlockedEvent.GetHashCode() -> int
+override FlowOrchestrator.Core.Notifications.RunBlockedEvent.ToString() -> string!
+override FlowOrchestrator.Core.Notifications.RunBlockedEvent.Type.get -> string!
+override FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.<Clone>$() -> FlowOrchestrator.Core.Notifications.RunUnpinnedEvent!
+override FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.Equals(object? obj) -> bool
+override FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.GetHashCode() -> int
+override FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.ToString() -> string!
+override FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.Type.get -> string!
 override FlowOrchestrator.Core.Storage.BlockedRunPage.Equals(object? obj) -> bool
 override FlowOrchestrator.Core.Storage.BlockedRunPage.GetHashCode() -> int
 override FlowOrchestrator.Core.Storage.BlockedRunPage.ToString() -> string!
@@ -270,9 +298,15 @@ override FlowOrchestrator.Core.Storage.RunPin.GetHashCode() -> int
 override FlowOrchestrator.Core.Storage.StepPark.Equals(object? obj) -> bool
 override FlowOrchestrator.Core.Storage.StepPark.GetHashCode() -> int
 override FlowOrchestrator.Core.Storage.StepPark.ToString() -> string!
+override sealed FlowOrchestrator.Core.Notifications.RunBlockedEvent.Equals(FlowOrchestrator.Core.Notifications.FlowLifecycleEvent? other) -> bool
+override sealed FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.Equals(FlowOrchestrator.Core.Notifications.FlowLifecycleEvent? other) -> bool
 static FlowOrchestrator.Core.Abstractions.FlowDefinitionExtensions.GetRegisteredDefinition(this FlowOrchestrator.Core.Abstractions.IFlowDefinition! flow) -> FlowOrchestrator.Core.Abstractions.IFlowDefinition!
 static FlowOrchestrator.Core.Execution.RunManifest.operator !=(FlowOrchestrator.Core.Execution.RunManifest? left, FlowOrchestrator.Core.Execution.RunManifest? right) -> bool
 static FlowOrchestrator.Core.Execution.RunManifest.operator ==(FlowOrchestrator.Core.Execution.RunManifest? left, FlowOrchestrator.Core.Execution.RunManifest? right) -> bool
+static FlowOrchestrator.Core.Notifications.RunBlockedEvent.operator !=(FlowOrchestrator.Core.Notifications.RunBlockedEvent? left, FlowOrchestrator.Core.Notifications.RunBlockedEvent? right) -> bool
+static FlowOrchestrator.Core.Notifications.RunBlockedEvent.operator ==(FlowOrchestrator.Core.Notifications.RunBlockedEvent? left, FlowOrchestrator.Core.Notifications.RunBlockedEvent? right) -> bool
+static FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.operator !=(FlowOrchestrator.Core.Notifications.RunUnpinnedEvent? left, FlowOrchestrator.Core.Notifications.RunUnpinnedEvent? right) -> bool
+static FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.operator ==(FlowOrchestrator.Core.Notifications.RunUnpinnedEvent? left, FlowOrchestrator.Core.Notifications.RunUnpinnedEvent? right) -> bool
 static FlowOrchestrator.Core.Storage.BlockedRunPage.operator !=(FlowOrchestrator.Core.Storage.BlockedRunPage? left, FlowOrchestrator.Core.Storage.BlockedRunPage? right) -> bool
 static FlowOrchestrator.Core.Storage.BlockedRunPage.operator ==(FlowOrchestrator.Core.Storage.BlockedRunPage? left, FlowOrchestrator.Core.Storage.BlockedRunPage? right) -> bool
 static FlowOrchestrator.Core.Storage.BlockedStep.operator !=(FlowOrchestrator.Core.Storage.BlockedStep? left, FlowOrchestrator.Core.Storage.BlockedStep? right) -> bool

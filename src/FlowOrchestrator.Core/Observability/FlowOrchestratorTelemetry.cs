@@ -87,6 +87,12 @@ public sealed class FlowOrchestratorTelemetry : IDisposable
     /// </remarks>
     public Counter<long> StepClaimLostCounter { get; }
 
+    /// <summary>
+    /// Incremented when a step of a pinned run is parked because this deployment cannot run it. Tags: <c>flow_id</c>, <c>reason</c>
+    /// (<c>MissingHandler</c>, <c>VersionMissing</c>, <c>IntegrityMismatch</c>).
+    /// </summary>
+    public Counter<long> StepParkedCounter { get; }
+
     /// <summary>Records the wall-clock time a <c>WaitForSignal</c> step spent parked, in milliseconds.</summary>
     public Histogram<double> SignalWaitMs { get; }
 
@@ -118,6 +124,7 @@ public sealed class FlowOrchestratorTelemetry : IDisposable
         StepPollAttemptsCounter = Meter.CreateCounter<long>("flow_step_poll_attempts");
         StepDispatchDurationMs = Meter.CreateHistogram<double>("flow_step_dispatch_duration_ms");
         StepClaimLostCounter = Meter.CreateCounter<long>("flow_step_claim_lost");
+        StepParkedCounter = Meter.CreateCounter<long>("flow_step_parked");
         SignalWaitMs = Meter.CreateHistogram<double>("flow_signal_wait_ms");
         CronLagMs = Meter.CreateHistogram<double>("flow_cron_lag_ms");
         WebhookReceivedCounter = Meter.CreateCounter<long>("webhook_received_total");

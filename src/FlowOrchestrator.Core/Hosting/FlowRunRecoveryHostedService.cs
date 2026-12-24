@@ -4,6 +4,7 @@ using FlowOrchestrator.Core.Execution;
 using FlowOrchestrator.Core.Execution.Internal;
 using FlowOrchestrator.Core.Expressions;
 using FlowOrchestrator.Core.Hosting.Internal;
+using FlowOrchestrator.Core.Observability;
 using FlowOrchestrator.Core.Storage;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -50,6 +51,8 @@ internal sealed class FlowRunRecoveryHostedService : IHostedService
     private readonly IOutputsRepository _outputsRepository;
     private readonly ILogger<FlowRunRecoveryHostedService> _logger;
     private readonly TimeSpan? _orphanedClaimTimeout;
+    private readonly IRunManifestResolver? _manifests;
+    private readonly IFlowManifestPinStore? _pinStore;
 
     /// <summary>Initialises the recovery service with its dependencies.</summary>
     /// <param name="runStore">Run store the active runs and the dispatch ledger are read from.</param>
@@ -63,6 +66,8 @@ internal sealed class FlowRunRecoveryHostedService : IHostedService
     /// Supplies <see cref="FlowRunControlOptions.OrphanedClaimTimeout"/>; when <see langword="null"/> the
     /// default timeout applies.
     /// </param>
+    /// <param name="manifests">Finds the version a pinned run is recovered on; without it every run is recovered on the registered manifest.</param>
+    /// <param name="pinStore">Knows which steps are parked.</param>
     public FlowRunRecoveryHostedService(
         IFlowRunStore runStore,
         IEnumerable<IFlowRunRuntimeStore> runtimeStores,
@@ -71,8 +76,12 @@ internal sealed class FlowRunRecoveryHostedService : IHostedService
         IStepDispatcher dispatcher,
         IOutputsRepository outputsRepository,
         ILogger<FlowRunRecoveryHostedService> logger,
-        FlowRunControlOptions? runControlOptions = null)
+        FlowRunControlOptions? runControlOptions = null,
+        IRunManifestResolver? manifests = null,
+        IFlowManifestPinStore? pinStore = null)
     {
+        _manifests = manifests;
+        _pinStore = pinStore;
         _runStore = runStore;
         _runtimeStore = RequiredStore.First(runtimeStores, nameof(FlowRunRecoveryHostedService));
         _flows = flows;
@@ -118,7 +127,8 @@ internal sealed class FlowRunRecoveryHostedService : IHostedService
             _outputsRepository,
             whenGate,
             _logger,
-            _orphanedClaimTimeout);
+            _orphanedClaimTimeout,
+            _pinStore);
 
         foreach (var run in activeRuns)
         {
@@ -127,7 +137,7 @@ internal sealed class FlowRunRecoveryHostedService : IHostedService
                 break;
             }
 
-            if (!_flows.TryGetFlow(run.FlowId, out var flow))
+            if (!_flows.TryGetFlow(run.FlowId, out var registered))
             {
                 _logger.LogWarning(
                     "FlowRunRecoveryHostedService: run {RunId} references unknown flow {FlowId} — skipping.",
@@ -137,7 +147,16 @@ internal sealed class FlowRunRecoveryHostedService : IHostedService
 
             try
             {
-                await recoverer.RecoverRunAsync(run, flow, cancellationToken).ConfigureAwait(false);
+                // One read per active run, and only with UseManifestPinning().
+                var manifest = _manifests is null ? null : await _manifests.ResolveAsync(run.Id, run.FlowId, cancellationToken).ConfigureAwait(false);
+                if (manifest is { Flow: null })
+                {
+                    PinningLog.RecoveryWithoutManifest(_logger, run.Id, manifest.Detail);
+                    await recoverer.RedeliverWithoutManifestAsync(run, registered).ConfigureAwait(false);
+                    continue;
+                }
+
+                await recoverer.RecoverRunAsync(run, manifest?.Flow ?? registered, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

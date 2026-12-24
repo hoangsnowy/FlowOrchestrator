@@ -124,6 +124,8 @@ public static class FlowOrchestratorServiceCollectionExtensions
         // sweep redelivers steps whose lease expired because the worker running them died.
         services.TryAddSingleton<StepLeaseKeeper>();
         services.AddHostedService<FlowStepLeaseHostedService>();
+        // Sends the parked steps of pinned runs again. No-op on a store without IFlowManifestPinStore.
+        services.AddHostedService<FlowParkedStepHostedService>();
         // Server registry: this process's heartbeat row for the dashboard's Servers view. No-op without an
         // IFlowServerStore (a custom storage backend) or with Servers.Enabled = false.
         services.AddHostedService<FlowServerHeartbeatHostedService>();
