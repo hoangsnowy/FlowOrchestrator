@@ -188,7 +188,8 @@ internal sealed partial class PostgreSqlFlowRunStore : IFlowManifestPinStore
                 park.StepKey,
                 park.StepType,
                 park.InputsJson,
-                park.IsRetry,
+                park.PrincipalId,
+                CurrentParkId = park.ParkId,
                 Reason = (short)park.Reason,
                 park.Detail,
                 FirstDelaySeconds = Math.Max(0d, park.FirstDelay.TotalSeconds),
@@ -207,33 +208,26 @@ internal sealed partial class PostgreSqlFlowRunStore : IFlowManifestPinStore
                 WHEN r.status IS DISTINCT FROM 'Running' THEN 0
                 WHEN s.status NOT IN ('Running', 'Pending') THEN 1
                 WHEN c.run_id IS NOT NULL AND {IsHeldSql} THEN 2
-                WHEN k.cancel_requested OR k.timed_out_at_utc IS NOT NULL OR k.timeout_at_utc <= clock_timestamp() THEN 3
+                WHEN @CurrentParkId::uuid IS NOT NULL AND p.park_id IS DISTINCT FROM @CurrentParkId::uuid THEN 3
+                WHEN k.cancel_requested OR k.timed_out_at_utc IS NOT NULL OR k.timeout_at_utc <= clock_timestamp() THEN 4
                 END AS result
             FROM (SELECT 1) AS one
             LEFT JOIN flow_runs r ON r.id = @RunId
             LEFT JOIN flow_steps s ON s.run_id = @RunId AND s.step_key = @StepKey
             LEFT JOIN flow_step_claims c ON c.run_id = @RunId AND c.step_key = @StepKey
             LEFT JOIN flow_step_leases l ON l.run_id = @RunId AND l.step_key = @StepKey
+            LEFT JOIN flow_step_parks p ON p.run_id = @RunId AND p.step_key = @StepKey
             LEFT JOIN flow_run_controls k ON k.run_id = @RunId
         ),
         parked AS (
             INSERT INTO flow_step_parks AS p
-                (run_id, step_key, park_id, flow_id, step_type, inputs_json, is_retry, reason, detail, first_parked_at, next_attempt_at)
-            SELECT @RunId, @StepKey, @ParkId, @FlowId, @StepType, @InputsJson::text, @IsRetry, @Reason, @Detail::text,
+                (run_id, step_key, park_id, flow_id, step_type, inputs_json, principal_id, reason, detail, first_parked_at, next_attempt_at)
+            SELECT @RunId, @StepKey, @ParkId, @FlowId, @StepType, @InputsJson::text, @PrincipalId::text, @Reason, @Detail::text,
                    clock_timestamp(), clock_timestamp() + make_interval(secs => @FirstDelaySeconds)
             FROM found WHERE result IS NULL
             ON CONFLICT (run_id, step_key) DO UPDATE SET
                 reason = EXCLUDED.reason,
-                detail = EXCLUDED.detail,
-                -- A retry takes the place of a park that is not one's.
-                park_id         = CASE WHEN EXCLUDED.is_retry AND NOT p.is_retry THEN EXCLUDED.park_id ELSE p.park_id END,
-                step_type       = CASE WHEN EXCLUDED.is_retry AND NOT p.is_retry THEN EXCLUDED.step_type ELSE p.step_type END,
-                inputs_json     = CASE WHEN EXCLUDED.is_retry AND NOT p.is_retry THEN EXCLUDED.inputs_json ELSE p.inputs_json END,
-                first_parked_at = CASE WHEN EXCLUDED.is_retry AND NOT p.is_retry THEN EXCLUDED.first_parked_at ELSE p.first_parked_at END,
-                next_attempt_at = CASE WHEN EXCLUDED.is_retry AND NOT p.is_retry THEN EXCLUDED.next_attempt_at ELSE p.next_attempt_at END,
-                woken_at        = CASE WHEN EXCLUDED.is_retry AND NOT p.is_retry THEN NULL ELSE p.woken_at END,
-                reported_at     = CASE WHEN EXCLUDED.is_retry AND NOT p.is_retry THEN NULL ELSE p.reported_at END,
-                is_retry        = p.is_retry OR EXCLUDED.is_retry
+                detail = EXCLUDED.detail
             RETURNING p.park_id = @ParkId AS is_new
         ),
         ledger AS (
@@ -241,7 +235,7 @@ internal sealed partial class PostgreSqlFlowRunStore : IFlowManifestPinStore
             SELECT @RunId, @StepKey, NOW(), @Marker FROM parked WHERE is_new
             ON CONFLICT (run_id, step_key) DO NOTHING
         )
-        SELECT COALESCE((SELECT result FROM found), (SELECT CASE WHEN is_new THEN 5 ELSE 4 END FROM parked));
+        SELECT COALESCE((SELECT result FROM found), (SELECT CASE WHEN is_new THEN 6 ELSE 5 END FROM parked));
         """;
 
     /// <inheritdoc/>
@@ -289,6 +283,7 @@ internal sealed partial class PostgreSqlFlowRunStore : IFlowManifestPinStore
         DELETE FROM flow_step_dispatches d USING finished f
         WHERE f.is_run_over AND d.run_id = f.run_id AND d.step_key = f.step_key
           AND NOT EXISTS (SELECT 1 FROM flow_steps s WHERE s.run_id = d.run_id AND s.step_key = d.step_key)
+          AND EXISTS (SELECT 1 FROM flow_steps s WHERE s.run_id = d.run_id)
         """;
 
     private const string LeaseDueParksSql = $"""
@@ -313,7 +308,7 @@ internal sealed partial class PostgreSqlFlowRunStore : IFlowManifestPinStore
         FROM due
         WHERE p.run_id = due.run_id AND p.step_key = due.step_key
         RETURNING p.park_id AS "ParkId", p.run_id AS "RunId", p.flow_id AS "FlowId", p.step_key AS "StepKey", p.step_type AS "StepType",
-                  p.inputs_json AS "InputsJson", p.reason AS "Reason", p.detail AS "Detail", due.age AS "ParkedForSeconds",
+                  p.inputs_json AS "InputsJson", p.principal_id AS "PrincipalId", p.reason AS "Reason", p.detail AS "Detail", due.age AS "ParkedForSeconds",
                   NOT due.was_reported AND p.reported_at IS NOT NULL AS "ReportNow"
         """;
 
@@ -327,6 +322,45 @@ internal sealed partial class PostgreSqlFlowRunStore : IFlowManifestPinStore
     }
 
     /// <inheritdoc/>
+    /// <remarks>
+    /// The transaction of <see cref="TryAcquireStepLeaseAsync"/>, or of <see cref="TryClaimStepAsync"/>, which then looks at the park and is rolled back when it
+    /// is not this one.
+    /// </remarks>
+    public async Task<ParkedStepClaim> TryClaimParkedStepAsync(
+        Guid runId, string stepKey, Guid parkId, string ownerId, TimeSpan? leaseDuration, CancellationToken cancellationToken = default)
+    {
+        if (leaseDuration is { } duration)
+        {
+            var lease = await AcquireStepLeaseAsync(runId, stepKey, ownerId, duration, parkId).ConfigureAwait(false);
+            return new ParkedStepClaim { Claimed = lease is not null, Lease = lease };
+        }
+
+        await using var conn = new NpgsqlConnection(_connectionString);
+        await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var tx = await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        var claimed = await conn.ExecuteAsync(
+            """
+            INSERT INTO flow_step_claims (run_id, step_key, claimed_at)
+            VALUES (@RunId, @StepKey, NOW())
+            ON CONFLICT (run_id, step_key) DO NOTHING
+            """,
+            new { RunId = runId, StepKey = stepKey }, tx).ConfigureAwait(false);
+        if (claimed == 0 || !await IsParkedAsAsync(conn, tx, runId, stepKey, parkId).ConfigureAwait(false))
+        {
+            return default;
+        }
+
+        await tx.CommitAsync(CancellationToken.None).ConfigureAwait(false);
+        return new ParkedStepClaim { Claimed = true };
+    }
+
+    /// <summary>Whether the step's park is <paramref name="parkId"/>. The row stays locked, so that it cannot go before the claim is there.</summary>
+    private static async Task<bool> IsParkedAsAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid runId, string stepKey, Guid parkId)
+        => await conn.ExecuteScalarAsync<int?>(
+            "SELECT 1 FROM flow_step_parks WHERE run_id = @RunId AND step_key = @StepKey AND park_id = @ParkId FOR UPDATE",
+            new { RunId = runId, StepKey = stepKey, ParkId = parkId }, tx).ConfigureAwait(false) is not null;
+
+    /// <inheritdoc/>
     public async Task WakeParksAsync(Guid runId, CancellationToken cancellationToken = default)
     {
         await using var conn = new NpgsqlConnection(_connectionString);
@@ -334,12 +368,21 @@ internal sealed partial class PostgreSqlFlowRunStore : IFlowManifestPinStore
     }
 
     /// <inheritdoc/>
-    public async Task ClearParkAsync(Guid runId, string stepKey, CancellationToken cancellationToken = default)
+    /// <remarks>The lease is locked before the park, so that no other worker takes it over in between.</remarks>
+    public async Task ClearParkAsync(Guid runId, string stepKey, StepLease? lease, CancellationToken cancellationToken = default)
     {
         await using var conn = new NpgsqlConnection(_connectionString);
         await conn.ExecuteAsync(Command(
-            "DELETE FROM flow_step_parks WHERE run_id = @RunId AND step_key = @StepKey",
-            new { RunId = runId, StepKey = stepKey }, cancellationToken)).ConfigureAwait(false);
+            """
+            WITH held AS MATERIALIZED (
+                SELECT 1 FROM flow_step_leases
+                WHERE run_id = @RunId AND step_key = @StepKey AND fence = @Fence::bigint AND expires_at IS NOT NULL
+                FOR SHARE
+            )
+            DELETE FROM flow_step_parks
+            WHERE run_id = @RunId AND step_key = @StepKey AND (@Fence::bigint IS NULL OR EXISTS (SELECT 1 FROM held))
+            """,
+            new { RunId = runId, StepKey = stepKey, Fence = lease?.Fence }, cancellationToken)).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -383,7 +426,7 @@ internal sealed partial class PostgreSqlFlowRunStore : IFlowManifestPinStore
 
     /// <summary>A row of <see cref="LeaseDueParksSql"/>.</summary>
     private sealed record DueParkRow(
-        Guid ParkId, Guid RunId, Guid FlowId, string StepKey, string StepType, string? InputsJson, short Reason, string? Detail, double ParkedForSeconds, bool ReportNow)
+        Guid ParkId, Guid RunId, Guid FlowId, string StepKey, string StepType, string? InputsJson, string? PrincipalId, short Reason, string? Detail, double ParkedForSeconds, bool ReportNow)
     {
         public DuePark ToPark() => new()
         {
@@ -393,6 +436,7 @@ internal sealed partial class PostgreSqlFlowRunStore : IFlowManifestPinStore
             StepKey = StepKey,
             StepType = StepType,
             InputsJson = InputsJson,
+            PrincipalId = PrincipalId,
             Reason = (RunBlockedReason)Reason,
             Detail = Detail,
             ParkedFor = TimeSpan.FromSeconds(ParkedForSeconds),

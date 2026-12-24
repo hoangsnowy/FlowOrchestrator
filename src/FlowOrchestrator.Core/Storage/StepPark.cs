@@ -31,11 +31,17 @@ public sealed record StepPark
     /// <summary>The handler type in the message.</summary>
     public required string StepType { get; init; }
 
-    /// <summary>The inputs in the message as JSON, or <see langword="null"/> to have them built from the run's version again.</summary>
+    /// <summary>The inputs in the message as JSON, or <see langword="null"/> to have them built from the run's manifest again.</summary>
     public string? InputsJson { get; init; }
 
-    /// <summary>Whether the message belongs to an operator's retry. It then takes the place of a park that does not.</summary>
-    public bool IsRetry { get; init; }
+    /// <summary>The principal in the message.</summary>
+    public string? PrincipalId { get; init; }
+
+    /// <summary>
+    /// The park the message came from, or <see langword="null"/> for one that the runtime delivered. When that park is over, the message is late, and the
+    /// step is not parked again: somebody else is driving it.
+    /// </summary>
+    public Guid? ParkId { get; init; }
 
     /// <summary>Why the step cannot run.</summary>
     public required RunBlockedReason Reason { get; init; }
@@ -58,6 +64,9 @@ public enum ParkStepResult
 
     /// <summary>A worker holds the step's claim, and its lease, if it has one, has not expired.</summary>
     StepRunning,
+
+    /// <summary>The park that the message came from (<see cref="StepPark.ParkId"/>) is over. The step is not parked again.</summary>
+    ParkEnded,
 
     /// <summary>The run was cancelled or is out of time. The step is not parked: it is to be ended.</summary>
     RunTerminating,
@@ -102,6 +111,9 @@ public sealed record DuePark
 
     /// <summary>The inputs in the message as JSON, or <see langword="null"/>. See <see cref="StepPark.InputsJson"/>.</summary>
     public string? InputsJson { get; init; }
+
+    /// <summary>The principal in the message.</summary>
+    public string? PrincipalId { get; init; }
 
     /// <summary>Why the step could not run.</summary>
     public required RunBlockedReason Reason { get; init; }
@@ -149,4 +161,14 @@ public sealed record BlockedRunPage
 
     /// <summary>The first ones.</summary>
     public required IReadOnlyList<BlockedStep> Items { get; init; }
+}
+
+/// <summary>What <see cref="IFlowManifestPinStore.TryClaimParkedStepAsync"/> did.</summary>
+public readonly record struct ParkedStepClaim
+{
+    /// <summary>Whether the caller holds the step now.</summary>
+    public bool Claimed { get; init; }
+
+    /// <summary>The lease under which it does, or <see langword="null"/> when it was claimed without one.</summary>
+    public StepLease? Lease { get; init; }
 }

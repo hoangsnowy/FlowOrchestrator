@@ -773,6 +773,9 @@ internal sealed partial class InMemoryFlowRunStore :
                 dset.TryRemove(stepKey, out _);
             }
 
+            // One left from before the step started would send the message of the attempt that failed.
+            DeletePark(runId, stepKey);
+
             // After the row is reopened, never before: see InvalidateLoopProgress.
             InvalidateLoopProgress(runId);
             return true;
@@ -1441,7 +1444,7 @@ internal sealed partial class InMemoryFlowRunStore :
 
             claimSet.TryRemove(stepKey, out _);
             ClearLease(key);
-            if (_stepDispatches.TryRemove(key, out _) && _dispatchesByRun.TryGetValue(runId, out var dispatchSet))
+            if (!IsParked(key) && _stepDispatches.TryRemove(key, out _) && _dispatchesByRun.TryGetValue(runId, out var dispatchSet))
             {
                 dispatchSet.TryRemove(stepKey, out _);
             }

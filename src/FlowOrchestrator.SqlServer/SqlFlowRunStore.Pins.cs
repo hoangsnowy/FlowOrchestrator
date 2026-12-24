@@ -168,7 +168,8 @@ internal sealed partial class SqlFlowRunStore : IFlowManifestPinStore
             park.StepKey,
             park.StepType,
             park.InputsJson,
-            park.IsRetry,
+            park.PrincipalId,
+            park.ParkId,
             Reason = (byte)park.Reason,
             park.Detail,
             FirstDelayMs = LeaseMilliseconds(park.FirstDelay),
@@ -184,7 +185,7 @@ internal sealed partial class SqlFlowRunStore : IFlowManifestPinStore
     private const string ParkStepSql = $"""
             {SqlDeadlockRetry.PriorityLow}
             SET XACT_ABORT ON;
-            DECLARE @Result INT, @Held BIT = 0, @StepStatus NVARCHAR(50), @WasRetry BIT, @Now DATETIMEOFFSET;
+            DECLARE @Result INT, @Held BIT = 0, @StepStatus NVARCHAR(50), @CurrentParkId UNIQUEIDENTIFIER, @Now DATETIMEOFFSET;
             BEGIN TRANSACTION;
 
             {SkipRunLockSql}
@@ -196,36 +197,36 @@ internal sealed partial class SqlFlowRunStore : IFlowManifestPinStore
                 SELECT @Held = CASE WHEN ExpiresAt < SYSDATETIMEOFFSET() THEN 0 ELSE @Held END
                 FROM FlowStepLeases WITH (UPDLOCK, HOLDLOCK) WHERE RunId = @RunId AND StepKey = @StepKey;
                 SELECT @StepStatus = Status FROM FlowSteps WHERE RunId = @RunId AND StepKey = @StepKey;
+                SELECT @CurrentParkId = ParkId FROM FlowStepParks WITH (UPDLOCK, HOLDLOCK) WHERE RunId = @RunId AND StepKey = @StepKey;
                 SET @Now = SYSDATETIMEOFFSET();
 
                 SET @Result = CASE
                     WHEN @StepStatus NOT IN ('Running', 'Pending') THEN 1
                     WHEN @Held = 1 THEN 2
+                    WHEN @ParkId IS NOT NULL AND (@CurrentParkId IS NULL OR @CurrentParkId <> @ParkId) THEN 3
                     WHEN EXISTS (
                         SELECT 1 FROM FlowRunControls
-                        WHERE RunId = @RunId AND (CancelRequested = 1 OR TimedOutAtUtc IS NOT NULL OR TimeoutAtUtc <= @Now)) THEN 3
+                        WHERE RunId = @RunId AND (CancelRequested = 1 OR TimedOutAtUtc IS NOT NULL OR TimeoutAtUtc <= @Now)) THEN 4
                     END;
             END
 
             IF @Result IS NULL
             BEGIN
-                SELECT @WasRetry = IsRetry FROM FlowStepParks WITH (UPDLOCK, HOLDLOCK) WHERE RunId = @RunId AND StepKey = @StepKey;
-                IF @WasRetry = 1 OR (@WasRetry = 0 AND @IsRetry = 0)
+                IF @CurrentParkId IS NOT NULL
                 BEGIN
                     UPDATE FlowStepParks SET Reason = @Reason, Detail = @Detail
                     WHERE RunId = @RunId AND StepKey = @StepKey AND (Reason <> @Reason OR ISNULL(Detail, '') <> ISNULL(@Detail, ''));
-                    SET @Result = 4;
+                    SET @Result = 5;
                 END
                 ELSE
                 BEGIN
-                    DELETE FROM FlowStepParks WHERE RunId = @RunId AND StepKey = @StepKey;
-                    INSERT INTO FlowStepParks (RunId, StepKey, ParkId, FlowId, StepType, InputsJson, IsRetry, Reason, Detail, FirstParkedAt, NextAttemptAt)
-                    VALUES (@RunId, @StepKey, NEWID(), @FlowId, @StepType, @InputsJson, @IsRetry, @Reason, @Detail, @Now, DATEADD(MILLISECOND, @FirstDelayMs, @Now));
+                    INSERT INTO FlowStepParks (RunId, StepKey, ParkId, FlowId, StepType, InputsJson, PrincipalId, Reason, Detail, FirstParkedAt, NextAttemptAt)
+                    VALUES (@RunId, @StepKey, NEWID(), @FlowId, @StepType, @InputsJson, @PrincipalId, @Reason, @Detail, @Now, DATEADD(MILLISECOND, @FirstDelayMs, @Now));
 
                     INSERT INTO FlowStepDispatches (RunId, StepKey, DispatchedAt, DispatchJobId)
                     SELECT @RunId, @StepKey, @Now, @Marker
                     WHERE NOT EXISTS (SELECT 1 FROM FlowStepDispatches WITH (UPDLOCK, HOLDLOCK) WHERE RunId = @RunId AND StepKey = @StepKey);
-                    SET @Result = 5;
+                    SET @Result = 6;
                 END
             END
 
@@ -292,7 +293,8 @@ internal sealed partial class SqlFlowRunStore : IFlowManifestPinStore
                 DELETE d
                 FROM FlowStepDispatches AS d
                 INNER JOIN @Gone AS g ON g.RunId = d.RunId AND g.StepKey = d.StepKey AND g.IsRunOver = 1
-                WHERE NOT EXISTS (SELECT 1 FROM FlowSteps AS s WHERE s.RunId = d.RunId AND s.StepKey = d.StepKey);
+                WHERE NOT EXISTS (SELECT 1 FROM FlowSteps AS s WHERE s.RunId = d.RunId AND s.StepKey = d.StepKey)
+                  AND EXISTS (SELECT 1 FROM FlowSteps AS s WHERE s.RunId = d.RunId);
 
             COMMIT TRANSACTION;
             """;
@@ -306,7 +308,7 @@ internal sealed partial class SqlFlowRunStore : IFlowManifestPinStore
                     CASE WHEN a.AgeMs / 4 < @MinDelayMs THEN @MinDelayMs WHEN a.AgeMs / 4 > @MaxDelayMs THEN @MaxDelayMs ELSE a.AgeMs / 4 END,
                     @Now),
                 ReportedAt = CASE WHEN p.ReportedAt IS NULL AND a.AgeMs >= @ReportAfterMs THEN @Now ELSE p.ReportedAt END
-            OUTPUT inserted.ParkId, inserted.RunId, inserted.FlowId, inserted.StepKey, inserted.StepType, inserted.InputsJson, inserted.Reason, inserted.Detail,
+            OUTPUT inserted.ParkId, inserted.RunId, inserted.FlowId, inserted.StepKey, inserted.StepType, inserted.InputsJson, inserted.PrincipalId, inserted.Reason, inserted.Detail,
                    a.AgeMs AS ParkedForMs,
                    CAST(CASE WHEN deleted.ReportedAt IS NULL AND inserted.ReportedAt IS NOT NULL THEN 1 ELSE 0 END AS BIT) AS ReportNow
             FROM FlowStepParks AS p WITH (ROWLOCK, READPAST)
@@ -330,6 +332,50 @@ internal sealed partial class SqlFlowRunStore : IFlowManifestPinStore
     }
 
     /// <inheritdoc/>
+    /// <remarks>
+    /// The transaction of <see cref="TryAcquireStepLeaseAsync"/>, or of <see cref="TryClaimStepAsync"/>, which then looks at the park and is rolled back when it
+    /// is not this one. The claim comes first, as in <see cref="ParkStepAsync"/>.
+    /// </remarks>
+    public async Task<ParkedStepClaim> TryClaimParkedStepAsync(
+        Guid runId, string stepKey, Guid parkId, string ownerId, TimeSpan? leaseDuration, CancellationToken cancellationToken = default)
+    {
+        if (leaseDuration is { } duration)
+        {
+            var lease = await SqlDeadlockRetry.RunAsync(() => AcquireStepLeaseAsync(runId, stepKey, ownerId, duration, parkId)).ConfigureAwait(false);
+            return new ParkedStepClaim { Claimed = lease is not null, Lease = lease };
+        }
+
+        var claimed = await SqlDeadlockRetry.RunAsync(async () =>
+        {
+            await using var conn = new SqlConnection(_connectionString);
+            return await conn.ExecuteScalarAsync<int>(Command(
+                $"""
+                SET XACT_ABORT ON;
+                DECLARE @Claimed INT;
+                BEGIN TRANSACTION;
+
+                INSERT INTO FlowStepClaims (RunId, StepKey, ClaimedAt)
+                SELECT @RunId, @StepKey, SYSDATETIMEOFFSET()
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM FlowStepClaims WITH (UPDLOCK, HOLDLOCK)
+                    WHERE RunId = @RunId AND StepKey = @StepKey);
+                SET @Claimed = @@ROWCOUNT;
+
+                IF @Claimed = 1 AND NOT {IsParkedAsSql}
+                    SET @Claimed = 0;
+                IF @Claimed = 1 COMMIT TRANSACTION ELSE ROLLBACK TRANSACTION;
+                SELECT @Claimed;
+                """,
+                new { RunId = runId, StepKey = stepKey, ParkId = parkId }, cancellationToken)).ConfigureAwait(false);
+        }).ConfigureAwait(false);
+        return new ParkedStepClaim { Claimed = claimed > 0 };
+    }
+
+    /// <summary>Whether the step's park is <c>@ParkId</c>; the row stays locked, so that it cannot go before the claim is there.</summary>
+    private const string IsParkedAsSql =
+        "EXISTS (SELECT 1 FROM FlowStepParks WITH (UPDLOCK, HOLDLOCK) WHERE RunId = @RunId AND StepKey = @StepKey AND ParkId = @ParkId)";
+
+    /// <inheritdoc/>
     public Task WakeParksAsync(Guid runId, CancellationToken cancellationToken = default)
         => SqlDeadlockRetry.RunAsync(async () =>
         {
@@ -343,13 +389,22 @@ internal sealed partial class SqlFlowRunStore : IFlowManifestPinStore
         });
 
     /// <inheritdoc/>
-    public Task ClearParkAsync(Guid runId, string stepKey, CancellationToken cancellationToken = default)
+    /// <remarks>The lease is locked before the park, so that no other worker takes it over in between.</remarks>
+    public Task ClearParkAsync(Guid runId, string stepKey, StepLease? lease, CancellationToken cancellationToken = default)
         => SqlDeadlockRetry.RunAsync(async () =>
         {
             await using var conn = new SqlConnection(_connectionString);
             return await conn.ExecuteAsync(Command(
-                "DELETE FROM FlowStepParks WHERE RunId = @RunId AND StepKey = @StepKey",
-                new { RunId = runId, StepKey = stepKey }, cancellationToken)).ConfigureAwait(false);
+                """
+                SET XACT_ABORT ON;
+                BEGIN TRANSACTION;
+                IF @Fence IS NULL OR EXISTS (
+                    SELECT 1 FROM FlowStepLeases WITH (UPDLOCK, HOLDLOCK)
+                    WHERE RunId = @RunId AND StepKey = @StepKey AND Fence = @Fence AND ExpiresAt IS NOT NULL)
+                    DELETE FROM FlowStepParks WHERE RunId = @RunId AND StepKey = @StepKey;
+                COMMIT TRANSACTION;
+                """,
+                new { RunId = runId, StepKey = stepKey, Fence = lease?.Fence }, cancellationToken)).ConfigureAwait(false);
         });
 
     /// <inheritdoc/>
@@ -376,7 +431,7 @@ internal sealed partial class SqlFlowRunStore : IFlowManifestPinStore
 
     /// <summary>A row of <see cref="LeaseDueParksSql"/>.</summary>
     private sealed record DueParkRow(
-        Guid ParkId, Guid RunId, Guid FlowId, string StepKey, string StepType, string? InputsJson, byte Reason, string? Detail, long ParkedForMs, bool ReportNow)
+        Guid ParkId, Guid RunId, Guid FlowId, string StepKey, string StepType, string? InputsJson, string? PrincipalId, byte Reason, string? Detail, long ParkedForMs, bool ReportNow)
     {
         public DuePark ToPark() => new()
         {
@@ -386,6 +441,7 @@ internal sealed partial class SqlFlowRunStore : IFlowManifestPinStore
             StepKey = StepKey,
             StepType = StepType,
             InputsJson = InputsJson,
+            PrincipalId = PrincipalId,
             Reason = (RunBlockedReason)Reason,
             Detail = Detail,
             ParkedFor = TimeSpan.FromMilliseconds(ParkedForMs),

@@ -581,6 +581,11 @@ internal sealed partial class PostgreSqlFlowRunStore :
             loops_invalidated AS (
                 UPDATE flow_loop_progress SET settled_prefix = 0, epoch = epoch + 1
                 WHERE run_id = @RunId AND EXISTS (SELECT 1 FROM won)
+            ),
+            -- One left from before the step started would send the message of the attempt that failed.
+            park_deleted AS (
+                DELETE FROM flow_step_parks
+                WHERE run_id = @RunId AND step_key = @StepKey AND EXISTS (SELECT 1 FROM won)
             )
             SELECT COUNT(*) FROM won
             """,
@@ -699,6 +704,11 @@ internal sealed partial class PostgreSqlFlowRunStore :
             loops_invalidated AS (
                 UPDATE flow_loop_progress SET settled_prefix = 0, epoch = epoch + 1
                 WHERE run_id = @RunId AND EXISTS (SELECT 1 FROM won)
+            ),
+            -- One left from before the step started would send the message of the attempt that failed.
+            park_deleted AS (
+                DELETE FROM flow_step_parks
+                WHERE run_id = @RunId AND step_key = @StepKey AND EXISTS (SELECT 1 FROM won)
             )
             SELECT COUNT(*) FROM won
             """,
@@ -1115,7 +1125,11 @@ internal sealed partial class PostgreSqlFlowRunStore :
     /// completion that committed first (it locks the same row) is always seen. Expiry uses
     /// <c>clock_timestamp()</c>, the database's wall clock.
     /// </remarks>
-    public async Task<StepLease?> TryAcquireStepLeaseAsync(Guid runId, string stepKey, string ownerId, TimeSpan duration)
+    public Task<StepLease?> TryAcquireStepLeaseAsync(Guid runId, string stepKey, string ownerId, TimeSpan duration)
+        => AcquireStepLeaseAsync(runId, stepKey, ownerId, duration, parkId: null);
+
+    /// <summary>Takes the lease; with <paramref name="parkId"/> only while that is the step's park.</summary>
+    private async Task<StepLease?> AcquireStepLeaseAsync(Guid runId, string stepKey, string ownerId, TimeSpan duration, Guid? parkId)
     {
         await using var conn = new NpgsqlConnection(_connectionString);
         await conn.OpenAsync().ConfigureAwait(false);
@@ -1177,6 +1191,12 @@ internal sealed partial class PostgreSqlFlowRunStore :
                         args, tx).ConfigureAwait(false);
                 }
             }
+        }
+
+        if (fence is not null && parkId is { } park && !await IsParkedAsAsync(conn, tx, runId, stepKey, park).ConfigureAwait(false))
+        {
+            // Rolled back, so nobody has seen the claim.
+            return null;
         }
 
         await tx.CommitAsync().ConfigureAwait(false);
@@ -1425,6 +1445,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
                 DELETE FROM flow_step_dispatches d
                 USING released r
                 WHERE d.run_id = @RunId AND d.step_key = r.step_key
+                  AND NOT EXISTS (SELECT 1 FROM flow_step_parks p WHERE p.run_id = d.run_id AND p.step_key = d.step_key)
             ),
             unleased AS (
                 UPDATE flow_step_leases l SET expires_at = NULL

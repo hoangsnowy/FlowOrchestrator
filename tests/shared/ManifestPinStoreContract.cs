@@ -47,14 +47,14 @@ public abstract class ManifestPinStoreContract
         FlowVersion = "1.0"
     };
 
-    private static StepPark Park(Guid flowId, Guid runId, string key = "a", bool isRetry = false, TimeSpan delay = default) => new()
+    private static StepPark Park(Guid flowId, Guid runId, string key = "a", TimeSpan delay = default) => new()
     {
         RunId = runId,
         FlowId = flowId,
         StepKey = key,
         StepType = "Gone",
         InputsJson = """{"b":1,"a":"é"}""",
-        IsRetry = isRetry,
+        PrincipalId = "ann",
         Reason = RunBlockedReason.MissingHandler,
         Detail = "Gone",
         FirstDelay = delay
@@ -70,10 +70,10 @@ public abstract class ManifestPinStoreContract
         return (flowId, runId);
     }
 
-    private static async Task<(Guid FlowId, Guid RunId)> StartParkedAsync(FrontierStores stores, string key = "a", bool isRetry = false)
+    private static async Task<(Guid FlowId, Guid RunId)> StartParkedAsync(FrontierStores stores, string key = "a")
     {
         var (flowId, runId) = await StartAsync(stores);
-        Assert.Equal(ParkStepResult.Parked, await stores.Pins.ParkStepAsync(Park(flowId, runId, key, isRetry)));
+        Assert.Equal(ParkStepResult.Parked, await stores.Pins.ParkStepAsync(Park(flowId, runId, key)));
         return (flowId, runId);
     }
 
@@ -272,6 +272,7 @@ public abstract class ManifestPinStoreContract
         var park = Assert.Single(due);
         Assert.Equal((runId, flowId, "loop.3.child", "Gone", RunBlockedReason.MissingHandler, "Gone"), (park.RunId, park.FlowId, park.StepKey, park.StepType, park.Reason, park.Detail));
         Assert.Equal("""{"b":1,"a":"é"}""", park.InputsJson);
+        Assert.Equal("ann", park.PrincipalId);
         Assert.Equal(await stores.Pins.GetParkIdAsync(runId, "loop.3.child"), park.ParkId);
         Assert.InRange(park.ParkedFor, TimeSpan.Zero, Hour);
         Assert.False(park.ReportNow);
@@ -318,23 +319,139 @@ public abstract class ManifestPinStoreContract
     }
 
     [Fact]
-    public async Task ParkingARetry_ReplacesAParkThatWasLeft_Once()
+    public async Task ALateMessage_DoesNotParkTheStepAgain_AndCannotClaimIt()
+    {
+        // Arrange - a message of the park has started the step, which waits for its next poll now
+        var stores = CreateStores();
+        var (flowId, runId) = await StartParkedAsync(stores);
+        var parkId = (await stores.Pins.GetParkIdAsync(runId, "a"))!.Value;
+        var first = await stores.Pins.TryClaimParkedStepAsync(runId, "a", parkId, "w1", Hour);
+        var whileHeld = await stores.Pins.TryClaimParkedStepAsync(runId, "a", parkId, "w2", Hour);
+        await stores.Run.RecordStepStartAsync(runId, "a", "Work", null, null);
+        await stores.Pins.ClearParkAsync(runId, "a", first.Lease);
+        await stores.Runtime.TryRecordLeasedStepCompleteAsync(first.Lease!, "Pending", null, null);
+        await stores.Runtime.ReleaseStepLeaseAsync(first.Lease!);
+
+        // Act
+        var late = await stores.Pins.TryClaimParkedStepAsync(runId, "a", parkId, "w2", Hour);
+        var lateWithoutLease = await stores.Pins.TryClaimParkedStepAsync(runId, "a", parkId, "w2", null);
+        var parkedAgain = await stores.Pins.ParkStepAsync(Park(flowId, runId) with { ParkId = parkId });
+        var ordinary = await stores.Runtime.TryAcquireStepLeaseAsync(runId, "a", "w1", Hour);
+
+        // Assert
+        Assert.True(first.Claimed);
+        Assert.Equal((runId, "a"), (first.Lease!.RunId, first.Lease.StepKey));
+        Assert.Equal(default, whileHeld);
+        Assert.Equal(default, late);
+        Assert.Equal(default, lateWithoutLease);
+        Assert.Equal(ParkStepResult.ParkEnded, parkedAgain);
+        Assert.Null(await stores.Pins.GetParkIdAsync(runId, "a"));
+        Assert.True(ordinary!.Fence > first.Lease.Fence);
+    }
+
+    [Fact]
+    public async Task AParkedStep_CanBeClaimedWithoutALease_AndFromAWorkerThatDied()
     {
         // Arrange
         var stores = CreateStores();
         var (flowId, runId) = await StartParkedAsync(stores);
-        var left = await stores.Pins.GetParkIdAsync(runId, "a");
+        var plain = (await stores.Pins.GetParkIdAsync(runId, "a"))!.Value;
+        var dead = await stores.Runtime.TryAcquireStepLeaseAsync(runId, "b", "dead", TimeSpan.FromMilliseconds(1));
+        await Task.Delay(20);
+        await stores.Pins.ParkStepAsync(Park(flowId, runId, "b"));
+        var abandoned = (await stores.Pins.GetParkIdAsync(runId, "b"))!.Value;
 
         // Act
-        var retry = await stores.Pins.ParkStepAsync(Park(flowId, runId, isRetry: true) with { InputsJson = """{"__retry":true}""" });
-        var id = await stores.Pins.GetParkIdAsync(runId, "a");
-        var duplicate = await stores.Pins.ParkStepAsync(Park(flowId, runId, isRetry: true));
+        var claimed = await stores.Pins.TryClaimParkedStepAsync(runId, "a", plain, "w", null);
+        var takenOver = await stores.Pins.TryClaimParkedStepAsync(runId, "b", abandoned, "w", Hour);
 
         // Assert
-        Assert.Equal((ParkStepResult.Parked, ParkStepResult.AlreadyParked), (retry, duplicate));
-        Assert.NotEqual(left, id);
-        var due = Assert.Single(await LeaseAsync(stores, flowId));
-        Assert.Equal((id, """{"__retry":true}"""), (due.ParkId, due.InputsJson));
+        Assert.Equal(new ParkedStepClaim { Claimed = true }, claimed);
+        Assert.True(await stores.Runtime.IsStepClaimedAsync(runId, "a"));
+        Assert.Equal(dead!.Fence + 1, takenOver.Lease!.Fence);
+    }
+
+    [Fact]
+    public async Task ParkingAgain_WithTheMessageOfThePark_IsNoNewPark()
+    {
+        // Arrange
+        var stores = CreateStores();
+        var (flowId, runId) = await StartParkedAsync(stores);
+        var parkId = await stores.Pins.GetParkIdAsync(runId, "a");
+
+        // Act
+        var same = await stores.Pins.ParkStepAsync(Park(flowId, runId) with { ParkId = parkId });
+        var other = await stores.Pins.ParkStepAsync(Park(flowId, runId) with { ParkId = Guid.NewGuid() });
+
+        // Assert
+        Assert.Equal((ParkStepResult.AlreadyParked, ParkStepResult.ParkEnded), (same, other));
+        Assert.Equal(parkId, await stores.Pins.GetParkIdAsync(runId, "a"));
+    }
+
+    [Fact]
+    public async Task Clear_ByAWorkerWhoseLeaseWasTakenOver_LeavesThePark()
+    {
+        // Arrange
+        var stores = CreateStores();
+        var (flowId, runId) = await StartAsync(stores);
+        var stalled = await stores.Runtime.TryAcquireStepLeaseAsync(runId, "a", "w1", TimeSpan.FromMilliseconds(1));
+        await Task.Delay(20);
+        await stores.Pins.ParkStepAsync(Park(flowId, runId));
+        var parkId = (await stores.Pins.GetParkIdAsync(runId, "a"))!.Value;
+        var current = await stores.Pins.TryClaimParkedStepAsync(runId, "a", parkId, "w2", Hour);
+
+        // Act
+        await stores.Pins.ClearParkAsync(runId, "a", stalled);
+        var afterStalled = await stores.Pins.GetParkIdAsync(runId, "a");
+        await stores.Pins.ClearParkAsync(runId, "a", current.Lease);
+
+        // Assert
+        Assert.Equal(parkId, afterStalled);
+        Assert.Null(await stores.Pins.GetParkIdAsync(runId, "a"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ARetry_DeletesAParkThatWasLeft(bool atOnce)
+    {
+        // Arrange
+        var stores = CreateStores();
+        var (_, runId) = await StartParkedAsync(stores);
+        await stores.Runtime.TryClaimStepAsync(runId, "a");
+        await stores.Run.RecordStepStartAsync(runId, "a", "Work", null, null);
+        await stores.Run.RecordStepCompleteAsync(runId, "a", "Failed", null, "boom");
+
+        // Act
+        if (atOnce)
+        {
+            Assert.Equal(StepRetryReset.ResetAndRecorded, await stores.Run.TryRetryStepAsync(new StepRetry(runId, "a")));
+        }
+        else
+        {
+            Assert.True(await stores.Run.RetryStepAsync(runId, "a"));
+        }
+
+        // Assert
+        Assert.Null(await stores.Pins.GetParkIdAsync(runId, "a"));
+        Assert.Equal(atOnce, (await stores.Run.LeaseUnsentDispatchesAsync(TimeSpan.Zero, 1000)).Any(row => row.RunId == runId));
+    }
+
+    [Fact]
+    public async Task ReleasingAnOrphanedClaim_KeepsTheLedgerRowOfAParkedStep()
+    {
+        // Arrange - a worker died between claiming the step and starting it
+        var stores = CreateStores();
+        var (_, runId) = await StartParkedAsync(stores);
+        await stores.Runtime.TryAcquireStepLeaseAsync(runId, "a", "dead", TimeSpan.FromMilliseconds(1));
+
+        // Act
+        var released = await stores.Runtime.ReleaseOrphanedClaimsAsync(runId, TimeSpan.Zero);
+
+        // Assert
+        Assert.Equal(["a"], released);
+        Assert.True(await stores.Run.IsStepDispatchedAsync(runId, "a"));
+        Assert.NotNull(await stores.Pins.GetParkIdAsync(runId, "a"));
     }
 
     public static TheoryData<string, ParkStepResult> States => new()
@@ -454,7 +571,7 @@ public abstract class ManifestPinStoreContract
 
         // Act
         var whileParked = await IsSweptAsync();
-        await stores.Pins.ClearParkAsync(runId, "a");
+        await stores.Pins.ClearParkAsync(runId, "a", null);
         var afterwards = await IsSweptAsync();
 
         // Assert
@@ -542,6 +659,24 @@ public abstract class ManifestPinStoreContract
         Assert.Empty(due);
         Assert.Null(await stores.Pins.GetParkIdAsync(runId, "a"));
         Assert.Equal(["bad"], await stores.Run.GetDispatchedStepKeysAsync(runId));
+    }
+
+    [Fact]
+    public async Task Lease_WhenTheOnlyStepOfACancelledRunWasParked_KeepsTheLedgerRow_SoThatTheRunCountsAsStarted()
+    {
+        // Arrange
+        var stores = CreateStores();
+        var (flowId, runId) = await StartParkedAsync(stores);
+        Assert.True(await stores.Control.TryRegisterIdempotencyKeyAsync(flowId, "manual", "delivery-1", runId));
+        Assert.True(await stores.Run.TryCompleteRunAsync(new RunCompletion(runId, "Cancelled") { IgnoresUnstartedSteps = true }));
+
+        // Act
+        await LeaseAsync(stores, flowId);
+        var owner = await stores.Control.TryTakeOverStaleIdempotencyKeyAsync(flowId, "manual", "delivery-1", runId, Guid.NewGuid(), TimeSpan.Zero);
+
+        // Assert
+        Assert.Null(await stores.Pins.GetParkIdAsync(runId, "a"));
+        Assert.Equal(runId, owner);
     }
 
     [Fact]
@@ -698,7 +833,7 @@ public abstract class ManifestPinStoreContract
             // Act
             var error = await Record.ExceptionAsync(() => Task.WhenAll(
                 Task.Run(() => stores.Pins.ParkStepAsync(Park(flowId, runId))),
-                Task.Run(() => stores.Pins.ParkStepAsync(Park(flowId, runId, "b", isRetry: true))),
+                Task.Run(async () => await stores.Pins.TryClaimParkedStepAsync(runId, "b", (await stores.Pins.GetParkIdAsync(runId, "b")).GetValueOrDefault(), "w", Hour)),
                 Task.Run(() => stores.Pins.LeaseDueParksAsync([flowId], AtOnce, 10)),
                 Task.Run(() => stores.Pins.TryUnpinRunAsync(runId, HashA)),
                 Task.Run(() => stores.Pins.WakeParksAsync(runId)),
@@ -707,7 +842,7 @@ public abstract class ManifestPinStoreContract
                     if (await stores.Runtime.TryAcquireStepLeaseAsync(runId, "a", "w", Hour) is { } lease)
                     {
                         await stores.Run.RecordStepStartAsync(runId, "a", "Work", null, null);
-                        await stores.Pins.ClearParkAsync(runId, "a");
+                        await stores.Pins.ClearParkAsync(runId, "a", lease);
                         await stores.Runtime.TryRecordLeasedStepCompleteAsync(lease, "Failed", null, "boom");
                     }
                 }),

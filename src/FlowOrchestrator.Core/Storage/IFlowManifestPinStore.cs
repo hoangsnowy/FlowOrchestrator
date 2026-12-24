@@ -67,7 +67,7 @@ public interface IFlowManifestPinStore
     /// <returns>The first of the <see cref="ParkStepResult"/>s that holds. The step is parked for the last two only.</returns>
     /// <remarks>
     /// One transaction that serialises with completing the run, retrying the step, skipping it and claiming it. A step has at most one
-    /// park. It gets a dispatch-ledger row if it has none: a run with a queued step is not completed.
+    /// park. It gets a dispatch-ledger row if it has none: a run with a queued step is not completed. An operator's retry of the step deletes its park.
     /// </remarks>
     Task<ParkStepResult> ParkStepAsync(StepPark park, CancellationToken cancellationToken = default);
 
@@ -80,7 +80,8 @@ public interface IFlowManifestPinStore
     /// <remarks>
     /// First deletes the due parks of steps that are over, and of runs that are, whatever their flow. When the run is over and the step has no
     /// status row, its dispatch-ledger row goes with the park: nothing would send the step any more, and the row would keep the run open
-    /// if an operator reopened it.
+    /// if an operator reopened it by retrying another step. It stays when no step of the run has a status row: then there is nothing to retry, and a run
+    /// without either would be taken for one that never started (<see cref="IFlowRunControlStore.TryTakeOverStaleIdempotencyKeyAsync"/>).
     /// </remarks>
     Task<IReadOnlyList<DuePark>> LeaseDueParksAsync(IReadOnlyCollection<Guid> registeredFlowIds, ParkSchedule schedule, int maxCount, CancellationToken cancellationToken = default);
 
@@ -90,6 +91,23 @@ public interface IFlowManifestPinStore
     /// <param name="cancellationToken">Cancels the read.</param>
     /// <returns>Its id, or <see langword="null"/> when the step is not parked.</returns>
     Task<Guid?> GetParkIdAsync(Guid runId, string stepKey, CancellationToken cancellationToken = default);
+
+    /// <summary>Claims a step, provided its park is still the given one.</summary>
+    /// <param name="runId">The run.</param>
+    /// <param name="stepKey">Runtime key of the step.</param>
+    /// <param name="parkId">The park the message came from.</param>
+    /// <param name="ownerId">Who claims it, for the lease.</param>
+    /// <param name="leaseDuration">
+    /// How long the lease lasts, as in <see cref="IFlowRunRuntimeStore.TryAcquireStepLeaseAsync"/>; <see langword="null"/> to claim the step without one, as
+    /// <see cref="IFlowRunRuntimeStore.TryClaimStepAsync"/> does.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the claim.</param>
+    /// <returns>Whether the step was claimed, and its lease.</returns>
+    /// <remarks>
+    /// One transaction. Any number of messages of a park can be under way, and the first that starts the step ends it. A message that claimed
+    /// the step first and looked at the park afterwards could end a worker's lease and leave the step with nobody to run it.
+    /// </remarks>
+    Task<ParkedStepClaim> TryClaimParkedStepAsync(Guid runId, string stepKey, Guid parkId, string ownerId, TimeSpan? leaseDuration, CancellationToken cancellationToken = default);
 
     /// <summary>Makes the parked steps of a run due at once, because the run is to end.</summary>
     /// <param name="runId">The run.</param>
@@ -101,9 +119,10 @@ public interface IFlowManifestPinStore
     /// <summary>Ends the park of a step that has started.</summary>
     /// <param name="runId">The run.</param>
     /// <param name="stepKey">Runtime key of the step.</param>
+    /// <param name="lease">The caller's lease on the step, or <see langword="null"/> when it was claimed without one.</param>
     /// <param name="cancellationToken">Cancels the write.</param>
-    /// <returns>A task that completes once the park is gone. Nothing happens when there is none.</returns>
-    Task ClearParkAsync(Guid runId, string stepKey, CancellationToken cancellationToken = default);
+    /// <returns>A task that completes once the write is durable. Nothing happens when there is no park, or when the lease is not the step's current one any more.</returns>
+    Task ClearParkAsync(Guid runId, string stepKey, StepLease? lease, CancellationToken cancellationToken = default);
 
     /// <summary>Returns parked steps of running runs, the oldest first.</summary>
     /// <param name="includeUnreported">Whether to include steps that have not been parked long enough to be reported.</param>

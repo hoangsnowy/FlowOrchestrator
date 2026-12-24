@@ -889,7 +889,7 @@ public sealed partial class FlowOrchestratorSqlMigrator : IHostedService, IDispo
                 [FlowId]         UNIQUEIDENTIFIER NOT NULL,
                 [StepType]       NVARCHAR(256)    NOT NULL,
                 [InputsJson]     NVARCHAR(MAX)    NULL,
-                [IsRetry]        BIT              NOT NULL,
+                [PrincipalId]    NVARCHAR(MAX)    NULL,
                 [Reason]         TINYINT          NOT NULL,
                 [Detail]         NVARCHAR(512)    NULL,
                 [FirstParkedAt]  DATETIMEOFFSET   NOT NULL,

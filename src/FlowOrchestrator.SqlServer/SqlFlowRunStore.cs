@@ -695,6 +695,8 @@ internal sealed partial class SqlFlowRunStore :
                 -- ForEach low-water marks (#302): after the row is reopened, in the same transaction, so a walk
                 -- that read the old epoch cannot store a mark the reopening made stale.
                 UPDATE FlowLoopProgress SET SettledPrefix = 0, Epoch = Epoch + 1 WHERE RunId = @RunId;
+                -- A park left from before the step started would send the message of the attempt that failed.
+                DELETE FROM FlowStepParks WHERE RunId = @RunId AND StepKey = @StepKey;
             END
 
             COMMIT TRANSACTION;
@@ -816,6 +818,8 @@ internal sealed partial class SqlFlowRunStore :
 
                 -- ForEach low-water marks (#302): after the rows are reopened and gone, in the same transaction.
                 UPDATE FlowLoopProgress SET SettledPrefix = 0, Epoch = Epoch + 1 WHERE RunId = @RunId;
+                -- A park left from before the step started would send the message of the attempt that failed.
+                DELETE FROM FlowStepParks WHERE RunId = @RunId AND StepKey = @StepKey;
             END
 
             COMMIT TRANSACTION;
@@ -1289,65 +1293,17 @@ internal sealed partial class SqlFlowRunStore :
     /// not delivered again would otherwise never start the step.
     /// </remarks>
     public Task<StepLease?> TryAcquireStepLeaseAsync(Guid runId, string stepKey, string ownerId, TimeSpan duration)
-        => SqlDeadlockRetry.RunAsync(() => AcquireStepLeaseAsync(runId, stepKey, ownerId, duration));
+        => SqlDeadlockRetry.RunAsync(() => AcquireStepLeaseAsync(runId, stepKey, ownerId, duration, parkId: null));
 
-    private async Task<StepLease?> AcquireStepLeaseAsync(Guid runId, string stepKey, string ownerId, TimeSpan duration)
+    /// <summary>Takes the lease; with <paramref name="parkId"/> only while that is the step's park.</summary>
+    private async Task<StepLease?> AcquireStepLeaseAsync(Guid runId, string stepKey, string ownerId, TimeSpan duration, Guid? parkId)
     {
         await using var conn = new SqlConnection(_connectionString);
         try
         {
             var fence = await conn.ExecuteScalarAsync<long?>(
-                """
-                SET XACT_ABORT ON;
-                BEGIN TRANSACTION;
-
-                DECLARE @Fence BIGINT = NULL;
-
-                INSERT INTO FlowStepClaims (RunId, StepKey, ClaimedAt)
-                SELECT @RunId, @StepKey, SYSDATETIMEOFFSET()
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM FlowStepClaims WITH (UPDLOCK, HOLDLOCK)
-                    WHERE RunId = @RunId AND StepKey = @StepKey);
-
-                IF @@ROWCOUNT = 1
-                BEGIN
-                    MERGE FlowStepLeases WITH (HOLDLOCK, UPDLOCK) AS target
-                    USING (SELECT @RunId AS RunId, @StepKey AS StepKey) AS source
-                    ON target.RunId = source.RunId AND target.StepKey = source.StepKey
-                    WHEN MATCHED THEN
-                        UPDATE SET Fence = target.Fence + 1, Owner = @Owner,
-                                   ExpiresAt = DATEADD(MILLISECOND, @LeaseMs, SYSDATETIMEOFFSET()), RedeliveredAt = NULL
-                    WHEN NOT MATCHED THEN
-                        INSERT (RunId, StepKey, Fence, Owner, ExpiresAt)
-                        VALUES (@RunId, @StepKey, 1, @Owner, DATEADD(MILLISECOND, @LeaseMs, SYSDATETIMEOFFSET()));
-
-                    SELECT @Fence = Fence FROM FlowStepLeases WHERE RunId = @RunId AND StepKey = @StepKey;
-                END
-                ELSE
-                BEGIN
-                    DECLARE @Current BIGINT = NULL;
-                    SELECT @Current = Fence
-                    FROM FlowStepLeases WITH (UPDLOCK, HOLDLOCK)
-                    WHERE RunId = @RunId AND StepKey = @StepKey
-                      AND ExpiresAt IS NOT NULL AND ExpiresAt < SYSDATETIMEOFFSET();
-
-                    IF @Current IS NOT NULL
-                       AND NOT EXISTS (
-                           SELECT 1 FROM FlowSteps
-                           WHERE RunId = @RunId AND StepKey = @StepKey AND Status NOT IN ('Running', 'Pending'))
-                    BEGIN
-                        UPDATE FlowStepLeases
-                        SET Fence = @Current + 1, Owner = @Owner,
-                            ExpiresAt = DATEADD(MILLISECOND, @LeaseMs, SYSDATETIMEOFFSET()), RedeliveredAt = NULL
-                        WHERE RunId = @RunId AND StepKey = @StepKey;
-                        SET @Fence = @Current + 1;
-                    END
-                END
-
-                COMMIT TRANSACTION;
-                SELECT @Fence;
-                """,
-                new { RunId = runId, StepKey = stepKey, Owner = ownerId, LeaseMs = LeaseMilliseconds(duration) }).ConfigureAwait(false);
+                parkId is null ? AcquireStepLeaseSql : AcquireParkedStepLeaseSql,
+                new { RunId = runId, StepKey = stepKey, Owner = ownerId, LeaseMs = LeaseMilliseconds(duration), ParkId = parkId }).ConfigureAwait(false);
 
             return fence is { } f ? new StepLease(runId, stepKey, f) : null;
         }
@@ -1357,6 +1313,68 @@ internal sealed partial class SqlFlowRunStore :
             return null;
         }
     }
+
+    private const string AcquireStepLeaseStatements = """
+            SET XACT_ABORT ON;
+            BEGIN TRANSACTION;
+
+            DECLARE @Fence BIGINT = NULL;
+
+            INSERT INTO FlowStepClaims (RunId, StepKey, ClaimedAt)
+            SELECT @RunId, @StepKey, SYSDATETIMEOFFSET()
+            WHERE NOT EXISTS (
+                SELECT 1 FROM FlowStepClaims WITH (UPDLOCK, HOLDLOCK)
+                WHERE RunId = @RunId AND StepKey = @StepKey);
+
+            IF @@ROWCOUNT = 1
+            BEGIN
+                MERGE FlowStepLeases WITH (HOLDLOCK, UPDLOCK) AS target
+                USING (SELECT @RunId AS RunId, @StepKey AS StepKey) AS source
+                ON target.RunId = source.RunId AND target.StepKey = source.StepKey
+                WHEN MATCHED THEN
+                    UPDATE SET Fence = target.Fence + 1, Owner = @Owner,
+                               ExpiresAt = DATEADD(MILLISECOND, @LeaseMs, SYSDATETIMEOFFSET()), RedeliveredAt = NULL
+                WHEN NOT MATCHED THEN
+                    INSERT (RunId, StepKey, Fence, Owner, ExpiresAt)
+                    VALUES (@RunId, @StepKey, 1, @Owner, DATEADD(MILLISECOND, @LeaseMs, SYSDATETIMEOFFSET()));
+
+                SELECT @Fence = Fence FROM FlowStepLeases WHERE RunId = @RunId AND StepKey = @StepKey;
+            END
+            ELSE
+            BEGIN
+                DECLARE @Current BIGINT = NULL;
+                SELECT @Current = Fence
+                FROM FlowStepLeases WITH (UPDLOCK, HOLDLOCK)
+                WHERE RunId = @RunId AND StepKey = @StepKey
+                  AND ExpiresAt IS NOT NULL AND ExpiresAt < SYSDATETIMEOFFSET();
+
+                IF @Current IS NOT NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM FlowSteps
+                       WHERE RunId = @RunId AND StepKey = @StepKey AND Status NOT IN ('Running', 'Pending'))
+                BEGIN
+                    UPDATE FlowStepLeases
+                    SET Fence = @Current + 1, Owner = @Owner,
+                        ExpiresAt = DATEADD(MILLISECOND, @LeaseMs, SYSDATETIMEOFFSET()), RedeliveredAt = NULL
+                    WHERE RunId = @RunId AND StepKey = @StepKey;
+                    SET @Fence = @Current + 1;
+                END
+            END
+
+            """;
+
+    private const string AcquireStepLeaseSql = AcquireStepLeaseStatements + """
+            COMMIT TRANSACTION;
+            SELECT @Fence;
+            """;
+
+    /// <summary>The same for a message of a park. When the park is another one or gone, nobody has seen the claim.</summary>
+    private const string AcquireParkedStepLeaseSql = AcquireStepLeaseStatements + $"""
+            IF @Fence IS NOT NULL AND NOT {IsParkedAsSql}
+                SET @Fence = NULL;
+            IF @Fence IS NULL ROLLBACK TRANSACTION ELSE COMMIT TRANSACTION;
+            SELECT @Fence;
+            """;
 
     /// <inheritdoc/>
     /// <remarks>One round trip: one fenced <c>UPDATE … OUTPUT</c> per lease, in batches below the parameter limit.</remarks>
@@ -1594,7 +1612,8 @@ internal sealed partial class SqlFlowRunStore :
             DELETE d
             FROM FlowStepDispatches AS d
             INNER JOIN @Released AS r ON r.StepKey = d.StepKey
-            WHERE d.RunId = @RunId;
+            WHERE d.RunId = @RunId
+              AND NOT EXISTS (SELECT 1 FROM FlowStepParks AS p WHERE p.RunId = d.RunId AND p.StepKey = d.StepKey);
 
             UPDATE l SET ExpiresAt = NULL
             FROM FlowStepLeases AS l

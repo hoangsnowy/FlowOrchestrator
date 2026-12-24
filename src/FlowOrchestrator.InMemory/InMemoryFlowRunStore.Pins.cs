@@ -156,6 +156,11 @@ internal sealed partial class InMemoryFlowRunStore : IFlowManifestPinStore
                     return Task.FromResult(ParkStepResult.StepRunning);
                 }
 
+                if (park.ParkId is { } parkId && !IsParkedAs(key, parkId))
+                {
+                    return Task.FromResult(ParkStepResult.ParkEnded);
+                }
+
                 if (_runControls.TryGetValue(park.RunId, out var control)
                     && (control.CancelRequested || control.TimedOutAtUtc is not null || control.TimeoutAtUtc <= now))
                 {
@@ -165,7 +170,7 @@ internal sealed partial class InMemoryFlowRunStore : IFlowManifestPinStore
                 lock (_parkGate)
                 {
                     var parks = _parksByRun.GetOrAdd(park.RunId, static _ => new(StringComparer.Ordinal));
-                    if (parks.TryGetValue(park.StepKey, out var existing) && (existing.Park.IsRetry || !park.IsRetry))
+                    if (parks.TryGetValue(park.StepKey, out var existing))
                     {
                         existing.Park = existing.Park with { Reason = park.Reason, Detail = park.Detail };
                         return Task.FromResult(ParkStepResult.AlreadyParked);
@@ -219,7 +224,7 @@ internal sealed partial class InMemoryFlowRunStore : IFlowManifestPinStore
             if (isRunOver || (hasRow && IsTerminal(step!.Status)))
             {
                 parks.TryRemove(stepKey, out _);
-                if (isRunOver && !hasRow)
+                if (isRunOver && !hasRow && _stepKeysByRun.TryGetValue(runId, out var rows) && !rows.IsEmpty)
                 {
                     _ = ReleaseDispatchAsync(runId, stepKey);
                 }
@@ -246,6 +251,7 @@ internal sealed partial class InMemoryFlowRunStore : IFlowManifestPinStore
                 StepKey = stepKey,
                 StepType = state.Park.StepType,
                 InputsJson = state.Park.InputsJson,
+                PrincipalId = state.Park.PrincipalId,
                 Reason = state.Park.Reason,
                 Detail = state.Park.Detail,
                 ParkedFor = age,
@@ -259,6 +265,29 @@ internal sealed partial class InMemoryFlowRunStore : IFlowManifestPinStore
     {
         cancellationToken.ThrowIfCancellationRequested();
         return Task.FromResult(_parksByRun.TryGetValue(runId, out var parks) && parks.TryGetValue(stepKey, out var park) ? park.Id : (Guid?)null);
+    }
+
+    /// <inheritdoc/>
+    public async Task<ParkedStepClaim> TryClaimParkedStepAsync(
+        Guid runId, string stepKey, Guid parkId, string ownerId, TimeSpan? leaseDuration, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Task<StepLease?>? leased = null;
+        Task<bool>? claimed = null;
+        lock (_leaseGate)
+        {
+            lock (_parkGate)
+            {
+                if (IsParkedAs((runId, stepKey), parkId))
+                {
+                    leased = leaseDuration is { } duration ? TryAcquireStepLeaseAsync(runId, stepKey, ownerId, duration) : null;
+                    claimed = leaseDuration is null ? TryClaimStepAsync(runId, stepKey) : null;
+                }
+            }
+        }
+
+        var lease = leased is null ? null : await leased.ConfigureAwait(false);
+        return new ParkedStepClaim { Claimed = lease is not null || (claimed is not null && await claimed.ConfigureAwait(false)), Lease = lease };
     }
 
     /// <inheritdoc/>
@@ -278,9 +307,22 @@ internal sealed partial class InMemoryFlowRunStore : IFlowManifestPinStore
     }
 
     /// <inheritdoc/>
-    public Task ClearParkAsync(Guid runId, string stepKey, CancellationToken cancellationToken = default)
+    public Task ClearParkAsync(Guid runId, string stepKey, StepLease? lease, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        lock (_leaseGate)
+        {
+            if (lease is null || (_leases.TryGetValue((runId, stepKey), out var current) && current.ExpiresAt is not null && current.Fence == lease.Fence))
+            {
+                DeletePark(runId, stepKey);
+            }
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private void DeletePark(Guid runId, string stepKey)
+    {
         lock (_parkGate)
         {
             if (_parksByRun.TryGetValue(runId, out var parks))
@@ -288,8 +330,6 @@ internal sealed partial class InMemoryFlowRunStore : IFlowManifestPinStore
                 parks.TryRemove(stepKey, out _);
             }
         }
-
-        return Task.CompletedTask;
     }
 
     /// <inheritdoc/>
@@ -332,6 +372,9 @@ internal sealed partial class InMemoryFlowRunStore : IFlowManifestPinStore
 
     private bool IsParked((Guid RunId, string StepKey) key)
         => _parksByRun.TryGetValue(key.RunId, out var parks) && parks.ContainsKey(key.StepKey);
+
+    private bool IsParkedAs((Guid RunId, string StepKey) key, Guid parkId)
+        => _parksByRun.TryGetValue(key.RunId, out var parks) && parks.TryGetValue(key.StepKey, out var park) && park.Id == parkId;
 
     private IEnumerable<ParkState> ParksOf(Guid runId) => _parksByRun.TryGetValue(runId, out var parks) ? parks.Values : [];
 
