@@ -27,7 +27,7 @@ dotnet run -c Release --project tests/benchmarks/FlowOrchestrator.Benchmarks -- 
 
 Allocation per call: a skip 11.2 → 10.7 KB (PostgreSQL) and 12.0 → 8.4 KB (SQL Server); a completion 5.2 → 10.5 KB and 8.4 → 12.7 KB.
 
-- **A skip is one transaction instead of two,** and one round trip instead of five on PostgreSQL. It is the frequent one: a failure
+- **A skip is one transaction instead of two,** and one round trip instead of four on PostgreSQL. It is the frequent one: a failure
   skips every step behind it.
 - **A completion is O(steps in the run)**, once per run. The engine reads all of the run's statuses right before it anyway.
 
