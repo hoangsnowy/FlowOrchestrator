@@ -19,7 +19,8 @@ jobs:
   unit:
     name: Unit Tests (${{ matrix.tfm }})
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # Normally 2 to 4 minutes. The interleaving tests are CPU-bound, and a slow runner needs more than twice as long.
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
