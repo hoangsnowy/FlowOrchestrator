@@ -6,9 +6,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [2.0.3] - 2026-12-24
+
 What happens to runs and schedules when the store or the broker is unavailable for a moment, when a host stops, and when
-replicas of two versions run side by side. Each entry says which runtime it affects. No public API change and no schema
-change.
+replicas of two versions run side by side. Each entry says which runtime it affects. No public API change, no schema
+change, no manual migration step.
 
 ### Fixed — a store or broker failure right after a step left the run Running for ever
 
@@ -110,6 +112,15 @@ subscription for disabled flows too.
 CI and the publish workflow ran the integration suites on net10.0 only; they now run on net10.0 and net11.0, and so
 does the regression suite. The multi-process stress harness that gates releases moved into `tests/stress/`. No package
 changes.
+
+### Known limits
+
+- When the store fails at the moment a step is being recorded as skipped, the step is now sent again; 2.0.2 left the run
+  `Running` instead. If an operator retries the failed step in the meantime, the step can run once although it should be
+  skipped by then, for example an error branch after the retry succeeded. The fix needs a new store operation and is planned
+  for 2.1.
+- A run can be closed too early when an operator's retry is accepted at the very moment the run is being closed. A further
+  retry can then leave it `Running` until a host restarts. 2.0.2 has the same gap; the fix is planned for 2.1.
 
 ## [2.0.2] - 2026-12-23
 
