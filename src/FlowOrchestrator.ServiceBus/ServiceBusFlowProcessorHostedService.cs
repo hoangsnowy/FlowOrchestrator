@@ -133,7 +133,7 @@ internal sealed partial class ServiceBusFlowProcessorHostedService : IHostedServ
                 // OperationCanceledException catch above. The `when` filter keeps this off
                 // CodeQL's generic-catch rule, matching the repo's established convention.
                 _logger.LogError(ex,
-                    "Failed to start Service Bus processor for flow {FlowId}; skipping it. Other flows are unaffected.",
+                    "Could not set up the Service Bus subscription or processor of flow {FlowId}; skipping it. Other flows are unaffected.",
                     flow.Id);
             }
         }
