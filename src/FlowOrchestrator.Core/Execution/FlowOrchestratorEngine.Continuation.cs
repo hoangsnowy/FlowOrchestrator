@@ -731,9 +731,8 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="flow">The flow being executed.</param>
     /// <param name="blockedStepKey">The step whose dependencies reached a terminal status it does not accept.</param>
     /// <param name="redelivered">See <see cref="TryClaimForSkipAsync"/>.</param>
-    /// <param name="sendAgain">See <see cref="RecordClaimedSkipAsync"/>.</param>
     /// <returns><see langword="true"/> when this call recorded the skip.</returns>
-    private async Task<bool> TrySkipBlockedStepAsync(IExecutionContext ctx, IFlowDefinition flow, string blockedStepKey, bool redelivered = false, bool sendAgain = true)
+    private async Task<bool> TrySkipBlockedStepAsync(IExecutionContext ctx, IFlowDefinition flow, string blockedStepKey, bool redelivered = false)
     {
         if (!await TryClaimForSkipAsync(ctx.RunId, blockedStepKey, redelivered).ConfigureAwait(false))
         {
@@ -741,7 +740,7 @@ internal sealed partial class FlowOrchestratorEngine
         }
 
         var metadata = flow.Manifest.Steps.FindStep(blockedStepKey);
-        await RecordClaimedSkipAsync(ctx, flow, blockedStepKey, metadata?.Type ?? UnresolvedStepType, StepSkipReasons.PrerequisitesUnmet, traceJson: null, sendAgain).ConfigureAwait(false);
+        await RecordClaimedSkipAsync(ctx, flow, blockedStepKey, metadata?.Type ?? UnresolvedStepType, StepSkipReasons.PrerequisitesUnmet, traceJson: null).ConfigureAwait(false);
 
         if (_observabilityOptions.EnableOpenTelemetry)
         {
@@ -788,8 +787,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// <para>
     /// A step that is in the dispatch ledger is sent again: a replica of another version has sent it, and its message ends when
     /// it finds the claim taken. The record stays, so that nobody takes the step for one that no version runs
-    /// (<see cref="TryClaimForSkipAsync"/>). The message carries <see cref="IfDueInput"/>: with one version only, the step was
-    /// sent before an operator's retry made it obsolete, and must not run now. O(1), and only after a failure.
+    /// (<see cref="TryClaimForSkipAsync"/>). A second message of a step does no harm. O(1), and only after a failure.
     /// </para>
     /// </summary>
     /// <param name="ctx">Execution context of the run.</param>
@@ -798,11 +796,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="stepType">Its handler type.</param>
     /// <param name="reason">Why it is skipped.</param>
     /// <param name="traceJson">The evaluated <c>When</c> clause, or <see langword="null"/>.</param>
-    /// <param name="sendAgain">
-    /// Whether to send the step again. Not when the message being handled is the step's own: the runtime delivers that one again,
-    /// and another one each time would multiply them for as long as the store rejects the write.
-    /// </param>
-    private async Task RecordClaimedSkipAsync(IExecutionContext ctx, IFlowDefinition flow, string stepKey, string stepType, string reason, string? traceJson, bool sendAgain)
+    private async Task RecordClaimedSkipAsync(IExecutionContext ctx, IFlowDefinition flow, string stepKey, string stepType, string reason, string? traceJson)
     {
         var runId = ctx.RunId;
         try
@@ -819,19 +813,18 @@ internal sealed partial class FlowOrchestratorEngine
                 if (!await IsKnownToHaveRowAsync(runId, stepKey).ConfigureAwait(false))
                 {
                     await _runtimeStore.ReleaseStepClaimAsync(runId, stepKey).ConfigureAwait(false);
-                    if (sendAgain && await _runStore.IsStepDispatchedAsync(runId, stepKey).ConfigureAwait(false))
+                    if (await _runStore.IsStepDispatchedAsync(runId, stepKey).ConfigureAwait(false))
                     {
-                        // A replica of 2.0.2 or earlier does not know the mark and runs the step with the inputs of the message.
-                        var inputs = flow.Manifest.Steps.FindStep(stepKey) is { } metadata ? new Dictionary<string, object?>(metadata.Inputs) : [];
-                        inputs[IfDueInput] = true;
-                        var sentElsewhere = new StepInstance(stepKey, stepType)
+                        // Without a type: the replica that gets it takes the type and inputs from its own manifest. One of 2.0.2 or
+                        // earlier does not, and executes the step with the inputs of the message.
+                        var sentElsewhere = new StepInstance(stepKey, UnresolvedStepType)
                         {
                             RunId = runId,
                             PrincipalId = ctx.PrincipalId,
                             TriggerData = ctx.TriggerData,
                             TriggerHeaders = ctx.TriggerHeaders,
                             ScheduledTime = DateTimeOffset.UtcNow,
-                            Inputs = inputs
+                            Inputs = flow.Manifest.Steps.FindStep(stepKey) is { } metadata ? new Dictionary<string, object?>(metadata.Inputs) : []
                         };
                         await DispatchReservedStepAsync(ctx, flow, sentElsewhere, delay: null).ConfigureAwait(false);
                     }
@@ -844,83 +837,6 @@ internal sealed partial class FlowOrchestratorEngine
 
             throw;
         }
-    }
-
-    /// <summary>
-    /// Handles the message of a step that was sent again with <see cref="IfDueInput"/>: records the step Skipped when this
-    /// manifest does not run it any more, and otherwise returns what to execute.
-    /// </summary>
-    /// <param name="ctx">Execution context of the run.</param>
-    /// <param name="flow">The flow being executed.</param>
-    /// <param name="step">The step of the message.</param>
-    /// <returns>The step to execute, or <see langword="null"/> when nothing is left to do for the message.</returns>
-    /// <remarks>
-    /// <para>
-    /// The step was sent once, by a replica that found it ready. Another one found it blocked, or its <c>When</c> clause false,
-    /// and failed to record that. So either the two run different versions, or the step's prerequisites changed in between: an
-    /// operator retried the failed step that an error branch follows, and it succeeded.
-    /// </para>
-    /// <para>
-    /// A step whose prerequisites are still open here is executed, like any message from a replica of another version: with one
-    /// version only, a step that was blocked does not get there. A step that is under way keeps the inputs of its message, which
-    /// may be a poll scheduled by a replica that passes the mark on. O(fan-in of the step), and only after a failed write.
-    /// </para>
-    /// </remarks>
-    private async Task<IStepInstance?> SkipUnlessDueAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step)
-    {
-        if (flow.Manifest.Steps.FindStep(step.Key) is not { } metadata)
-        {
-            // A deploy removed it; the executor records that.
-            return step;
-        }
-
-        var keys = new HashSet<string>(StringComparer.Ordinal) { step.Key };
-        FlowGraphPlanner.AddRuntimeDependencyKeys(flow, step.Key, keys);
-        var rows = await _runtimeStore.GetStepStatusesAsync(ctx.RunId, keys).ConfigureAwait(false);
-        if (rows.TryGetValue(step.Key, out var status))
-        {
-            if (IsInFlight(status))
-            {
-                return step;
-            }
-
-            // Not left to the execution claim: it was released, because the store did not say that the row is there.
-            await ContinueAfterRedeliveryAsync(ctx, flow, step, isRecheck: false, isRetry: false).ConfigureAwait(false);
-            return null;
-        }
-
-        if (await _runtimeStore.GetRunStatusAsync(ctx.RunId).ConfigureAwait(false) != StepStatus.Running.ToString())
-        {
-            // The run is over. This manifest may have steps that would become ready in it.
-            return null;
-        }
-
-        var evaluation = _graphPlanner.EvaluateFrontier(flow, [step.Key], rows);
-        var outcome = WhenOutcome.Run;
-        if (evaluation.BlockedStepKeys.Count > 0)
-        {
-            outcome = await TrySkipBlockedStepAsync(ctx, flow, step.Key, redelivered: true, sendAgain: false).ConfigureAwait(false)
-                ? WhenOutcome.Skipped
-                : WhenOutcome.TakenByAnotherWorker;
-        }
-        else if (evaluation.ReadyStepKeys.Count > 0)
-        {
-            outcome = await EvaluateWhenAsync(ctx, flow, step.Key, redelivered: true, sendAgain: false).ConfigureAwait(false);
-        }
-
-        if (outcome == WhenOutcome.Run)
-        {
-            return WithManifestInputs(step, metadata);
-        }
-
-        if (outcome == WhenOutcome.Skipped)
-        {
-            // Its row was written in this call, so its iteration still holds its slot.
-            await RunGraphContinuationAsync(
-                ctx, flow, step, new StepResult { Key = step.Key, Status = StepStatus.Skipped }, redelivered: true, holdsSlot: true).ConfigureAwait(false);
-        }
-
-        return null;
     }
 
     /// <summary>
@@ -1395,7 +1311,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// and persists the evaluation trace for dashboard display.
     /// </summary>
     /// <returns>Whether the step may be dispatched, was skipped here, or is being skipped by another worker.</returns>
-    private async Task<WhenOutcome> EvaluateWhenAsync(IExecutionContext ctx, IFlowDefinition flow, string stepKey, bool redelivered = false, bool sendAgain = true)
+    private async Task<WhenOutcome> EvaluateWhenAsync(IExecutionContext ctx, IFlowDefinition flow, string stepKey, bool redelivered = false)
     {
         var metadata = flow.Manifest.Steps.FindStep(stepKey);
         if (metadata is null || metadata.RunAfter.Count == 0)
@@ -1448,7 +1364,7 @@ internal sealed partial class FlowOrchestratorEngine
 
         var traceJson = JsonSerializer.Serialize(trace, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         var reason = $"When clause '{trace.Expression}' evaluated to false ({trace.Resolved}).";
-        await RecordClaimedSkipAsync(ctx, flow, stepKey, metadata.Type, reason, traceJson, sendAgain).ConfigureAwait(false);
+        await RecordClaimedSkipAsync(ctx, flow, stepKey, metadata.Type, reason, traceJson).ConfigureAwait(false);
 
         whenActivity?.SetTag("flow.when.expression", trace.Expression);
         whenActivity?.SetTag("flow.when.resolved", trace.Resolved);
