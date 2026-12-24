@@ -130,4 +130,7 @@ internal static partial class EngineLog
 
     [LoggerMessage(EventId = 1010, Level = LogLevel.Warning, Message = "Trigger rejected: flow {FlowId} ('{TriggerKey}') is disabled.")]
     public static partial void TriggerRejectedDisabledFlow(ILogger logger, Guid flowId, string triggerKey);
+
+    [LoggerMessage(EventId = 3042, Level = LogLevel.Error, Message = "The stored text of manifest version {ManifestHash} of flow {FlowId} does not match its hash. Runs that are pinned to it are parked and not executed.")]
+    public static partial void ManifestIntegrityMismatch(ILogger logger, string manifestHash, Guid flowId);
 }

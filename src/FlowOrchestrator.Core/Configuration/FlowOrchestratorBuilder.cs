@@ -62,6 +62,26 @@ public sealed class FlowOrchestratorBuilder
         return this;
     }
 
+    /// <summary>Options for pinning runs to the manifest they started on; see <see cref="UseManifestPinning"/>.</summary>
+    public ManifestPinningOptions ManifestPinning { get; } = new();
+
+    /// <summary>
+    /// Makes this host honour pinned runs, and pins the runs of the flows named in <paramref name="configure"/>: a deploy does not change the
+    /// steps of runs that are in flight.
+    /// </summary>
+    /// <param name="configure">Names the flows, e.g. <c>pin =&gt; pin.Pin&lt;OrderFlow&gt;()</c>; leave it out to honour pins without setting any.</param>
+    /// <returns>This builder.</returns>
+    /// <remarks>
+    /// Off by default. Needs a storage backend with an <see cref="Storage.IFlowManifestPinStore"/>, as the built-in ones have. Read
+    /// <see cref="ManifestPinningOptions"/> before turning it on in production: it takes two deploys.
+    /// </remarks>
+    public FlowOrchestratorBuilder UseManifestPinning(Action<ManifestPinningOptions>? configure = null)
+    {
+        ManifestPinning.Enabled = true;
+        configure?.Invoke(ManifestPinning);
+        return this;
+    }
+
     /// <summary>
     /// Registers <typeparamref name="TFlow"/> as a singleton <see cref="IFlowDefinition"/>.
     /// At startup, <c>FlowSyncHostedService</c> validates and syncs all registered flows.

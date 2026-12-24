@@ -1,6 +1,7 @@
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Configuration;
 using FlowOrchestrator.Core.Execution;
+using FlowOrchestrator.Core.Execution.Internal;
 using FlowOrchestrator.Core.Hosting;
 using FlowOrchestrator.Core.Notifications;
 using FlowOrchestrator.Core.Observability;
@@ -92,6 +93,10 @@ public static class FlowOrchestratorServiceCollectionExtensions
         services.AddSingleton(builder.RunSearchIndex);
         builder.Servers.Validate();
         services.AddSingleton(builder.Servers);
+        builder.ManifestPinning.Validate();
+        services.AddSingleton(builder.ManifestPinning);
+        services.AddSingleton<PinnedManifests>();
+        services.AddTransient<IRunManifestResolver, RunManifestResolver>();
 
         // The one flow registry, built once from every AddFlow<T>() registration on first resolve.
         services.TryAddSingleton(sp => new FlowRegistry(sp.GetServices<IFlowDefinition>()));
@@ -106,6 +111,8 @@ public static class FlowOrchestratorServiceCollectionExtensions
         // One effective-cron sync for every runtime; the runtime supplies IRecurringTriggerDispatcher.
         services.TryAddSingleton<IRecurringTriggerSync, RecurringTriggerSync>();
 
+        // Checks the pinned flows before any service starts, and stores their versions after all have.
+        services.AddHostedService<ManifestPinningHostedService>();
         services.AddHostedService<FlowSyncHostedService>();
         services.AddHostedService<FlowRetentionHostedService>();
         services.AddHostedService<FlowRunRecoveryHostedService>();
