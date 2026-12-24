@@ -88,7 +88,7 @@ internal static partial class HostingLog
     [LoggerMessage(EventId = 5041, Level = LogLevel.Error, Message = "Re-delivering unsent step '{StepKey}' of run {RunId} failed; the ledger row is kept and the sweep retries it after the next UnsentDispatchTimeout.")]
     public static partial void UnsentDispatchRedeliveryFailed(ILogger logger, Exception ex, string stepKey, Guid runId);
 
-    [LoggerMessage(EventId = 5042, Level = LogLevel.Warning, Message = "Unsent step '{StepKey}' of run {RunId} references flow {FlowId}, which this host does not register or which no longer declares the step; left for a host that knows it.")]
+    [LoggerMessage(EventId = 5042, Level = LogLevel.Warning, Message = "Unsent step '{StepKey}' of run {RunId} references flow {FlowId}, which this host does not register; left for a host that does.")]
     public static partial void UnsentDispatchUnknownStep(ILogger logger, string stepKey, Guid runId, Guid flowId);
 
     [LoggerMessage(EventId = 5043, Level = LogLevel.Warning, Message = "Re-delivered unsent step '{StepKey}' but could not annotate its dispatch-ledger row.")]
@@ -105,7 +105,7 @@ internal static partial class HostingLog
     [LoggerMessage(EventId = 5051, Level = LogLevel.Error, Message = "Redelivering step '{StepKey}' of run {RunId}, whose lease expired, failed; the sweep retries it after the next lease duration.")]
     public static partial void ExpiredLeaseRedeliveryFailed(ILogger logger, Exception ex, string stepKey, Guid runId);
 
-    [LoggerMessage(EventId = 5052, Level = LogLevel.Warning, Message = "Step '{StepKey}' of run {RunId}, whose lease expired, references flow {FlowId}, which this host does not register or which no longer declares the step; left for a host that knows it.")]
+    [LoggerMessage(EventId = 5052, Level = LogLevel.Warning, Message = "Step '{StepKey}' of run {RunId}, whose lease expired, references flow {FlowId}, which this host does not register; left for a host that does.")]
     public static partial void ExpiredLeaseUnknownStep(ILogger logger, string stepKey, Guid runId, Guid flowId);
 
     [LoggerMessage(EventId = 5053, Level = LogLevel.Warning, Message = "Renewing {Count} step lease(s) failed; will retry on the next tick. A lease expires if renewals keep failing for longer than StepLeaseDuration.")]

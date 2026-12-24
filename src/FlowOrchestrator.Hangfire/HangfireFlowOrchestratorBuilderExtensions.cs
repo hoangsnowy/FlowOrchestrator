@@ -34,6 +34,10 @@ public static class HangfireFlowOrchestratorBuilderExtensions
     /// outlive a killed process, so a step whose worker died mid state change waits for the lock
     /// timeout before it runs again.
     /// </para>
+    /// <para>
+    /// Another hosted service puts step and cron jobs back on their queue that Hangfire moved to <c>Failed</c> without a retry
+    /// because the job storage was unavailable for some seconds.
+    /// </para>
     /// </remarks>
     /// <param name="builder">The FlowOrchestrator builder to register into.</param>
     /// <returns>The same builder for chaining.</returns>
@@ -54,6 +58,9 @@ public static class HangfireFlowOrchestratorBuilderExtensions
         // Startup warning for a Hangfire.PostgreSql lock timeout that outlives its invisibility timeout,
         // which turns crash recovery into a lock-timeout wait. TryAddEnumerable: one check per host.
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, HangfirePostgreSqlLockTimeoutCheck>());
+
+        // A job Hangfire gave up on during a storage outage gets no retry of its own, and its run would never end.
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, HangfireInterruptedJobRecovery>());
 
         // W3C trace-context propagation across the enqueue / dequeue boundary. Idempotent —
         // registering twice does not stack the filter. The GlobalJobFilters.Filters collection wraps

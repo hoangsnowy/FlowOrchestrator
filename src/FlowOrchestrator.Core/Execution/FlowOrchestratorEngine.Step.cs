@@ -22,6 +22,9 @@ internal sealed partial class FlowOrchestratorEngine
             : null;
 
         await EnsureTriggerDataAsync(ctx).ConfigureAwait(false);
+        step = ResolveStep(flow, step);
+        var isRecheck = step.Inputs.Remove(RecheckInput);
+        var isRetry = step.Inputs.Remove(RetryInput);
 
         // IStepInstance is itself an IExecutionContext, so a handler can read the trigger payload off
         // the step. Runtimes that rebuild the step from a slim envelope (Service Bus, and the InMemory
@@ -60,7 +63,7 @@ internal sealed partial class FlowOrchestratorEngine
             // FindStep — a dictionary hit for a top-level key, O(key length) for a loop child — the same
             // lookup the executor repeats. The flow-store read happens only on the miss.
             if (flow.Manifest.Steps.FindStep(step.Key) is null
-                && await TryHandBackStepUnknownToManifestAsync(ctx, flow, step).ConfigureAwait(false))
+                && await TryHandBackStepUnknownToManifestAsync(ctx, flow, step, isRecheck, isRetry).ConfigureAwait(false))
             {
                 activity?.SetTag("flow.step.handed_back", true);
                 return null;
@@ -102,8 +105,13 @@ internal sealed partial class FlowOrchestratorEngine
                         new KeyValuePair<string, object?>("step_key", MetricStepKey.For(step.Key)));
                 }
 
+                await ContinueAfterRedeliveryAsync(ctx, flow, step, isRecheck, isRetry).ConfigureAwait(false);
                 return null;
             }
+
+            // Any other message can win the step that an operator retried, or whose worker died, also the one of the attempt before.
+            // A poll or a signal runs the step again as well, and its message says so. O(1), no store call.
+            var runsAgain = isRetry || (lease is { Fence: > 1 } && !isRecheck);
 
             // Renewed until this attempt is over — the handler, its completion write and the continuation.
             using var leaseHandle = lease is null ? null : _leaseKeeper!.Track(lease);
@@ -240,6 +248,14 @@ internal sealed partial class FlowOrchestratorEngine
                     // stops being renewed once this attempt is over, so the expired-lease sweep runs it again
                     // (RFC 2.0 S3) instead of the run waiting on it for ever.
                     EngineLog.StepCompletionTrackingFailed(_logger, ex);
+
+                    // Nothing may follow from an outcome that is not recorded: the attempt that runs the step again would find
+                    // loops settled and steps skipped on account of this one. Unless only the answer was lost: ask. When that
+                    // fails as well, the message is delivered again and ContinueAfterRedeliveryAsync asks.
+                    if (lease is not null && !IsInFlight(result.Status) && !await IsRecordedTerminalAsync(ctx.RunId, step.Key).ConfigureAwait(false))
+                    {
+                        return null;
+                    }
                 }
 
                 if (!recorded)
@@ -408,6 +424,12 @@ internal sealed partial class FlowOrchestratorEngine
                 // released so that retried attempt can re-claim.
                 try
                 {
+                    step.Inputs[RecheckInput] = true;
+                    if (isRetry)
+                    {
+                        step.Inputs[RetryInput] = true;
+                    }
+
                     await DispatchReservedStepAsync(ctx, flow, step, retryDelay).ConfigureAwait(false);
                 }
                 catch (Exception)
@@ -419,6 +441,19 @@ internal sealed partial class FlowOrchestratorEngine
                 }
 
                 await ResumeIfSignalLandedWhileClaimedAsync(ctx, flow, step).ConfigureAwait(false);
+                if (isRetry && !isRecheck)
+                {
+                    try
+                    {
+                        await FinishEarlierAttemptAsync(ctx, flow, step, StepStatus.Pending).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        // Not worth another poll: the message just scheduled carries the mark, and does it when it arrives.
+                        EngineLog.FinishEarlierAttemptFailed(_logger, ex, step.Key, ctx.RunId);
+                    }
+                }
+
                 return result.Result;
             }
 
@@ -456,7 +491,19 @@ internal sealed partial class FlowOrchestratorEngine
                 }
             }
 
-            await RunGraphContinuationAsync(ctx, flow, step, result).ConfigureAwait(false);
+            if (runsAgain)
+            {
+                // The attempt before this one may have stopped half way through starting iterations or recording skips, also while
+                // an operator's retry was being accepted, and has nothing to finish any more. Here and not when the retry is
+                // accepted: when this fails, the message is delivered again.
+                await CompleteFanOutsAsync(ctx, flow, step.Key, includeStep: false).ConfigureAwait(false);
+                var written = await CollectRowsWrittenFromAsync(flow, ctx.RunId, step.Key).ConfigureAwait(false);
+                await RunGraphContinuationAsync(ctx, flow, step, result, written, redelivered: true, holdsSlot: true).ConfigureAwait(false);
+            }
+            else
+            {
+                await RunGraphContinuationAsync(ctx, flow, step, result).ConfigureAwait(false);
+            }
 
             if (result.ReThrow)
             {
@@ -592,7 +639,7 @@ internal sealed partial class FlowOrchestratorEngine
             TriggerData = ctx.TriggerData,
             TriggerHeaders = ctx.TriggerHeaders,
             ScheduledTime = DateTimeOffset.UtcNow,
-            Inputs = new Dictionary<string, object?>(stepMeta.Inputs)
+            Inputs = new Dictionary<string, object?>(stepMeta.Inputs) { [RetryInput] = true }
         };
 
         // Dispatched through the runtime like every other attempt, never executed on the caller's thread:
@@ -886,9 +933,7 @@ internal sealed partial class FlowOrchestratorEngine
                 TriggerHeaders = ctx.TriggerHeaders,
                 ScheduledTime = DateTimeOffset.UtcNow,
                 Index = step.Index,
-                Inputs = template is not null
-                    ? new Dictionary<string, object?>(template.Inputs)
-                    : new Dictionary<string, object?>(step.Inputs)
+                Inputs = new Dictionary<string, object?>(template?.Inputs ?? step.Inputs) { [RecheckInput] = true }
             };
 
             // CancellationToken.None: the resume must outlive whatever invoked this attempt.
@@ -994,6 +1039,8 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="ctx">Execution context of the run.</param>
     /// <param name="flow">The flow definition this worker holds.</param>
     /// <param name="step">The step this worker was handed.</param>
+    /// <param name="isRecheck">Whether the message carries <see cref="RecheckInput"/>.</param>
+    /// <param name="isRetry">Whether the message carries <see cref="RetryInput"/>.</param>
     /// <returns>
     /// <see langword="true"/> when the step was redelivered and the caller must exit without claiming it;
     /// <see langword="false"/> when this worker holds the registered manifest (the step was removed from the
@@ -1015,7 +1062,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// too: a Skipped row cannot be undone, a redelivery can be repeated.
     /// </para>
     /// </remarks>
-    private async Task<bool> TryHandBackStepUnknownToManifestAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step)
+    private async Task<bool> TryHandBackStepUnknownToManifestAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, bool isRecheck, bool isRetry)
     {
         bool anotherVersionRegistered;
         try
@@ -1037,11 +1084,71 @@ internal sealed partial class FlowOrchestratorEngine
 
         EngineLog.UnknownStepHandedBack(_logger, step.Key, flow.Id, UnknownStepRedeliveryDelay.TotalSeconds);
 
+        // The message goes back under a new id, by which nobody can tell any more that it is the one that executed the step.
+        if (isRecheck && !await MayHaveExecutedAsync(ctx, step.Key).ConfigureAwait(false))
+        {
+            step.Inputs[RecheckInput] = true;
+        }
+
+        if (isRetry)
+        {
+            step.Inputs[RetryInput] = true;
+        }
+
         // The ledger row is held; DispatchReservedStepAsync releases it if the runtime rejects the message,
         // and the throw makes the runtime retry this delivery.
         await DispatchReservedStepAsync(ctx, flow, step, UnknownStepRedeliveryDelay).ConfigureAwait(false);
         return true;
     }
+
+    /// <summary>
+    /// The type of a step that a sweep delivered on a replica whose manifest does not contain it, so its real type and inputs
+    /// were not known there.
+    /// </summary>
+    internal const string UnresolvedStepType = "Unknown";
+
+    /// <summary>
+    /// Input that marks a message for a step that waits: the one scheduled for its next check (a poll, or the timeout of a
+    /// <c>WaitForSignal</c>), and the ones a signal wakes it with. Several of them can be under way for one step. Removed before
+    /// the inputs are used; see <see cref="ContinueAfterRedeliveryAsync"/>.
+    /// </summary>
+    internal const string RecheckInput = "__recheck";
+
+    /// <summary>
+    /// Input that marks the messages of an attempt that an operator asked for. Such a message finishes what the attempt before left
+    /// half done, whether it gets to execute the step or not. A signal wakes the step with a message that has no mark; the one with
+    /// the mark arrives later. Removed before the inputs are used.
+    /// </summary>
+    private const string RetryInput = "__retry";
+
+    /// <summary>
+    /// Returns <paramref name="step"/> with the type and inputs of this replica's manifest when it was delivered without them;
+    /// otherwise <paramref name="step"/> itself.
+    /// </summary>
+    /// <param name="flow">The flow being executed.</param>
+    /// <param name="step">The delivered step.</param>
+    /// <remarks>
+    /// During a rolling deploy a replica of the older version can sweep up a step only the newer one has. The older one hands it
+    /// back, and the newer one would run it without inputs. One string comparison per delivery.
+    /// </remarks>
+    private static IStepInstance ResolveStep(IFlowDefinition flow, IStepInstance step)
+        => step.Type != UnresolvedStepType || flow.Manifest.Steps.FindStep(step.Key) is not { } metadata || metadata.Type == UnresolvedStepType
+            ? step
+            : new StepInstance(step.Key, metadata.Type)
+            {
+                RunId = step.RunId,
+                PrincipalId = step.PrincipalId,
+                TriggerData = step.TriggerData,
+                TriggerHeaders = step.TriggerHeaders,
+                JobId = step.JobId,
+                ScheduledTime = step.ScheduledTime,
+                Index = step.Index,
+                Inputs = new Dictionary<string, object?>(metadata.Inputs)
+            };
+
+    /// <summary>Whether the store has a terminal status for a step. One keyed read of one row, after a failed write only.</summary>
+    private async Task<bool> IsRecordedTerminalAsync(Guid runId, string stepKey)
+        => (await _runtimeStore.GetStepStatusesAsync(runId, [stepKey]).ConfigureAwait(false)).TryGetValue(stepKey, out var status) && !IsInFlight(status);
 
     private async Task RecordSkippedCurrentStepAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, string terminalStatus)
     {

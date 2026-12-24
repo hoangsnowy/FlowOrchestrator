@@ -55,6 +55,7 @@ public sealed class PeriodicTimerRecurringTriggerDispatcherTests
         // Arrange
         var (dispatcher, _, _) = CreateSut();
         var flowId = Guid.NewGuid();
+        var before = DateTimeOffset.UtcNow;  // read before the act: the next minute can begin before the assert
 
         // Act
         dispatcher.RegisterOrUpdate("job1", flowId, "schedule", "* * * * *");
@@ -64,7 +65,7 @@ public sealed class PeriodicTimerRecurringTriggerDispatcherTests
         Assert.Equal(flowId, snap.FlowId);
         Assert.Equal("schedule", snap.TriggerKey);
         Assert.Equal("* * * * *", snap.EffectiveCron);
-        Assert.True(snap.NextExecution > DateTimeOffset.UtcNow);
+        Assert.True(snap.NextExecution > before);
         Assert.False(snap.Paused);
     }
 

@@ -23,6 +23,8 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="recordedVersion">The body version in the loop's output; <see langword="null"/> for a loop started by 2.0.1 or earlier.</param>
     /// <param name="touchedIterations">The iterations a changed row belongs to, or <see langword="null"/> when the loop step itself completed.</param>
     /// <param name="changed">The changed rows; their dependents are left to the frontier evaluation of the same pass.</param>
+    /// <param name="redelivered">Whether an earlier continuation may have advanced the loop for the same rows already.</param>
+    /// <param name="slotMayBeGone">Whether that one may have given away the slot of a touched iteration.</param>
     /// <returns>What was enqueued and written.</returns>
     /// <remarks>
     /// <para>
@@ -36,7 +38,9 @@ internal sealed partial class FlowOrchestratorEngine
     /// lowest that misses a step or has not started. More start only when the limit has room even if every idle-looking
     /// iteration is about to continue on another worker (its last step recorded, the next not dispatched yet). In that moment
     /// this call may also dispatch such a next step itself; the ledger absorbs the duplicate, but a delay that the previous
-    /// step asked for (<see cref="IStepResult.DelayNextStep"/>) is then lost.
+    /// step asked for (<see cref="IStepResult.DelayNextStep"/>) is then lost. When the message of an iteration's last step is
+    /// delivered again, its slot may have been given away before, so it counts as free only if no iteration is at work: any
+    /// that is gives its own slot on when it ends.
     /// </para>
     /// <para>
     /// <b>No lost wake-up.</b> The mark is written before the rows are read, and the rows are read again after every skip this
@@ -57,7 +61,9 @@ internal sealed partial class FlowOrchestratorEngine
         int iterations,
         string? recordedVersion,
         HashSet<int>? touchedIterations,
-        List<string> changed)
+        List<string> changed,
+        bool redelivered,
+        bool slotMayBeGone)
     {
         var runId = ctx.RunId;
         await LoopBarrier.MarkMixedAsync(ctx, flow, loopKey, iterations, recordedVersion, _outputsRepository, _logger).ConfigureAwait(false);
@@ -76,7 +82,7 @@ internal sealed partial class FlowOrchestratorEngine
             var rows = await _runtimeStore.GetStepStatusesAsync(runId, keys).ConfigureAwait(false);
             if (!rows.TryGetValue(loopKey, out var loopStatus) || loopStatus != StepStatus.Running)
             {
-                return default;
+                return IsOver(rows, loopKey) ? AlreadyOver : default;
             }
 
             var frontier = new HashSet<string>(StringComparer.Ordinal);
@@ -85,8 +91,17 @@ internal sealed partial class FlowOrchestratorEngine
                 FlowTopology.For(flow).TryAddDependents(flow.Manifest.Steps, changedKey, frontier);
             }
 
-            freedSlots = 0;
-            foreach (var index in touchedIterations.Where(index => index < iterations))
+            // foreach on purpose (CLAUDE.md hot-path rule): per step completion, no closure.
+            foreach (var index in touchedIterations)
+            {
+                // The loop step ran again over fewer items. This iteration has no place in the loop any more, but had a slot.
+                slotMayBeGone |= index >= iterations;
+            }
+
+            // A repeated message says nothing about slots: its iteration may have handed its own on long ago, also when this body
+            // finds a step missing in it. The iterations are then looked at as a whole.
+            freedSlots = slotMayBeGone ? 1 : 0;
+            foreach (var index in slotMayBeGone ? [] : touchedIterations.Where(index => index < iterations))
             {
                 if (LoopAdmission.IsIterationSettled(scoped, loopKey, index, rows))
                 {
@@ -95,7 +110,7 @@ internal sealed partial class FlowOrchestratorEngine
                 }
 
                 // The iteration goes on, so it still holds its slot: whatever is due in it may run now.
-                var resumed = await ResumeIterationAsync(ctx, flow, EvaluateIteration(flow, loopKey, scoped, index, rows), frontier).ConfigureAwait(false);
+                var resumed = await ResumeIterationAsync(ctx, flow, EvaluateIteration(flow, loopKey, scoped, index, rows), frontier, redelivered).ConfigureAwait(false);
                 admitted += resumed.Dispatched;
                 if (resumed.Dispatched == 0 && resumed.Skipped is { } written)
                 {
@@ -146,8 +161,20 @@ internal sealed partial class FlowOrchestratorEngine
                 return new LoopAdvance(admitted, await SettleLoopAsync(runId, loopKey, iterations).ConfigureAwait(false), skipped, wrote);
             }
 
-            var slots = Math.Max((long)freedSlots, (long)limit - atWork.Count - idle);
+            // When the loop itself continues (a second fan-out, or a repeated message) or a message is repeated, nothing says that
+            // a slot is free. With no iteration at work one is given away all the same, to the first that can go on.
+            var freed = touchedIterations is not null && !slotMayBeGone ? freedSlots
+                : atWork.Count > 0 ? 0
+                : idle > 0 ? 1
+                : freedSlots;
+            var slots = Math.Max((long)freed, (long)limit - atWork.Count - idle);
             var skippedHere = false;
+            if (slotMayBeGone && touchedIterations is not null)
+            {
+                // The steps that follow from the repeated message are dispatched whatever is decided here, so the slot is theirs.
+                open = [.. open.Where(touchedIterations.Contains), .. open.Where(index => !touchedIterations.Contains(index))];
+            }
+
             foreach (var index in open.Where(index => !atWork.Contains(index)))
             {
                 if (used >= slots || atWork.Count >= limit)
@@ -155,7 +182,7 @@ internal sealed partial class FlowOrchestratorEngine
                     break;
                 }
 
-                var resumed = await ResumeIterationAsync(ctx, flow, EvaluateIteration(flow, loopKey, scoped, index, statuses), frontier: null).ConfigureAwait(false);
+                var resumed = await ResumeIterationAsync(ctx, flow, EvaluateIteration(flow, loopKey, scoped, index, statuses), frontier: null, redelivered).ConfigureAwait(false);
                 admitted += resumed.Dispatched;
                 skippedHere |= resumed.Skipped is not null;
                 used += resumed.Dispatched > 0 ? 1 : 0;
@@ -204,26 +231,31 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="flow">The flow being executed.</param>
     /// <param name="due">The iteration's steps without a row, classified.</param>
     /// <param name="frontier">Steps to leave alone because the same pass evaluates them, or <see langword="null"/>.</param>
+    /// <param name="redelivered">See <see cref="TryClaimForSkipAsync"/>.</param>
     /// <returns>What was dispatched and skipped.</returns>
     /// <remarks>
     /// All skips come before the first dispatch. A dispatched step can be over before this method returns; its continuation
     /// must find every row this call writes, or it leaves the iteration to a worker that considers it handed over.
     /// </remarks>
     private async Task<ResumedIteration> ResumeIterationAsync(
-        IExecutionContext ctx, IFlowDefinition flow, FlowGraphEvaluation due, HashSet<string>? frontier)
+        IExecutionContext ctx, IFlowDefinition flow, FlowGraphEvaluation due, HashSet<string>? frontier, bool redelivered)
     {
         List<string>? skipped = null;
+        var takenByAnotherWorker = false;
         foreach (var key in due.BlockedStepKeys.Where(IsOurs))
         {
-            var recorded = await TrySkipBlockedStepAsync(ctx, flow, key).ConfigureAwait(false);
-            if (recorded)
+            if (await TrySkipBlockedStepAsync(ctx, flow, key, redelivered).ConfigureAwait(false))
             {
                 (skipped ??= []).Add(key);
+            }
+            else
+            {
+                // Whoever recorded the skip continues from it, so the iteration is not idle.
+                takenByAnotherWorker = true;
             }
         }
 
         List<string>? runnable = null;
-        var takenByAnotherWorker = false;
         foreach (var key in due.ReadyStepKeys.Where(IsOurs))
         {
             if (await _runStore.IsStepDispatchedAsync(ctx.RunId, key).ConfigureAwait(false))
@@ -232,7 +264,7 @@ internal sealed partial class FlowOrchestratorEngine
                 continue;
             }
 
-            switch (await EvaluateWhenAsync(ctx, flow, key).ConfigureAwait(false))
+            switch (await EvaluateWhenAsync(ctx, flow, key, redelivered).ConfigureAwait(false))
             {
                 case WhenOutcome.Run:
                     (runnable ??= []).Add(key);
@@ -278,11 +310,23 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="Settled">Whether the loop is now terminal.</param>
     /// <param name="Skipped">Body steps recorded Skipped whose dependents the next pass still has to look at.</param>
     /// <param name="Wrote">Whether any row was written; <paramref name="Settled"/> counts separately.</param>
-    private readonly record struct LoopAdvance(int Admitted, bool Settled, List<string>? Skipped = null, bool Wrote = false);
+    /// <param name="Repeated">Whether the loop was over before this call: another continuation may have followed from it already.</param>
+    private readonly record struct LoopAdvance(int Admitted, bool Settled, List<string>? Skipped = null, bool Wrote = false, bool Repeated = false);
+
+    /// <summary>
+    /// A step of the loop ended, and the loop was over by then. Reported as settled, so that its dependents and the loop around it
+    /// are looked at once more: whoever settled it may have failed right afterwards, and then an operator retried the step,
+    /// whose new attempt is the only one left to go on from here.
+    /// </summary>
+    private static readonly LoopAdvance AlreadyOver = new(0, Settled: true, Repeated: true);
+
+    /// <summary>Whether <paramref name="loopKey"/> has a terminal row in <paramref name="rows"/>.</summary>
+    private static bool IsOver(IReadOnlyDictionary<string, StepStatus> rows, string loopKey)
+        => rows.TryGetValue(loopKey, out var status) && !IsInFlight(status);
 
     /// <summary>What <see cref="ResumeIterationAsync"/> did.</summary>
     /// <param name="Dispatched">Steps this call enqueued.</param>
     /// <param name="Skipped">Steps this call recorded Skipped, or <see langword="null"/>.</param>
-    /// <param name="TakenByAnotherWorker">Whether another worker had enqueued a due step first.</param>
+    /// <param name="TakenByAnotherWorker">Whether another worker had enqueued or skipped a due step first.</param>
     private readonly record struct ResumedIteration(int Dispatched, List<string>? Skipped, bool TakenByAnotherWorker);
 }

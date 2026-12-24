@@ -83,9 +83,9 @@ internal sealed class ExpiredStepLeaseRecoverer
 
     private async Task<bool> RedeliverAsync(ExpiredStepLease row, Dictionary<Guid, IExecutionContext> contexts, CancellationToken stoppingToken)
     {
-        if (!_flows.TryGetFlow(row.FlowId, out var flow) || flow.Manifest.Steps.FindStep(row.StepKey) is not { } metadata)
+        if (!_flows.TryGetFlow(row.FlowId, out var flow))
         {
-            // Another host (a newer deployment, a different flow set) may know it; the row qualifies again once
+            // Another host (a different flow set) may know it; the row qualifies again once
             // the backoff has passed.
             HostingLog.ExpiredLeaseUnknownStep(_logger, row.StepKey, row.RunId, row.FlowId);
             return false;
@@ -97,13 +97,17 @@ internal sealed class ExpiredStepLeaseRecoverer
             contexts[row.RunId] = ctx;
         }
 
-        var step = new StepInstance(row.StepKey, metadata.Type)
+        // A step this manifest does not contain is delivered as well: the engine records it Skipped when a deploy removed it,
+        // and hands it to a newer replica when this one is behind, which then fills in the type and inputs. Left alone, it kept
+        // its run open until the next restart.
+        var metadata = flow.Manifest.Steps.FindStep(row.StepKey);
+        var step = new StepInstance(row.StepKey, metadata?.Type ?? FlowOrchestratorEngine.UnresolvedStepType)
         {
             RunId = row.RunId,
             TriggerData = ctx.TriggerData,
             TriggerHeaders = ctx.TriggerHeaders,
             ScheduledTime = DateTimeOffset.UtcNow,
-            Inputs = new Dictionary<string, object?>(metadata.Inputs)
+            Inputs = metadata is null ? [] : new Dictionary<string, object?>(metadata.Inputs)
         };
 
         try

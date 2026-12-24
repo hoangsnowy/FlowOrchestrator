@@ -117,6 +117,35 @@ horizontal scale safe.
 > disabled flow from a started one. If you alert on non-2xx trigger responses, expect `409`s where
 > you previously saw silent successes — that is the bug being fixed, not a new failure.
 
+### Shutdown timeout
+
+On a graceful stop the Service Bus and in-process runtimes take no new step and wait for the ones that are running, for as
+long as `HostOptions.ShutdownTimeout` allows (30 s by default). A step that takes longer is cut off, and another instance
+runs it again once its lease expires. Set the timeout above the duration of your longest step, and give the orchestrator
+more time than that before it kills the process (`terminationGracePeriodSeconds` in Kubernetes, also 30 s by default):
+
+```csharp
+builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromMinutes(2));
+```
+
+The Service Bus runtime logs Warning 3156 for each flow that ran out of time.
+
+### Store and broker outages
+
+A database failover or a throttled queue does not need a restart afterwards:
+
+- **Runs in progress continue** once the store is back. Most do within seconds. A step that was cut off mid-way waits for its
+  lease to expire (60 s by default) and the next sweep, and a message that kept failing for its next delivery, so allow a few
+  minutes before you look for stuck runs.
+- **A step whose input or output could not be saved is recorded `Failed`**, with the store's message as the reason. The engine
+  cannot tell whether repeating it is safe. Retry it from the dashboard or the API.
+- **Hangfire** retries a failed job by itself. Jobs it gives up on because its own storage was unavailable are put back on
+  their queue (Warning 3162).
+- **Service Bus** delivers a message again after a delay, for about two hours (Warnings 3158 and 3170). Alert on the
+  dead-letter queues of the step subscriptions and of the cron queue: a message that ends there needs a person.
+- **Scheduled runs** that were due during the outage start afterwards, once each. A cron that fires every minute starts all the
+  runs it missed. If you do not want that, let the first step of the flow check how late it is.
+
 ### Blue-green deployment
 
 1. Pause every cron trigger (dashboard → trigger pause toggle).

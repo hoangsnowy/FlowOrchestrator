@@ -23,8 +23,18 @@ namespace FlowOrchestrator.ServiceBus;
 /// Hot-add of flows at runtime is not supported in this version — the set of processors is
 /// fixed at <see cref="StartAsync"/>.
 /// </para>
+/// <para>
+/// A message that was received is processed and settled with <see cref="CancellationToken.None"/>, never with the token of
+/// its <see cref="ProcessMessageEventArgs"/>: the SDK cancels that one as soon as the processor is asked to stop, while it
+/// still waits for the steps in progress. Settling with it left the message of every step that finished during a shutdown
+/// on the subscription, to be delivered again after the restart. The host's shutdown timeout bounds the wait instead.
+/// </para>
+/// <para>
+/// A message whose handling fails (the store or the broker is unavailable; a failing step is a result, not a failure here)
+/// is abandoned at first and then brought back after a delay, see <see cref="DelayedRedelivery"/>.
+/// </para>
 /// </remarks>
-internal sealed class ServiceBusFlowProcessorHostedService : IHostedService, IAsyncDisposable
+internal sealed partial class ServiceBusFlowProcessorHostedService : IHostedService, IAsyncDisposable
 {
     private readonly ServiceBusClient _client;
     private readonly ServiceBusRuntimeOptions _options;
@@ -34,7 +44,10 @@ internal sealed class ServiceBusFlowProcessorHostedService : IHostedService, IAs
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<ServiceBusFlowProcessorHostedService> _logger;
 
+    private static readonly TimeSpan DisposeTimeout = TimeSpan.FromSeconds(5);
+
     private readonly Dictionary<Guid, ServiceBusProcessor> _processors = new();
+    private readonly Lazy<ServiceBusSender> _sender;
 
     /// <summary>Initialises the service.</summary>
     public ServiceBusFlowProcessorHostedService(
@@ -53,6 +66,7 @@ internal sealed class ServiceBusFlowProcessorHostedService : IHostedService, IAs
         _flowStore = flowStore;
         _scopeFactory = scopeFactory;
         _logger = logger;
+        _sender = new Lazy<ServiceBusSender>(() => _client.CreateSender(_options.StepTopicName));
     }
 
     /// <inheritdoc/>
@@ -128,13 +142,32 @@ internal sealed class ServiceBusFlowProcessorHostedService : IHostedService, IAs
     }
 
     /// <inheritdoc/>
-    public async Task StopAsync(CancellationToken cancellationToken)
+    /// <remarks>
+    /// All flows stop at the same time. A processor that is asked to stop takes no new message and waits for the steps it
+    /// is running, so stopping them in turn added those waits up, and the flows further down the list went on starting
+    /// steps in the meantime. Together they take as long as the longest step that is running, and no longer than
+    /// <paramref name="cancellationToken"/> allows.
+    /// </remarks>
+    public Task StopAsync(CancellationToken cancellationToken)
+        => Task.WhenAll(_processors.Select(entry => StopProcessorAsync(entry.Key, entry.Value, cancellationToken)));
+
+    private async Task StopProcessorAsync(Guid flowId, ServiceBusProcessor processor, CancellationToken cancellationToken)
     {
-        foreach (var (_, processor) in _processors)
+        try
         {
-            // Shutdown path: any exception (incl. OCE) must not break stop.
-            try { await processor.StopProcessingAsync(cancellationToken).ConfigureAwait(false); }
-            catch (Exception ex) when (ex is not null) { /* swallow on shutdown */ }
+            // Not StopProcessingAsync(cancellationToken): the SDK looks at the token only before it starts to wait for the
+            // running steps. A token that is cancelled by then keeps it from stopping at all, and one that is cancelled
+            // later does not end the wait.
+            await processor.StopProcessingAsync(CancellationToken.None).WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
+        {
+            LogStopTimedOut(_logger, ex, flowId);
+        }
+        catch (Exception ex) when (ex is not null)
+        {
+            // Shutdown path: one flow's failure must not keep the others, or the host, from stopping.
+            LogStopFailed(_logger, ex, flowId);
         }
     }
 
@@ -148,13 +181,13 @@ internal sealed class ServiceBusFlowProcessorHostedService : IHostedService, IAs
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogError(ex, "Failed to deserialise step message {MessageId}; dead-lettering.", args.Message.MessageId);
-            await args.DeadLetterMessageAsync(args.Message, "deserialisation-failed", ex.Message, args.CancellationToken).ConfigureAwait(false);
+            await args.DeadLetterMessageAsync(args.Message, "deserialisation-failed", ex.Message, CancellationToken.None).ConfigureAwait(false);
             return;
         }
 
         if (envelope is null)
         {
-            await args.DeadLetterMessageAsync(args.Message, "null-envelope", null, args.CancellationToken).ConfigureAwait(false);
+            await args.DeadLetterMessageAsync(args.Message, "null-envelope", null, CancellationToken.None).ConfigureAwait(false);
             return;
         }
 
@@ -167,17 +200,56 @@ internal sealed class ServiceBusFlowProcessorHostedService : IHostedService, IAs
         {
             await using var scope = _scopeFactory.CreateAsyncScope();
             var runner = scope.ServiceProvider.GetRequiredService<IServiceBusFlowRunner>();
-            await runner.RunStepAsync(envelope, args.Message, args.CancellationToken).ConfigureAwait(false);
-            await args.CompleteMessageAsync(args.Message, args.CancellationToken).ConfigureAwait(false);
+            await runner.RunStepAsync(envelope, args.Message, CancellationToken.None).ConfigureAwait(false);
+            await args.CompleteMessageAsync(args.Message, CancellationToken.None).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not null)
         {
+            // Cancellation included: no token is passed, so it is a driver's or the SDK's own timeout.
             _logger.LogError(ex,
                 "Failed to execute step '{StepKey}' (run {RunId}). Abandoning for redelivery.",
                 envelope.StepKey, envelope.RunId);
-            // Abandon — engine's claim guard prevents double-execution on redelivery.
-            await args.AbandonMessageAsync(args.Message, propertiesToModify: null, args.CancellationToken).ConfigureAwait(false);
+            // Either way the engine's claim guard prevents double execution on redelivery.
+            if (!await TryBringBackLaterAsync(args, envelope).ConfigureAwait(false))
+            {
+                await args.AbandonMessageAsync(args.Message, propertiesToModify: null, CancellationToken.None).ConfigureAwait(false);
+            }
         }
+    }
+
+    /// <summary>Schedules a copy of a message that keeps failing and completes the original; see <see cref="DelayedRedelivery"/>.</summary>
+    /// <param name="args">The message that could not be handled.</param>
+    /// <param name="envelope">Its content.</param>
+    /// <returns><see langword="false"/> when the message is to be abandoned: it is too early for a copy, or the copy could not be sent.</returns>
+    private async Task<bool> TryBringBackLaterAsync(ProcessMessageEventArgs args, StepEnvelope envelope)
+    {
+        if (!DelayedRedelivery.IsDue(args.Message, _options.MaxDeliveryCount, out var attempt))
+        {
+            return false;
+        }
+
+        var delay = DelayedRedelivery.DelayFor(attempt);
+        try
+        {
+            // A new id: the topic's duplicate detection would discard a copy that carries the original's.
+            var copy = new ServiceBusMessage(args.Message)
+            {
+                MessageId = ServiceBusStepDispatcher.BuildMessageId(envelope.RunId, envelope.StepKey),
+                ScheduledEnqueueTime = DateTimeOffset.UtcNow + delay,
+            };
+            copy.ApplicationProperties[DelayedRedelivery.AttemptProperty] = attempt;
+            copy.ApplicationProperties[DelayedRedelivery.OriginalIdProperty] = DelayedRedelivery.OriginalIdOf(args.Message);
+            await _sender.Value.SendMessageAsync(copy, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogBringBackFailed(_logger, ex, envelope.RunId);
+            return false;
+        }
+
+        LogBroughtBackLater(_logger, envelope.RunId, delay, attempt);
+        await args.CompleteMessageAsync(args.Message, CancellationToken.None).ConfigureAwait(false);
+        return true;
     }
 
     private Task OnErrorAsync(ProcessErrorEventArgs args)
@@ -191,11 +263,31 @@ internal sealed class ServiceBusFlowProcessorHostedService : IHostedService, IAs
     /// <inheritdoc/>
     public async ValueTask DisposeAsync()
     {
-        foreach (var (_, processor) in _processors)
+        // At the same time, like StopAsync: disposing waits for steps in progress as well. Bounded, because the steps that
+        // outlasted the host's shutdown timeout are still running here.
+        await Task.WhenAll(_processors.Values.Select(DisposeProcessorAsync)).ConfigureAwait(false);
+        _processors.Clear();
+        if (_sender.IsValueCreated)
+        {
+            try { await _sender.Value.DisposeAsync().AsTask().WaitAsync(DisposeTimeout).ConfigureAwait(false); } catch (Exception ex) when (ex is not null) { /* swallow */ }
+        }
+
+        static async Task DisposeProcessorAsync(ServiceBusProcessor processor)
         {
             // Dispose path: any exception (incl. OCE) must not break shutdown.
-            try { await processor.DisposeAsync().ConfigureAwait(false); } catch (Exception ex) when (ex is not null) { /* swallow */ }
+            try { await processor.DisposeAsync().AsTask().WaitAsync(DisposeTimeout).ConfigureAwait(false); } catch (Exception ex) when (ex is not null) { /* swallow */ }
         }
-        _processors.Clear();
     }
+
+    [LoggerMessage(EventId = 3156, Level = LogLevel.Warning, Message = "The Service Bus processor of flow {FlowId} still had steps running when the host's shutdown timeout ran out. They are cut off and run again once their execution lease expires. Raise HostOptions.ShutdownTimeout above the duration of the longest step.")]
+    private static partial void LogStopTimedOut(ILogger logger, Exception ex, Guid flowId);
+
+    [LoggerMessage(EventId = 3157, Level = LogLevel.Warning, Message = "Stopping the Service Bus processor of flow {FlowId} failed.")]
+    private static partial void LogStopFailed(ILogger logger, Exception ex, Guid flowId);
+
+    [LoggerMessage(EventId = 3158, Level = LogLevel.Warning, Message = "A step message of run {RunId} keeps failing; it is delivered again in {Delay} (delayed delivery {Attempt}).")]
+    private static partial void LogBroughtBackLater(ILogger logger, Guid runId, TimeSpan delay, int attempt);
+
+    [LoggerMessage(EventId = 3159, Level = LogLevel.Warning, Message = "A step message of run {RunId} keeps failing and could not be scheduled for later; abandoning it.")]
+    private static partial void LogBringBackFailed(ILogger logger, Exception ex, Guid runId);
 }

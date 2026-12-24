@@ -124,7 +124,7 @@ deploy identity has only Send / Listen rights.
 | `MaxConcurrentCallsPerSubscription` | `int` | `8` | Messages a single per-flow subscription processor handles concurrently. |
 | `AutoCreateTopology` | `bool` | `true` | Create topic / queue / subscriptions at startup via `ServiceBusAdministrationClient`. Requires Manage rights. |
 | `DuplicateDetectionWindow` | `TimeSpan` | 10 minutes | Duplicate-detection history window applied to the topic and cron queue when `AutoCreateTopology` is enabled. On the step topic every dispatch carries a unique `MessageId` (`{runId}:{stepKey}:{nonce}`), so the window only absorbs the SDK re-sending one message after a transient failure; on the cron queue the id is deterministic per fire time and chain (`{flowId}:{triggerKey}:{fireAt}:{chainEpoch}`), so it also collapses the same firing of the same schedule scheduled by several replicas, while a replacement schedule's first tick at the same instant is kept. |
-| `MaxDeliveryCount` | `int` | `10` | Delivery attempts before a message is dead-lettered. |
+| `MaxDeliveryCount` | `int` | `10` | Deliveries of one message before the broker dead-letters it. When a message cannot be handled because the store or the broker is unavailable, the runtime schedules a copy after the third delivery and completes the original: 15 seconds later at first, then less often, up to every 5 minutes for about two hours. Only then is it left to be dead-lettered. |
 
 For local development, the included Aspire AppHost wires the official Microsoft Service Bus
 emulator via `AddAzureServiceBus("servicebus").RunAsEmulator()` — see

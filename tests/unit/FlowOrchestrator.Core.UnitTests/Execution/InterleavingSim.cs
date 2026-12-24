@@ -4,6 +4,7 @@ using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Configuration;
 using FlowOrchestrator.Core.Execution;
 using FlowOrchestrator.Core.Hosting;
+using FlowOrchestrator.Core.Hosting.Internal;
 using FlowOrchestrator.Core.Notifications;
 using FlowOrchestrator.Core.Observability;
 using FlowOrchestrator.Core.Storage;
@@ -25,10 +26,19 @@ namespace FlowOrchestrator.Core.Tests.Execution;
 /// </remarks>
 internal sealed class InterleavingSim
 {
+    /// <summary>
+    /// One for all simulations: each instance registers an activity source and a meter with the process for good, and tens of
+    /// thousands of them slow every later test down.
+    /// </summary>
+    internal static readonly FlowOrchestratorTelemetry Telemetry = new();
+
     private readonly Random _random;
+    private readonly string? _tracePath;
     private readonly List<TaskCompletionSource> _suspended = [];
     private readonly List<Task> _tasks = [];
-    private readonly List<IStepInstance> _queue = [];
+    private readonly List<(IStepInstance Step, string MessageId)> _queue = [];
+    private readonly Dictionary<string, (IStepInstance Step, string MessageId)> _lastMessage = new(StringComparer.Ordinal);
+    private int _messages;
     private readonly Dictionary<int, (FlowOrchestratorEngine Engine, IFlowDefinition Flow)> _replicas = [];
     private readonly Dictionary<string, int> _attempts = new(StringComparer.Ordinal);
     private readonly HashSet<string> _executing = new(StringComparer.Ordinal);
@@ -38,14 +48,27 @@ internal sealed class InterleavingSim
     private readonly IOutputsRepository _outputs;
     private readonly IStepDispatcher _dispatcher;
     private readonly bool _yield;
+    private readonly double _faultRate;
+    private readonly ManualClock _clock = new();
+    private readonly StepLeaseKeeper? _keeper;
+    private bool _faultsEnd;
     private int _busyWorkers;
 
     /// <summary>Creates the shared stores and queue.</summary>
     /// <param name="seed">Seed of the interleaving.</param>
     /// <param name="yieldInStores">Whether store calls are yield points; off for deterministic single-step tests.</param>
-    public InterleavingSim(int seed, bool yieldInStores = true)
+    /// <param name="faultRate">
+    /// Share of store and dispatcher calls that fail, half of them after they took effect. The step's message is then queued
+    /// again, as a broker does, and steps run under execution leases, as in a host.
+    /// </param>
+    public InterleavingSim(int seed, bool yieldInStores = true, double faultRate = 0)
     {
+        _faultRate = faultRate;
+        _keeper = faultRate > 0 ? new StepLeaseKeeper(new FlowRunControlOptions()) : null;
+        Store.Clock = _clock;
         _random = new Random(seed);
+        _tracePath = Environment.GetEnvironmentVariable("FO_TRACE") is { Length: > 0 } path ? $"{path}.{seed}" : null;
+        Trace = _tracePath is null ? null : [];
         _yield = yieldInStores;
         _runStore = YieldingProxy.Wrap<IFlowRunStore>(Store, this);
         _runtimeStore = YieldingProxy.Wrap<IFlowRunRuntimeStore>(Store, this);
@@ -72,11 +95,23 @@ internal sealed class InterleavingSim
     /// <summary>Every dispatch in order.</summary>
     public List<string> Dispatches { get; } = [];
 
-    /// <summary>When set, every store call with its worker, arguments and answer.</summary>
+    /// <summary>
+    /// When set, every store call with its worker, arguments and answer. <c>FO_TRACE</c> sets it and names the files it is written
+    /// to, one per seed: <c>{FO_TRACE}.{seed}</c>.
+    /// </summary>
     public List<string>? Trace { get; set; }
+
+    /// <summary>Added to the name of the trace file, for a theory that runs a seed once per row.</summary>
+    public string TraceSuffix { get; init; } = string.Empty;
 
     /// <summary>The worker whose code runs now, for <see cref="Trace"/>.</summary>
     internal static readonly AsyncLocal<string?> Worker = new();
+
+    /// <summary>Steps during whose handling a call failed: their handler may run once more per failure.</summary>
+    public Dictionary<string, int> Faults { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>The store calls that never fail, for faults a test leaves out on purpose.</summary>
+    public string[] NeverFails { get; init; } = [];
 
     /// <summary>Violations noticed while running.</summary>
     public List<string> Violations { get; } = [];
@@ -94,10 +129,10 @@ internal sealed class InterleavingSim
     public Action<InterleavingSim>? Observe { get; set; }
 
     /// <summary>Keys queued or executing right now.</summary>
-    public IEnumerable<string> ActiveKeys => _queue.Select(static s => s.Key).Concat(_executing);
+    public IEnumerable<string> ActiveKeys => _queue.Select(static m => m.Step.Key).Concat(_executing);
 
     /// <summary>Keys queued right now, in queue order.</summary>
-    public IReadOnlyList<string> QueuedKeys => _queue.ConvertAll(static s => s.Key);
+    public IReadOnlyList<string> QueuedKeys => _queue.ConvertAll(static m => m.Step.Key);
 
     /// <summary>Whether a worker or an operation is still suspended.</summary>
     public bool HasSuspended => _suspended.Count > 0;
@@ -151,10 +186,36 @@ internal sealed class InterleavingSim
     /// <summary>Starts one pass of the periodic timeout and cancel sweep.</summary>
     public void Sweep(int replica) => Start(() => _replicas[replica].Engine.EnforceDueTimeoutsAsync(CancellationToken.None));
 
+    /// <summary>
+    /// Queues a step once more: another message for it, as a signal or a sweep sends one, or the last message sent for it again.
+    /// </summary>
+    public void Redeliver(Guid runId, string key, bool sameMessage = false)
+        => _queue.Add(sameMessage ? (Copy(_lastMessage[key].Step), _lastMessage[key].MessageId) : (new StepInstance(key, "Work") { RunId = runId }, NextMessageId()));
+
+    /// <summary>What a queue keeps of a step: the engine changes the inputs of the one it is handed.</summary>
+    private static StepInstance Copy(IStepInstance step)
+        => new(step.Key, step.Type) { RunId = step.RunId, Inputs = new Dictionary<string, object?>(step.Inputs) };
+
+    private string NextMessageId() => $"m{++_messages}";
+
+    /// <summary>Another worker has claimed the step and is executing it; an earlier attempt left <paramref name="outputJson"/>.</summary>
+    public async Task HoldOnAnotherWorkerAsync(Guid runId, string key, string? outputJson)
+    {
+        Assert.True(await Store.TryClaimStepAsync(runId, key));
+        await Store.RecordStepStartAsync(runId, key, "Work", null, null);
+        if (outputJson is not null)
+        {
+            var step = new StepInstance(key, "Work") { RunId = runId };
+            using var output = System.Text.Json.JsonDocument.Parse(outputJson);
+            await _outputs.SaveStepOutputAsync(
+                new CoreExecutionContext { RunId = runId }, _replicas.Values.First().Flow, step, new StepResult { Key = key, Result = output.RootElement.Clone() });
+        }
+    }
+
     /// <summary>Runs one queued step to its end, alone.</summary>
     public void RunAlone(int replica, string key)
     {
-        var index = _queue.FindIndex(s => s.Key == key);
+        var index = _queue.FindIndex(m => m.Step.Key == key);
         Assert.True(index >= 0, $"'{key}' is not queued: [{string.Join(", ", QueuedKeys)}]");
         RunIndexAlone(replica, index);
     }
@@ -211,9 +272,48 @@ internal sealed class InterleavingSim
             }
         }
 
+        if (_tracePath is not null)
+        {
+            File.WriteAllLines(_tracePath + TraceSuffix, Trace!);
+        }
+
         Violations.AddRange(_tasks
             .Where(static task => !task.IsCompletedSuccessfully)
             .Select(static task => $"operation {task.Status}: {task.Exception?.GetBaseException()}"));
+    }
+
+    /// <summary>
+    /// The store has recovered: no call fails any more, and the two sweeps every host runs do so until nothing is left to do.
+    /// </summary>
+    public void RecoverWithoutRestart(int replica, int workers)
+    {
+        _faultsEnd = true;
+        var registry = new FlowRegistry([_replicas[replica].Flow]);
+        for (var round = 0; round < 3; round++)
+        {
+            Drain(workers);
+            _clock.Now += TimeSpan.FromHours(1);
+            Start(() => new UnsentDispatchRecoverer(Store, registry, _dispatcher, _outputs, NullLogger.Instance).RecoverAsync(TimeSpan.FromMinutes(1), CancellationToken.None));
+            Start(() => new ExpiredStepLeaseRecoverer(Store, registry, _dispatcher, _outputs, NullLogger.Instance).RecoverAsync(TimeSpan.FromMinutes(1), CancellationToken.None));
+        }
+
+        Drain(workers);
+    }
+
+    /// <summary>Fails the current call when the seed says so.</summary>
+    /// <param name="call">The method called.</param>
+    /// <param name="afterEffect">Whether the call has taken effect.</param>
+    internal void MaybeFail(string call, bool afterEffect)
+    {
+        if (_faultRate <= 0 || _faultsEnd || NeverFails.Contains(call) || Worker.Value is not { } worker || _random.NextDouble() >= _faultRate / 2)
+        {
+            return;
+        }
+
+        var key = worker[(worker.IndexOf(':') + 1)..worker.IndexOf('#')];
+        Faults[key] = Faults.GetValueOrDefault(key) + 1;
+        Trace?.Add($"{worker} FAULT {(afterEffect ? "after" : "before")} {call}");
+        throw new TimeoutException($"{call} timed out.");
     }
 
     /// <summary>The run's status.</summary>
@@ -245,22 +345,27 @@ internal sealed class InterleavingSim
 
     private void Execute(int replica, int index)
     {
-        var step = _queue[index];
+        var (step, messageId) = _queue[index];
         _queue.RemoveAt(index);
         var (engine, flow) = _replicas[replica];
         _busyWorkers++;
         var previous = Worker.Value;
         Worker.Value = $"r{replica}:{step.Key}#{_tasks.Count}";
         Trace?.Add($"{Worker.Value} START");
-        Start(() => RunAsync(engine, flow, step));
+        Start(() => RunAsync(engine, flow, step, messageId));
         Worker.Value = previous;
     }
 
-    private async Task RunAsync(FlowOrchestratorEngine engine, IFlowDefinition flow, IStepInstance step)
+    private async Task RunAsync(FlowOrchestratorEngine engine, IFlowDefinition flow, IStepInstance step, string messageId)
     {
+        var message = Copy(step);
         try
         {
-            await engine.RunStepAsync(new CoreExecutionContext { RunId = step.RunId }, flow, step);
+            await engine.RunStepAsync(new CoreExecutionContext { RunId = step.RunId, JobId = messageId }, flow, step);
+        }
+        catch (TimeoutException) when (_faultRate > 0)
+        {
+            _queue.Add((message, messageId));
         }
         finally
         {
@@ -275,7 +380,8 @@ internal sealed class InterleavingSim
         return new FlowOrchestratorEngine(
             _dispatcher, new FlowGraphPlanner(), executor, FlowStore, _runStore, _outputs, Substitute.For<IExecutionContextAccessor>(), registry,
             [_runtimeStore], [_controlStore], new FlowRunControlOptions(), new FlowObservabilityOptions { EnableOpenTelemetry = false },
-            new FlowOrchestratorTelemetry(), NullLogger<FlowOrchestratorEngine>.Instance, NoopFlowEventNotifier.Instance);
+            Telemetry, NullLogger<FlowOrchestratorEngine>.Instance, NoopFlowEventNotifier.Instance,
+            leaseKeeper: _keeper);
     }
 
     private sealed class LoopHandler : IStepHandlerMetadata
@@ -322,15 +428,27 @@ internal sealed class InterleavingSim
         {
             owner.Delays.Add((step.Key, delay));
             await owner.YieldAsync().ConfigureAwait(false);
+            owner.MaybeFail("Enqueue", afterEffect: false);
             owner.Trace?.Add($"{Worker.Value} QUEUE {step.Key}");
-            owner._queue.Add(step);
+            var messageId = owner.NextMessageId();
+            owner._lastMessage[step.Key] = (Copy(step), messageId);
+            owner._queue.Add((Copy(step), messageId));
             owner.Dispatches.Add(step.Key);
-            return "job";
+            owner.MaybeFail("Enqueue", afterEffect: true);
+            return messageId;
         }
 
         public ValueTask<string?> ScheduleStepAsync(IExecutionContext context, IFlowDefinition flow, IStepInstance step, TimeSpan delay, CancellationToken ct = default)
             => AddAsync(step, delay);
     }
+}
+
+/// <summary>The store's clock: it stands still until the test moves it, so no lease expires under a suspended worker.</summary>
+internal sealed class ManualClock : TimeProvider
+{
+    public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+
+    public override DateTimeOffset GetUtcNow() => Now;
 }
 
 /// <summary>Decorates a store so every call yields to the simulator first, and counts calls and returned rows.</summary>
@@ -379,9 +497,11 @@ public class YieldingProxy : DispatchProxy
     private async Task InvokePlainAsync(MethodInfo method, object?[]? args)
     {
         await _sim.YieldAsync().ConfigureAwait(false);
+        _sim.MaybeFail(method.Name, afterEffect: false);
         _sim.Trace?.Add($"{InterleavingSim.Worker.Value} {method.Name}({Text(args)})");
         var result = method.Invoke(_target, args);
         await (result is ValueTask valueTask ? valueTask.AsTask() : (Task)result!).ConfigureAwait(false);
+        _sim.MaybeFail(method.Name, afterEffect: true);
     }
 
     private static string Text(object?[]? args) => string.Join(", ", (args ?? []).Where(a => a is not Guid and not CancellationToken).Select(a => a switch
@@ -398,6 +518,7 @@ public class YieldingProxy : DispatchProxy
     private async Task<T> InvokeAsync<T>(MethodInfo method, object?[]? args, string name)
     {
         await _sim.YieldAsync().ConfigureAwait(false);
+        _sim.MaybeFail(name, afterEffect: false);
         var result = await ((Task<T>)method.Invoke(_target, args)!).ConfigureAwait(false);
         _sim.Trace?.Add($"{InterleavingSim.Worker.Value} {name}({Text(args)}) -> {Text([result])}");
         if (result is IReadOnlyDictionary<string, StepStatus> statuses)
@@ -405,6 +526,7 @@ public class YieldingProxy : DispatchProxy
             _sim.Rows.AddOrUpdate(name, statuses.Count, (_, n) => n + statuses.Count);
         }
 
+        _sim.MaybeFail(name, afterEffect: true);
         return result;
     }
 }

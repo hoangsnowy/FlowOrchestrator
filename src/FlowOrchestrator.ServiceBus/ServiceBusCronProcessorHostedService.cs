@@ -27,10 +27,16 @@ namespace FlowOrchestrator.ServiceBus;
 /// saw "same cron, chain alive" and seeded nothing) with no chain at all — the schedule never fired again.
 /// </para>
 /// <para>
+/// A tick starts one run, however often it is delivered: the run is started with the tick's
+/// <see cref="CronEnvelope.TickId"/> as its idempotency key. When the run cannot be started (the store or the broker is
+/// unavailable), it is tried again later, see <see cref="DelayedRedelivery"/>, while the schedule itself goes on.
+/// </para>
+/// <para>
 /// A tick is dropped (completed without a run and without scheduling a successor, which ends its chain) when:
 /// </para>
 /// <list type="bullet">
-///   <item>the flow no longer declares the cron trigger;</item>
+///   <item>the flow no longer declares the cron trigger, and has not for over two hours: until then the tick is handed back,
+///         because during a rolling deployment it may be a schedule that only the other version knows;</item>
 ///   <item>the job is not registered in this process and no persisted state says otherwise;</item>
 ///   <item>the tick belongs to a chain the job has replaced (a cron change, a restart, a resume) — known
 ///         locally from the chain epoch, or on any replica from a persisted cron override that differs from
@@ -50,6 +56,9 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<ServiceBusCronProcessorHostedService> _logger;
     private readonly TimeProvider _timeProvider;
+
+    /// <summary>How often the hub looks for schedules whose tick was lost.</summary>
+    internal static readonly TimeSpan ChainCheckInterval = TimeSpan.FromMinutes(1);
     private readonly IHostApplicationLifetime? _lifetime;
 
     private ServiceBusProcessor? _processor;
@@ -104,7 +113,12 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
             _processor.ProcessErrorAsync += OnErrorAsync;
 
             await _processor.StartProcessingAsync(stoppingToken).ConfigureAwait(false);
-            await Task.Delay(Timeout.Infinite, stoppingToken).ConfigureAwait(false);
+
+            using var chainCheck = new PeriodicTimer(ChainCheckInterval, _timeProvider);
+            while (await chainCheck.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
+            {
+                await CheckChainsAsync().ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { /* shutting down */ }
         finally
@@ -115,6 +129,30 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
                 try { await _processor.StopProcessingAsync(CancellationToken.None).ConfigureAwait(false); } catch (Exception ex) when (ex is not null) { /* swallow */ }
                 await _processor.DisposeAsync().ConfigureAwait(false);
             }
+        }
+    }
+
+    /// <summary>Runs <see cref="ServiceBusRecurringTriggerHub.ReviveLostChainsAsync"/> where that is safe; a failure is logged.</summary>
+    /// <returns>A task that completes once the schedules were checked.</returns>
+    /// <remarks>
+    /// Only where every replica can see that a job is paused. Without shared pause state, the replica a job was paused on ends
+    /// its chain on purpose, and the others must not bring it back.
+    /// </remarks>
+    internal async Task CheckChainsAsync()
+    {
+        try
+        {
+            await using var scope = _scopeFactory.CreateAsyncScope();
+            if (scope.ServiceProvider.GetService<FlowSchedulerOptions>() is { PersistOverrides: true }
+                && scope.ServiceProvider.GetService<IFlowScheduleStateStore>() is not null)
+            {
+                await _hub.ReviveLostChainsAsync().ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // The check is a safety net: it must not take the consumer down with it. The next one runs in a minute.
+            LogChainCheckFailed(_logger, ex);
         }
     }
 
@@ -131,6 +169,8 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
         await started.Task.ConfigureAwait(false);
     }
 
+    // CancellationToken.None throughout: args.CancellationToken is cancelled as soon as the processor is asked to stop, and a
+    // tick that has started its run must still be completed, or it is delivered again after the restart.
     private async Task OnMessageAsync(ProcessMessageEventArgs args)
     {
         CronEnvelope? envelope;
@@ -141,29 +181,53 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             LogDeserialisationFailed(_logger, ex, args.Message.MessageId);
-            await args.DeadLetterMessageAsync(args.Message, "deserialisation-failed", ex.Message, args.CancellationToken).ConfigureAwait(false);
+            await args.DeadLetterMessageAsync(args.Message, "deserialisation-failed", ex.Message, CancellationToken.None).ConfigureAwait(false);
             return;
         }
 
         if (envelope is null)
         {
-            await args.DeadLetterMessageAsync(args.Message, "null-envelope", null, args.CancellationToken).ConfigureAwait(false);
+            await args.DeadLetterMessageAsync(args.Message, "null-envelope", null, CancellationToken.None).ConfigureAwait(false);
             return;
         }
 
+        var recurring = !string.IsNullOrEmpty(envelope.Cron);
+        var perpetuated = false;
         try
         {
             await using var scope = _scopeFactory.CreateAsyncScope();
 
-            var recurring = !string.IsNullOrEmpty(envelope.Cron);
+            if (!recurring && envelope.RetryOfCron is { } retriedCron)
+            {
+                var authority = await ResolveAuthorityAsync(scope.ServiceProvider, envelope, retriedCron).ConfigureAwait(false);
+                if (authority == ScheduleAuthority.Inactive)
+                {
+                    await HandBackAsync(args, envelope).ConfigureAwait(false);
+                    return;
+                }
+
+                if (authority is not (ScheduleAuthority.Active or ScheduleAuthority.Unknown))
+                {
+                    LogTickDropped(_logger, Sanitize(envelope.JobId), envelope.ScheduledFor, "its run was delayed, and the schedule was paused, disabled or changed since");
+                    await args.CompleteMessageAsync(args.Message, CancellationToken.None).ConfigureAwait(false);
+                    return;
+                }
+            }
+
             if (recurring)
             {
                 var action = await DecideAsync(scope.ServiceProvider, envelope).ConfigureAwait(false);
+                if (action == TickAction.HandBack)
+                {
+                    await HandBackAsync(args, envelope).ConfigureAwait(false);
+                    return;
+                }
+
                 if (action == TickAction.Drop)
                 {
                     // Completing without a successor ends this chain; the job's current chain (if any) is a
                     // different message stream.
-                    await args.CompleteMessageAsync(args.Message, args.CancellationToken).ConfigureAwait(false);
+                    await args.CompleteMessageAsync(args.Message, CancellationToken.None).ConfigureAwait(false);
                     return;
                 }
 
@@ -187,31 +251,86 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
                     nextFire = ServiceBusRecurringTriggerHub.ComputeNext(envelope.Cron, _timeProvider.GetUtcNow());
                 }
                 await _hub.ScheduleNextAsync(
-                        envelope.JobId, envelope.FlowId, envelope.TriggerKey, envelope.Cron, nextFire, envelope.ChainEpoch, args.CancellationToken)
+                        envelope.JobId, envelope.FlowId, envelope.TriggerKey, envelope.Cron, nextFire, envelope.ChainEpoch, CancellationToken.None)
                     .ConfigureAwait(false);
+                perpetuated = true;
 
                 if (action == TickAction.Perpetuate)
                 {
                     // Muted (paused / disabled): the successor is scheduled, no run is started.
                     LogTickMuted(_logger, Sanitize(envelope.JobId), envelope.ScheduledFor);
-                    await args.CompleteMessageAsync(args.Message, args.CancellationToken).ConfigureAwait(false);
+                    await args.CompleteMessageAsync(args.Message, CancellationToken.None).ConfigureAwait(false);
                     return;
                 }
             }
 
             var runner = scope.ServiceProvider.GetRequiredService<IServiceBusFlowRunner>();
-            await runner.TriggerByScheduleAsync(envelope.FlowId, envelope.TriggerKey, args.Message.MessageId, args.CancellationToken)
+            await runner.TriggerByScheduleAsync(envelope.FlowId, envelope.TriggerKey, envelope.TickId, CancellationToken.None)
                         .ConfigureAwait(false);
             _hub.NoteFireResult(envelope.JobId, "Succeeded", _timeProvider.GetUtcNow(), recurring ? envelope.ScheduledFor : null);
-            await args.CompleteMessageAsync(args.Message, args.CancellationToken).ConfigureAwait(false);
+            await args.CompleteMessageAsync(args.Message, CancellationToken.None).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not null)
         {
+            // Cancellation included: no token is passed, so it is a driver's or the SDK's own timeout.
             _hub.NoteFireResult(envelope.JobId, "Failed", _timeProvider.GetUtcNow());
             LogFireFailed(_logger, ex, Sanitize(envelope.JobId), envelope.FlowId, Sanitize(envelope.TriggerKey));
-            // Abandon — let SB redeliver up to MaxDeliveryCount, after which it dead-letters.
-            await args.AbandonMessageAsync(args.Message, propertiesToModify: null, args.CancellationToken).ConfigureAwait(false);
+            if (!await TryBringBackLaterAsync(args, envelope, runOnly: perpetuated || !recurring).ConfigureAwait(false))
+            {
+                await args.AbandonMessageAsync(args.Message, propertiesToModify: null, CancellationToken.None).ConfigureAwait(false);
+            }
         }
+    }
+
+    /// <summary>
+    /// Returns a tick this process has no schedule for to the queue, for a replica that has one; drops it once
+    /// <see cref="DelayedRedelivery"/> has no attempt left.
+    /// </summary>
+    /// <param name="args">The delivered message.</param>
+    /// <param name="envelope">Its content.</param>
+    private async Task HandBackAsync(ProcessMessageEventArgs args, CronEnvelope envelope)
+    {
+        if (await TryBringBackLaterAsync(args, envelope, runOnly: string.IsNullOrEmpty(envelope.Cron)).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        _ = DelayedRedelivery.IsDue(args.Message, _options.MaxDeliveryCount, out var attempt);
+        if (attempt <= DelayedRedelivery.MaxDelayedDeliveries)
+        {
+            await args.AbandonMessageAsync(args.Message, propertiesToModify: null, CancellationToken.None).ConfigureAwait(false);
+            return;
+        }
+
+        LogTickDropped(_logger, Sanitize(envelope.JobId), envelope.ScheduledFor, "its flow no longer declares the cron trigger");
+        await args.CompleteMessageAsync(args.Message, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    /// <summary>Schedules a copy of a message that keeps failing and completes the original; see <see cref="DelayedRedelivery"/>.</summary>
+    /// <param name="args">The delivered message.</param>
+    /// <param name="envelope">Its content.</param>
+    /// <param name="runOnly">Whether only the run is missing; see <see cref="ServiceBusRecurringTriggerHub.BringBackLaterAsync"/>.</param>
+    /// <returns><see langword="false"/> when no copy was scheduled: it is too early for one, there were enough, or it could not be sent.</returns>
+    private async Task<bool> TryBringBackLaterAsync(ProcessMessageEventArgs args, CronEnvelope envelope, bool runOnly)
+    {
+        if (!DelayedRedelivery.IsDue(args.Message, _options.MaxDeliveryCount, out var attempt))
+        {
+            return false;
+        }
+
+        try
+        {
+            await _hub.BringBackLaterAsync(args.Message, envelope, attempt, runOnly).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogBringBackFailed(_logger, ex, Sanitize(envelope.JobId), envelope.ScheduledFor);
+            return false;
+        }
+
+        LogBroughtBackLater(_logger, Sanitize(envelope.JobId), envelope.ScheduledFor, DelayedRedelivery.DelayFor(attempt), attempt);
+        await args.CompleteMessageAsync(args.Message, CancellationToken.None).ConfigureAwait(false);
+        return true;
     }
 
     /// <summary>
@@ -222,13 +341,13 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
     /// <returns>What the consumer does with the tick.</returns>
     private async Task<TickAction> DecideAsync(IServiceProvider services, CronEnvelope envelope)
     {
-        var authority = await ResolveAuthorityAsync(services, envelope).ConfigureAwait(false);
+        var authority = await ResolveAuthorityAsync(services, envelope, envelope.Cron).ConfigureAwait(false);
         if (authority == ScheduleAuthority.Inactive)
         {
-            // The flow no longer declares the trigger: the job is gone for good, on every replica.
+            // This process does not know the schedule. Either it was removed for good, or this replica is the older one of a
+            // rolling deployment and a newer one has just added it. Completing the tick here ended the new schedule.
             _hub.Remove(envelope.JobId);
-            LogTickDropped(_logger, Sanitize(envelope.JobId), envelope.ScheduledFor, "its flow no longer declares the cron trigger");
-            return TickAction.Drop;
+            return TickAction.HandBack;
         }
 
         if (authority == ScheduleAuthority.Superseded)
@@ -253,6 +372,8 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
         {
             case ServiceBusRecurringTriggerHub.TickVerdict.Current:
                 return muted ? TickAction.Perpetuate : TickAction.Fire;
+            case ServiceBusRecurringTriggerHub.TickVerdict.CurrentMuted:
+                return TickAction.Perpetuate;
             case ServiceBusRecurringTriggerHub.TickVerdict.NotRegistered:
                 LogTickDropped(_logger, Sanitize(envelope.JobId), envelope.ScheduledFor, "the job is not registered (paused or removed)");
                 return TickAction.Drop;
@@ -270,9 +391,10 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
     /// <see cref="FlowSchedulerOptions.PersistOverrides"/> — the dashboard pause state.
     /// </summary>
     /// <param name="services">The tick's scope.</param>
-    /// <param name="envelope">The recurring tick.</param>
+    /// <param name="envelope">The tick, or the late run of one.</param>
+    /// <param name="cron">The cron the tick was scheduled with.</param>
     /// <returns>
-    /// <see cref="ScheduleAuthority.Inactive"/> when the flow no longer declares the trigger;
+    /// <see cref="ScheduleAuthority.Inactive"/> when the flow does not declare the trigger in this process;
     /// <see cref="ScheduleAuthority.Superseded"/> when the persisted cron override names another cron;
     /// <see cref="ScheduleAuthority.Muted"/> when the flow is disabled or the job paused;
     /// <see cref="ScheduleAuthority.Active"/> when the shared state says the job is live;
@@ -280,7 +402,7 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
     /// pause state, services missing, or the store unreachable).
     /// </returns>
     /// <remarks>Two store reads per recurring tick (flow record, schedule state) — cron-rate, not step-rate.</remarks>
-    private async Task<ScheduleAuthority> ResolveAuthorityAsync(IServiceProvider services, CronEnvelope envelope)
+    private async Task<ScheduleAuthority> ResolveAuthorityAsync(IServiceProvider services, CronEnvelope envelope, string cron)
     {
         var flows = services.GetService<FlowRegistry>();
         var flowStore = services.GetService<IFlowStore>();
@@ -316,7 +438,7 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
             // A valid persisted override is the job's cron on every replica. An unparseable one is ignored, as
             // the startup sync ignores it (the job then runs on the manifest cron).
             if (!string.IsNullOrWhiteSpace(state?.CronOverride)
-                && !string.Equals(state.CronOverride, envelope.Cron, StringComparison.Ordinal)
+                && !string.Equals(state.CronOverride, cron, StringComparison.Ordinal)
                 && IsParseable(state.CronOverride))
             {
                 return ScheduleAuthority.Superseded;
@@ -367,8 +489,17 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
     [LoggerMessage(EventId = 3154, Level = LogLevel.Error, Message = "Service Bus cron processor error (Source={Source}, Entity={Entity}).")]
     private static partial void LogProcessorError(ILogger logger, Exception ex, string source, string entity);
 
-    [LoggerMessage(EventId = 3155, Level = LogLevel.Debug, Message = "Cron tick for {JobId} scheduled for {ScheduledFor:O} started no run (the schedule is paused or its flow disabled); its chain is kept alive.")]
+    [LoggerMessage(EventId = 3155, Level = LogLevel.Debug, Message = "Cron tick for {JobId} scheduled for {ScheduledFor:O} started no run (the schedule is paused, its flow disabled, or the instant already fired); its chain is kept alive.")]
     private static partial void LogTickMuted(ILogger logger, string jobId, DateTimeOffset scheduledFor);
+
+    [LoggerMessage(EventId = 3170, Level = LogLevel.Warning, Message = "Cron tick for {JobId} scheduled for {ScheduledFor:O} could not be handled; it is tried again in {Delay} (delayed delivery {Attempt}).")]
+    private static partial void LogBroughtBackLater(ILogger logger, string jobId, DateTimeOffset scheduledFor, TimeSpan delay, int attempt);
+
+    [LoggerMessage(EventId = 3171, Level = LogLevel.Warning, Message = "Cron tick for {JobId} scheduled for {ScheduledFor:O} could not be handled and could not be scheduled for later; abandoning it.")]
+    private static partial void LogBringBackFailed(ILogger logger, Exception ex, string jobId, DateTimeOffset scheduledFor);
+
+    [LoggerMessage(EventId = 3172, Level = LogLevel.Warning, Message = "The check for recurring jobs without a tick on the cron queue failed; it runs again in a minute.")]
+    private static partial void LogChainCheckFailed(ILogger logger, Exception ex);
 
     /// <summary>What the consumer does with a recurring tick.</summary>
     private enum TickAction
@@ -378,6 +509,9 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
 
         /// <summary>Schedule the successor without starting a run (the job is paused or its flow disabled).</summary>
         Perpetuate,
+
+        /// <summary>Return the tick to the queue for a replica that knows its schedule.</summary>
+        HandBack,
 
         /// <summary>Complete the tick without a run and without a successor, ending its chain.</summary>
         Drop,
@@ -392,7 +526,7 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
         /// <summary>The shared state says the job is live.</summary>
         Active,
 
-        /// <summary>The flow no longer declares the trigger: the job is gone.</summary>
+        /// <summary>This process's flows do not declare the trigger.</summary>
         Inactive,
 
         /// <summary>

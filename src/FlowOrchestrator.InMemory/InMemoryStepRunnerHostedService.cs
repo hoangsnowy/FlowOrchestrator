@@ -39,6 +39,10 @@ internal sealed partial class InMemoryStepRunnerHostedService : BackgroundServic
     private readonly ConcurrentDictionary<Task, byte> _inFlight = new();
     private SemaphoreSlim? _semaphore;
 
+    // Set for good once a message failed. This runtime does not deliver it again, so from then on the engine must not take a late
+    // message of a step for one that another message makes superfluous: messages carry no id any more.
+    private volatile bool _anyFailed;
+
     /// <summary>Maximum number of steps processed concurrently. Default is 1 (sequential).</summary>
     public int MaxConcurrency { get; init; } = 1;
 
@@ -110,17 +114,49 @@ internal sealed partial class InMemoryStepRunnerHostedService : BackgroundServic
         {
             await using var scope = _scopeFactory.CreateAsyncScope();
             var engine = scope.ServiceProvider.GetRequiredService<IFlowOrchestrator>();
-            await engine.RunStepAsync(envelope.Context, envelope.Flow, envelope.Step, stoppingToken)
+            await engine.RunStepAsync(ContextOf(envelope), envelope.Flow, envelope.Step, stoppingToken)
                         .ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            _anyFailed = true;
             LogStepFailed(_logger, ex, envelope.Step.Key, envelope.Context.RunId);
         }
         finally
         {
             semaphore.Release();
         }
+    }
+
+    /// <summary>
+    /// The envelope's context with the envelope's id as job id, by which the engine tells a late message from the one that
+    /// executed the step. A copy: the steps a continuation dispatches share one context. Entry steps are sent with the trigger's
+    /// context, and a handler can ask it which trigger fired.
+    /// </summary>
+    private IExecutionContext ContextOf(InMemoryStepEnvelope envelope)
+    {
+        var jobId = _anyFailed ? null : envelope.EnvelopeId;
+        var context = envelope.Context;
+        return context is ITriggerContext trigger
+            ? new TriggerContext
+            {
+                RunId = context.RunId,
+                PrincipalId = context.PrincipalId,
+                TriggerData = context.TriggerData,
+                TriggerHeaders = context.TriggerHeaders,
+                Flow = trigger.Flow,
+                Trigger = trigger.Trigger,
+                SourceRunId = trigger.SourceRunId,
+                JobId = jobId,
+            }
+            : new Core.Execution.ExecutionContext
+            {
+                RunId = context.RunId,
+                PrincipalId = context.PrincipalId,
+                TriggerData = context.TriggerData,
+                TriggerHeaders = context.TriggerHeaders,
+                JobId = jobId,
+            };
     }
 
     /// <summary>
