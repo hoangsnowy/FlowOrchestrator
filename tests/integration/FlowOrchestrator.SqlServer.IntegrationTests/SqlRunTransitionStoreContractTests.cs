@@ -141,7 +141,7 @@ public sealed class SqlRunTransitionStoreContractTests(SqlServerFixture fixture)
         var store = new SqlFlowRunStore(fixture.ConnectionString, new SqlServerRunSearchTokenIndex(fixture.ConnectionString, new RunSearchIndexOptions { Enabled = true }));
         var runId = await StartWithFailedStepAsync(store);
         await store.RecordStepStartAsync(runId, "each", "ForEach", null, null);
-        await using var before = await OpenSessionThatMattersMoreAsync();
+        await using var before = await OpenSessionThatMattersMoreAsync(priority: 10);
         await using var behind = await OpenSessionThatMattersMoreAsync();
         await using var first = await before.BeginTransactionAsync(TestContext.Current.CancellationToken);
         await using var second = await behind.BeginTransactionAsync(TestContext.Current.CancellationToken);
@@ -253,11 +253,12 @@ public sealed class SqlRunTransitionStoreContractTests(SqlServerFixture fixture)
     }
 
     /// <summary>Opens a session that SQL Server does not choose as the victim of a deadlock with one of the store.</summary>
-    private async Task<SqlConnection> OpenSessionThatMattersMoreAsync()
+    /// <param name="priority">More than the 0 of the store's sessions, and at most 10.</param>
+    private async Task<SqlConnection> OpenSessionThatMattersMoreAsync(int priority = 5)
     {
         var connection = new SqlConnection(fixture.ConnectionString);
         await connection.OpenAsync(TestContext.Current.CancellationToken);
-        await connection.ExecuteAsync("SET DEADLOCK_PRIORITY HIGH"); // by itself: with parameters it would only last as long as the statement
+        await connection.ExecuteAsync($"SET DEADLOCK_PRIORITY {priority}"); // by itself: with parameters it would only last as long as the statement
         return connection;
     }
 
