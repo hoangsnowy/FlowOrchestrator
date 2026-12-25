@@ -132,6 +132,12 @@ retried. And when finishing failed because of the database, the worker counted o
 A retried `WaitForSignal` could also wait for up to 24 hours without accepting its signal, answered as "not found", when a late message of the failed attempt ran it at the same moment. It now looks again after 10 seconds
 and accepts the signal from then on.
 
+### Fixed — a ForEach could stop when a skipped step had been recorded by another host
+
+During a rolling deploy that changes a flow, a host can record a step of an iteration as skipped just while the step before it ends on another host. When the first host then failed before it had gone on, its message
+could be delivered to a host whose version of the flow does not have the loop, and the second host left the rest to the first: the next iteration never started, and the loop stayed `Running`. The step that ends now
+goes on from a skip that it finds recorded already, as it did from one that it was about to record itself. This affected 2.1.0 and before, and was found by simulation.
+
 ### Fixed — a loop could stay Running after the retry of a step that polls
 
 A step that polls failed inside a `ForEach`, and the database failed as well before everything that follows from the failure had been sent. When an operator then retried the step, and the

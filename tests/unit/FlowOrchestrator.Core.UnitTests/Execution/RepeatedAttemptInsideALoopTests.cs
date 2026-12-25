@@ -68,6 +68,82 @@ public sealed partial class RepeatedAttemptInsideALoopTests
     }
 
     /// <summary>
+    /// A worker that evaluates the whole graph, because a deploy removed its step, records a skip in an iteration where another step is just ending. Then it fails, and its message goes to a
+    /// replica that does not know this loop. The step that ends finds the skip there already and has to go on from it: nobody else will.
+    /// </summary>
+    /// <param name="isMixed">Whether a deploy changed the body meanwhile.</param>
+    /// <param name="when">When the skip is recorded: while the step runs, or between the two reads of its continuation.</param>
+    /// <param name="othersGoOn">Whether the other worker did not fail and has started the next iteration.</param>
+    [Theory]
+    [InlineData(false, "running", false)]
+    [InlineData(false, "continuing", false)]
+    [InlineData(false, "continuing", true)]
+    [InlineData(true, "running", false)]
+    [InlineData(true, "continuing", false)]
+    [InlineData(true, "continuing", true)]
+    public async Task AnotherWorkerHasRecordedTheSkip_TheStepThatEndsGoesOnFromIt_AndTheLoopKeepsItsLimit(bool isMixed, string when, bool othersGoOn)
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, _) => key == "each.0.a" ? StepStatus.Failed : StepStatus.Succeeded };
+        var body = new StepCollection { ["a"] = Work(), ["y"] = Work("a"), ["w"] = Work("y") };
+        await rig.DeployAsync(LoopFlow("1", 4, 1, isMixed ? new StepCollection { ["a"] = Work(), ["y"] = Work("a") } : body));
+        var runId = await rig.TriggerAsync();
+        await rig.RunAsync("each");
+        await rig.DeployAsync(LoopFlow("2", 4, 1, body));
+        var recorded = 0;
+
+        async Task RecordAsync(params string[] keys)
+        {
+            foreach (var key in keys)
+            {
+                Assert.True(await rig.Store.TryRecordSkippedStepAsync(new StepSkip(runId, key, "Work", StepSkipReasons.PrerequisitesUnmet)));
+                recorded++;
+            }
+        }
+
+        if (when == "running")
+        {
+            rig.InHandler = async key =>
+            {
+                rig.InHandler = null;
+                await RecordAsync("each.0.y");
+            };
+        }
+        else
+        {
+            rig.BeforeCall = async (method, args) =>
+            {
+                if (method == nameof(IFlowRunRuntimeStore.GetStepStatusesAsync) && args is [_, IReadOnlyCollection<string> keys] && keys.Contains("each.0.y") && !keys.Contains("each"))
+                {
+                    // What the step that ends leads to is read. The loop has been looked at before.
+                    rig.BeforeCall = null;
+                    await RecordAsync(othersGoOn ? ["each.0.y", "each.0.w"] : ["each.0.y"]);
+                    if (othersGoOn)
+                    {
+                        Assert.True(await rig.Store.TryRecordDispatchAsync(runId, "each.1.a"));
+                        rig.Queue.Add(new StepInstance("each.1.a", "Work") { RunId = runId });
+                    }
+                }
+            };
+        }
+
+        // Act
+        await rig.RunAsync("each.0.a");
+        var afterTheSkip = rig.Keys;
+        for (var i = 0; i < 50 && rig.Queue.Count > 0; i++)
+        {
+            await rig.RunAsync(rig.Queue[0].Key);
+        }
+
+        // Assert
+        Assert.Equal(othersGoOn ? 2 : 1, recorded);
+        Assert.Equal(["each.1.a"], afterTheSkip);
+        Assert.Equal("z", rig.Executed[^1]);
+        Assert.Equal("Failed", await rig.Store.GetRunStatusAsync(runId));
+        Assert.Equal(rig.Executed.Count, rig.Executed.Distinct().Count());
+    }
+
+    /// <summary>
     /// A retried step goes to sleep, and its worker finishes what the attempt before left undone. That fails, and the message of the next look has been and gone in the meantime.
     /// </summary>
     /// <param name="isOldCheck">Whether a check from before the retry runs it, whose message does not say that the step was retried.</param>

@@ -70,6 +70,7 @@ internal sealed partial class FlowOrchestratorEngine
 
         var admitted = 0;
         var freedSlots = int.MaxValue;
+        var isOpen = false;
         List<string>? skipped = null;
         if (touchedIterations is not null)
         {
@@ -96,6 +97,7 @@ internal sealed partial class FlowOrchestratorEngine
             {
                 // The loop step ran again over fewer items. This iteration has no place in the loop any more, but had a slot.
                 slotMayBeGone |= index >= iterations;
+                isOpen |= index < iterations && !LoopAdmission.IsIterationSettled(scoped, loopKey, index, rows);
             }
 
             // A repeated message says nothing about slots: its iteration may have handed its own on long ago, also when this body
@@ -123,7 +125,7 @@ internal sealed partial class FlowOrchestratorEngine
             if (freedSlots == 0)
             {
                 // A skip can end the iteration or make its next step due: the next pass continues from it.
-                return new LoopAdvance(admitted, Settled: false, Skipped: skipped, Wrote: skipped is not null);
+                return new LoopAdvance(admitted, Settled: false, Skipped: skipped, Wrote: skipped is not null, IsIterationOpen: isOpen);
             }
         }
 
@@ -194,7 +196,7 @@ internal sealed partial class FlowOrchestratorEngine
 
             if (!skippedHere)
             {
-                return new LoopAdvance(admitted, Settled: false, skipped, wrote);
+                return new LoopAdvance(admitted, Settled: false, skipped, wrote, IsIterationOpen: isOpen);
             }
 
             wrote = true;
@@ -317,7 +319,9 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="Skipped">Body steps recorded Skipped whose dependents the next pass still has to look at.</param>
     /// <param name="Wrote">Whether any row was written; <paramref name="Settled"/> counts separately.</param>
     /// <param name="Repeated">Whether the loop was over before this call: another continuation may have followed from it already.</param>
-    private readonly record struct LoopAdvance(int Admitted, bool Settled, List<string>? Skipped = null, bool Wrote = false, bool Repeated = false);
+    /// <param name="IsIterationOpen">Whether an iteration that a changed row belongs to was not over when this call read it.</param>
+    private readonly record struct LoopAdvance(
+        int Admitted, bool Settled, List<string>? Skipped = null, bool Wrote = false, bool Repeated = false, bool IsIterationOpen = false);
 
     /// <summary>
     /// A step of the loop ended, and the loop was over by then. Reported as settled, so that its dependents and the loop around it
