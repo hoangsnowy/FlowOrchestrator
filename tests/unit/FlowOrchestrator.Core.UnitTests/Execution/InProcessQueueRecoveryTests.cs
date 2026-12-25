@@ -174,4 +174,34 @@ public sealed class InProcessQueueRecoveryTests
         Assert.Equal("Succeeded", sim.RunStatus(runId));
         Assert.Equal(["each.0.x", "each.0.y", "each.1.x", "each.1.y", "z"], sim.Executions.Select(e => e.Key).Order(StringComparer.Ordinal));
     }
+
+    [Fact]
+    public async Task ARunWhoseLastStepIsAboutToStart_IsNotClosedByAHostThatStarts()
+    {
+        // Arrange - d runs after a failed a, and another host has it already when an operator's retry of a succeeds. So nothing satisfies d any more, and it runs all the same.
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false, faultRate: 1e-9)
+        {
+            Outcome = static (key, attempt) => key == "a" && attempt == 1 ? StepStatus.Failed : StepStatus.Succeeded
+        };
+        var d = Work("a");
+        d.RunAfter["a"] = new RunAfterCondition { Statuses = [StepStatus.Failed] };
+        var flow = Flow(FlowId, "1", new StepCollection { ["a"] = Work(), ["d"] = d });
+        await sim.StartReplicaAsync(0, flow, recover: false);
+        var runId = sim.Trigger(0);
+        sim.RunAlone(0, "a");
+        sim.DropMessage("d");
+        var lease = await sim.Store.TryAcquireStepLeaseAsync(runId, "d", "another host", TimeSpan.FromMinutes(5));
+        sim.Retry(0, runId, "a");
+        sim.RunAlone(0, "a");
+
+        // Act
+        await sim.StartReplicaAsync(1, flow, recover: true);
+        var afterwards = sim.RunStatus(runId);
+        var hasStarted = await sim.Store.TryRecordLeasedStepStartAsync(lease!, "Work", null, null, null);
+
+        // Assert
+        Assert.Equal(StepStatus.Succeeded, sim.Statuses(runId)["a"]);
+        Assert.Equal("Running", afterwards);
+        Assert.True(hasStarted);
+    }
 }

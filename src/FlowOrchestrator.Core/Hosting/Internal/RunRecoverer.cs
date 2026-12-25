@@ -264,11 +264,22 @@ internal sealed class RunRecoverer
             return;
         }
 
+        // A blocked step still has no row here because the store refused to skip it: a worker has claimed it and is about to start it. It was sent before an
+        // operator's retry changed what it should have followed. A claim without a ledger row is one that a dead worker left behind.
+        foreach (var blockedKey in evaluation.BlockedStepKeys)
+        {
+            if (await _runStore.IsStepDispatchedAsync(run.Id, blockedKey).ConfigureAwait(false))
+            {
+                HostingLog.RecoveryNothingOrphaned(_logger, run.Id);
+                return;
+            }
+        }
+
         var terminalStatus = RunTerminationClassifier.ComputeTerminalStatus(flow, statuses);
         try
         {
             // Only if it is still Running and its steps are the ones just read: the last step's own continuation can be
-            // closing it at the same time, or an operator retrying a step. A queued or claimed step without a row does not
+            // closing it at the same time, or an operator retrying a step. Any other queued or claimed step without a row does not
             // hold it open here: this manifest does not have it, and nothing tells whether a newer version still runs it.
             var completion = new RunCompletion(run.Id, terminalStatus) { DecidedOn = statuses, IgnoresUnstartedSteps = true };
             if (await _runStore.TryCompleteRunAsync(completion).ConfigureAwait(false))
