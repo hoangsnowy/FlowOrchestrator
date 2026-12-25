@@ -120,6 +120,7 @@ public sealed class PostgreSqlMigratorConcurrentIndexBuildTests : IClassFixture<
                     DROP TABLE flow_manifest_versions, flow_step_parks;
                     ALTER TABLE flow_runs DROP COLUMN manifest_hash, DROP COLUMN flow_version;
                     ALTER TABLE flow_servers DROP COLUMN honours_pins;
+                    ALTER TABLE flow_step_dispatches DROP COLUMN dispatch_token;
                     """);
             }
             else
@@ -179,6 +180,7 @@ public sealed class PostgreSqlMigratorConcurrentIndexBuildTests : IClassFixture<
             DROP TABLE flow_manifest_versions, flow_step_parks;
             ALTER TABLE flow_runs DROP COLUMN manifest_hash, DROP COLUMN flow_version;
             ALTER TABLE flow_servers DROP COLUMN honours_pins;
+            ALTER TABLE flow_step_dispatches DROP COLUMN dispatch_token;
             """);
         await InsertRunAsOf21Async(holder, oldRun);
         await using var open = await holder.BeginTransactionAsync();
@@ -209,6 +211,54 @@ public sealed class PostgreSqlMigratorConcurrentIndexBuildTests : IClassFixture<
         var store = new PostgreSqlFlowRunStore(cs);
         Assert.Equal(new RunPin { RunExists = true }, await store.GetRunPinAsync(oldRun));
         await InsertRunAsOf21Async(holder, Guid.NewGuid());
+        await upgrade.BackgroundIndexBuild.WaitAsync(Budget);
+    }
+
+    [Fact]
+    public async Task Upgrade_from_2_1_that_waits_for_the_dispatch_ledger_does_not_keep_the_runs_locked()
+    {
+        // Arrange — the schema of 2.1, and a transaction that has written to the ledger and stays open.
+        var cs = await CreateDatabaseAsync();
+        using (var initial = new PostgreSqlFlowOrchestratorMigrator(cs, new CapturingLogger()))
+        {
+            await initial.StartAsync(CancellationToken.None);
+            await initial.BackgroundIndexBuild;
+        }
+
+        await using var holder = new NpgsqlConnection(cs);
+        await holder.OpenAsync();
+        await holder.ExecuteAsync(
+            """
+            ALTER TABLE flow_runs DROP COLUMN manifest_hash, DROP COLUMN flow_version;
+            ALTER TABLE flow_servers DROP COLUMN honours_pins;
+            ALTER TABLE flow_step_dispatches DROP COLUMN dispatch_token;
+            """);
+        await using var open = await holder.BeginTransactionAsync();
+        await holder.ExecuteAsync("INSERT INTO flow_step_dispatches (run_id, step_key) VALUES (@id, 'held')", new { id = Guid.NewGuid() }, open);
+        var log = new CapturingLogger();
+        using var upgrade = new PostgreSqlFlowOrchestratorMigrator(cs, log);
+
+        // Act — a host of 2.1 starts runs, and does not wait longer than half a second for the table, until the new host has tried twice.
+        var start = upgrade.StartAsync(CancellationToken.None);
+        await using var writer = new NpgsqlConnection(cs);
+        await writer.OpenAsync();
+        await writer.ExecuteAsync("SET lock_timeout = '500ms'");
+        var refused = 0;
+        while (log.Entries.Count(e => e.EventId == 7221) < 2 && !start.IsCompleted)
+        {
+            var failure = await OutcomeWithinBudgetAsync(InsertRunAsOf21Async(writer, Guid.NewGuid()));
+            refused += failure is null ? 0 : 1;
+            await Task.Delay(50);
+        }
+
+        var waited = !start.IsCompleted;
+        await open.CommitAsync();
+        var startFailure = await OutcomeWithinBudgetAsync(start);
+
+        // Assert
+        Assert.True(waited, "The migration did not have to wait, so the test proved nothing.");
+        Assert.Equal(0, refused);
+        Assert.True(startFailure is null, startFailure);
         await upgrade.BackgroundIndexBuild.WaitAsync(Budget);
     }
 

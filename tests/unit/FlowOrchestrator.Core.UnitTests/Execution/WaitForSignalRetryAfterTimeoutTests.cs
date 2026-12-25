@@ -33,20 +33,6 @@ public sealed class WaitForSignalRetryAfterTimeoutTests
         public override DateTimeOffset GetUtcNow() => Now;
     }
 
-    private sealed class TypedSignalStep(IStepInstance inner, WaitForSignalInput inputs) : IStepInstance<WaitForSignalInput>
-    {
-        public Guid RunId { get => inner.RunId; set => inner.RunId = value; }
-        public string? PrincipalId { get => inner.PrincipalId; set => inner.PrincipalId = value; }
-        public object? TriggerData { get => inner.TriggerData; set => inner.TriggerData = value; }
-        public IReadOnlyDictionary<string, string>? TriggerHeaders { get => inner.TriggerHeaders; set => inner.TriggerHeaders = value; }
-        public string? JobId { get => inner.JobId; set => inner.JobId = value; }
-        public DateTimeOffset ScheduledTime { get => inner.ScheduledTime; set => inner.ScheduledTime = value; }
-        public string Type { get => inner.Type; set => inner.Type = value; }
-        public string Key => inner.Key;
-        public WaitForSignalInput Inputs { get; set; } = inputs;
-        public int Index { get => inner.Index; set => inner.Index = value; }
-    }
-
     [Fact]
     public async Task RetryStepAsync_OnWaitForSignalThatTimedOut_ReArmsTheWaitInsteadOfFailingImmediately()
     {

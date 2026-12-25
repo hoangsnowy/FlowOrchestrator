@@ -63,7 +63,7 @@ public sealed class EngineNotifierIsolationTests
     public async Task TriggerAsync_when_notifier_throws_run_still_completes_via_dispatcher()
     {
         // Arrange — every PublishAsync throws. Engine must continue and dispatch the entry step.
-        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .ReturnsForAnyArgs(Task.FromResult(true));
 
         var notifier = Substitute.For<IFlowEventNotifier>();
@@ -85,7 +85,7 @@ public sealed class EngineNotifierIsolationTests
     public async Task TriggerAsync_invokes_notifier_with_RunStartedEvent()
     {
         // Arrange
-        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .ReturnsForAnyArgs(Task.FromResult(true));
 
         var notifier = Substitute.For<IFlowEventNotifier>();
@@ -115,7 +115,7 @@ public sealed class EngineNotifierIsolationTests
         // filter is `when (ex is not null)` — a CodeQL-quiet tautology that preserves the original
         // semantics. This test will fail again if anyone re-tightens the filter without revisiting
         // the XML doc.
-        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .ReturnsForAnyArgs(Task.FromResult(true));
 
         var notifier = Substitute.For<IFlowEventNotifier>();
@@ -139,7 +139,7 @@ public sealed class EngineNotifierIsolationTests
         // Arrange — same root issue as the TaskCanceledException test above but for the bare OCE
         // type. A notifier implementation that maps a downstream cancellation (Channel writer closed,
         // backplane circuit-breaker) to OCE must still NOT abort the engine.
-        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .ReturnsForAnyArgs(Task.FromResult(true));
 
         var notifier = Substitute.For<IFlowEventNotifier>();
@@ -164,7 +164,7 @@ public sealed class EngineNotifierIsolationTests
         // under the broken pre-fix filter this case worked (ODE is not OCE), but the test pins
         // the broader "telemetry must NEVER abort a flow" contract so any future weakening across
         // exception families regresses loudly.
-        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .ReturnsForAnyArgs(Task.FromResult(true));
 
         var notifier = Substitute.For<IFlowEventNotifier>();

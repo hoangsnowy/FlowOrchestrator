@@ -93,6 +93,7 @@ public sealed class SqlMigratorConcurrentStartTests : IClassFixture<SqlServerFix
                     DROP TABLE FlowManifestVersions, FlowStepParks;
                     ALTER TABLE FlowRuns DROP COLUMN ManifestHash, FlowVersion;
                     ALTER TABLE FlowServers DROP COLUMN HonoursPins;
+                    ALTER TABLE FlowStepDispatches DROP COLUMN DispatchToken;
                     """);
             }
             else
@@ -155,6 +156,7 @@ public sealed class SqlMigratorConcurrentStartTests : IClassFixture<SqlServerFix
             DROP TABLE FlowManifestVersions, FlowStepParks;
             ALTER TABLE FlowRuns DROP COLUMN ManifestHash, FlowVersion;
             ALTER TABLE FlowServers DROP COLUMN HonoursPins;
+            ALTER TABLE FlowStepDispatches DROP COLUMN DispatchToken;
             """);
         await InsertRunAsOf21Async(holder, oldRun);
         await using var open = holder.BeginTransaction();

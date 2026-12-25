@@ -39,7 +39,7 @@ public sealed class EngineSpanCoverageTests
 
     public EngineSpanCoverageTests()
     {
-        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .ReturnsForAnyArgs(Task.FromResult(true));
     }
 

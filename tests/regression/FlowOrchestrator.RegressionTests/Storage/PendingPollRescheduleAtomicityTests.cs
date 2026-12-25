@@ -5,7 +5,7 @@ namespace FlowOrchestrator.InMemory.Tests.Storage;
 /// <summary>
 /// Regression for the polling-reschedule race shared by every multi-replica runtime
 /// (Hangfire, ServiceBus, InMemory). When a step returns <c>Pending</c>, the engine calls
-/// <see cref="InMemoryFlowRunStore.ReleaseDispatchAsync"/> and then re-dispatches the same
+/// <see cref="InMemoryFlowRunStore.ReleaseDispatchAsync(Guid, string, CancellationToken)"/> and then re-dispatches the same
 /// step via <c>IStepDispatcher.ScheduleStepAsync</c>. If two replicas race to do this
 /// release-then-rerecord cycle, the dispatch ledger must allow a single re-dispatch winner
 /// per cycle — never zero (nothing to fire) or many (duplicate scheduled messages).

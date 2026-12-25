@@ -281,6 +281,216 @@ public abstract class RunTransitionStoreContract
         Assert.Contains("b", await stores.Run.GetDispatchedStepKeysAsync(runId));
     }
 
+    [Theory]
+    [InlineData("retried", false)]
+    [InlineData("retried", true)]
+    [InlineData("dispatched again", false)]
+    [InlineData("dispatched again", true)]
+    [InlineData("put back without a token", false)]
+    [InlineData("put back without a token", true)]
+    public async Task WhatIsSaidLateAboutADispatch_DoesNotTouchTheRecordOfTheNextOne(string meanwhile, bool isRelease)
+    {
+        // Arrange - the first worker has sent the step, or failed to, and is held up before it says so
+        var stores = CreateStores();
+        var runId = Guid.NewGuid();
+        var (first, second) = (Guid.NewGuid(), Guid.NewGuid());
+        await stores.Run.StartRunAsync(Guid.NewGuid(), "Transitions", runId, "manual", null, null);
+        Assert.True(await stores.Run.TryRecordDispatchAsync(runId, "a", first, default));
+        switch (meanwhile)
+        {
+            case "retried":
+                Assert.True(await stores.Runtime.TryClaimStepAsync(runId, "a"));
+                await stores.Run.RecordStepStartAsync(runId, "a", "Work", null, null);
+                await stores.Run.RecordStepCompleteAsync(runId, "a", "Failed", null, "boom");
+                Assert.Equal(StepRetryReset.ResetAndRecorded, await stores.Run.TryRetryStepAsync(new StepRetry(runId, "a") { DispatchToken = second }));
+                break;
+            default:
+                await stores.Run.ReleaseDispatchAsync(runId, "a");
+                Assert.True(meanwhile == "dispatched again"
+                    ? await stores.Run.TryRecordDispatchAsync(runId, "a", second, default)
+                    : await stores.Run.TryRecordDispatchAsync(runId, "a"));
+                break;
+        }
+
+        // Act
+        await (isRelease ? stores.Run.ReleaseDispatchAsync(runId, "a", first, default) : stores.Run.AnnotateDispatchAsync(runId, "a", first, "job-1", default));
+
+        // Assert - the sweep still finds the step, and what the next one says counts
+        var unsent = await UnsentAsync(stores, runId);
+        Assert.NotNull(unsent);
+        Assert.NotEqual(first, unsent.DispatchToken);
+        Assert.Equal(meanwhile != "put back without a token", unsent.DispatchToken == second);
+        await stores.Run.AnnotateDispatchAsync(runId, "a", unsent.DispatchToken, "job-2", default);
+        Assert.Null(await UnsentAsync(stores, runId));
+        Assert.True(await stores.Run.IsStepDispatchedAsync(runId, "a"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARowTheSweepHasLeased_IsStillTheOneOfItsFirstSender(bool isSentByTheSweep)
+    {
+        // Arrange - the queue takes minutes over the step, and the sweep takes the row
+        var stores = CreateStores();
+        var runId = await StartWithFailedStepAsync(stores);
+        var token = Guid.NewGuid();
+        Assert.True(await stores.Run.TryRecordDispatchAsync(runId, "b", token, default));
+        var leased = await UnsentAsync(stores, runId);
+        if (isSentByTheSweep)
+        {
+            await stores.Run.AnnotateDispatchAsync(runId, "b", leased!.DispatchToken, "job of the sweep", default);
+        }
+
+        // Act - the queue refuses it after all, or takes it
+        await stores.Run.ReleaseDispatchAsync(runId, "b", token, default);
+        var isKept = await stores.Run.IsStepDispatchedAsync(runId, "b");
+        _ = await stores.Run.TryRecordDispatchAsync(runId, "b", token, default);
+        await stores.Run.AnnotateDispatchAsync(runId, "b", token, "job", default);
+
+        // Assert
+        Assert.Equal(token, leased?.DispatchToken);
+        Assert.Equal(isSentByTheSweep, isKept);
+        Assert.Null(await UnsentAsync(stores, runId));
+    }
+
+    [Fact]
+    public async Task ARowWithoutAToken_IsGivenOneByTheLease_AndKeepsIt()
+    {
+        // Arrange - as a host of 2.1 records it
+        var stores = CreateStores();
+        var runId = await StartWithFailedStepAsync(stores);
+        Assert.True(await stores.Run.TryRecordDispatchAsync(runId, "b"));
+
+        // Act
+        var first = await UnsentAsync(stores, runId);
+        var second = await UnsentAsync(stores, runId);
+
+        // Assert
+        Assert.NotNull(first);
+        Assert.NotEqual(Guid.Empty, first.DispatchToken);
+        Assert.Equal(first, second);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARenewedRecord_IsThatOfTheNextDispatch_AndNotSentYet(bool isThere)
+    {
+        // Arrange - a waits for its next check
+        var stores = CreateStores();
+        var runId = await StartWithFailedStepAsync(stores);
+        var (first, second) = (Guid.NewGuid(), Guid.NewGuid());
+        if (isThere)
+        {
+            Assert.True(await stores.Run.TryRecordDispatchAsync(runId, "b", first, default));
+            await stores.Run.AnnotateDispatchAsync(runId, "b", first, "job of this check", default);
+        }
+
+        // Act
+        var renewed = await stores.Run.RenewDispatchAsync(runId, "b", second, default);
+        await stores.Run.AnnotateDispatchAsync(runId, "b", first, "late", default);
+        var unsent = await UnsentAsync(stores, runId);
+        await stores.Run.AnnotateDispatchAsync(runId, "b", second, "job of the next check", default);
+
+        // Assert
+        Assert.True(renewed);
+        Assert.Equal(second, unsent?.DispatchToken);
+        Assert.Null(await UnsentAsync(stores, runId));
+        Assert.Contains("b", await stores.Run.GetDispatchedStepKeysAsync(runId));
+    }
+
+    [Fact]
+    public async Task ARecordThatIsRenewed_IsThereAtEveryMoment()
+    {
+        // Arrange - workers that would send the step if they found no record of it
+        var stores = CreateStores();
+        var runId = await StartWithFailedStepAsync(stores);
+        Assert.True(await stores.Run.TryRecordDispatchAsync(runId, "b", Guid.NewGuid(), default));
+        using var isOver = new CancellationTokenSource();
+        var others = Enumerable.Range(0, 3).Select(_ => Task.Run(async () =>
+        {
+            var (tries, gaps) = (0, 0);
+            while (!isOver.IsCancellationRequested || tries == 0)
+            {
+                tries++;
+                gaps += await stores.Run.TryRecordDispatchAsync(runId, "b", Guid.NewGuid(), default) ? 1 : 0;
+            }
+
+            return gaps;
+        })).ToArray();
+
+        // Act
+        var renewed = 0;
+        for (var i = 0; i < Repetitions; i++)
+        {
+            renewed += await stores.Run.RenewDispatchAsync(runId, "b", Guid.NewGuid(), default) ? 1 : 0;
+        }
+
+        await isOver.CancelAsync();
+        var gaps = await Task.WhenAll(others);
+
+        // Assert
+        Assert.Equal(Repetitions, renewed);
+        Assert.All(gaps, count => Assert.Equal(0, count));
+    }
+
+    [Fact]
+    public async Task ARenewal_WhereThereIsNoRecordYet_AndAFirstDispatchAtOnce_LeaveTheRecordOfTheRenewal()
+    {
+        // Arrange
+        var stores = CreateStores();
+        var runId = await StartWithFailedStepAsync(stores);
+        for (var i = 0; i < Repetitions; i++)
+        {
+            var key = $"s{i}";
+            var token = Guid.NewGuid();
+
+            // Act - either order is right, and neither may fail
+            var others = Enumerable.Range(0, 3).Select(_ => Task.Run(() => stores.Run.TryRecordDispatchAsync(runId, key, Guid.NewGuid(), default))).ToList();
+            var renewal = Task.Run(() => stores.Run.RenewDispatchAsync(runId, key, token, default));
+            var first = await Task.WhenAll(others);
+
+            // Assert
+            Assert.True(await renewal);
+            Assert.True(first.Count(won => won) <= 1);
+            await stores.Run.ReleaseDispatchAsync(runId, key, token, default);
+            Assert.False(await stores.Run.IsStepDispatchedAsync(runId, key));
+        }
+    }
+
+    /// <summary>The run's row that the sweep finds, and leases.</summary>
+    private static async Task<UnsentDispatch?> UnsentAsync(FrontierStores stores, Guid runId)
+        => (await stores.Run.LeaseUnsentDispatchesAsync(TimeSpan.Zero, 10_000, TestContext.Current.CancellationToken)).SingleOrDefault(row => row.RunId == runId);
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WhatIsSaidAboutADispatch_CountsForItsOwnRecord_AndWithoutATokenForAny(bool hasToken)
+    {
+        // Arrange
+        var stores = CreateStores();
+        var runId = await StartWithFailedStepAsync(stores);
+        var token = Guid.NewGuid();
+        Assert.True(await stores.Run.TryRecordDispatchAsync(runId, "b", token, default));
+        Assert.False(await stores.Run.TryRecordDispatchAsync(runId, "b", Guid.NewGuid(), default));
+
+        // Act
+        await (hasToken ? stores.Run.ReleaseDispatchAsync(runId, "b", token, default) : stores.Run.ReleaseDispatchAsync(runId, "b"));
+        var isReleased = await stores.Run.TryRecordDispatchAsync(runId, "b", token, default);
+        await (hasToken ? stores.Run.AnnotateDispatchAsync(runId, "b", token, "job", default) : stores.Run.AnnotateDispatchAsync(runId, "b", "job"));
+        var unsent = await UnsentAsync(stores, runId);
+        var isKept = await stores.Run.IsStepDispatchedAsync(runId, "b");
+        await stores.Run.ReleaseDispatchAsync(runId, "b");
+
+        // Assert
+        Assert.True(isReleased);
+        Assert.Null(unsent);
+        Assert.True(isKept);
+        Assert.False(await stores.Run.IsStepDispatchedAsync(runId, "b"));
+        Assert.DoesNotContain("b", await stores.Run.GetDispatchedStepKeysAsync(runId));
+        Assert.True(await stores.Run.TryRecordDispatchAsync(runId, "b", Guid.NewGuid(), default));
+    }
+
     [Fact]
     public async Task Skip_WritesTheRowTheAttemptAndTheClaim_Once()
     {

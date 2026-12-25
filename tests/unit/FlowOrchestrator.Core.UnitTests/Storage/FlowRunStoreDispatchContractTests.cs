@@ -4,8 +4,8 @@ namespace FlowOrchestrator.Core.Tests.Storage;
 
 /// <summary>
 /// Tests for the dispatch-ledger contract of <see cref="InMemoryFlowRunStore"/>:
-/// <see cref="FlowOrchestrator.Core.Storage.IFlowRunStore.TryRecordDispatchAsync"/>,
-/// <see cref="FlowOrchestrator.Core.Storage.IFlowRunStore.ReleaseDispatchAsync"/>, and
+/// <see cref="FlowOrchestrator.Core.Storage.IFlowRunStore.TryRecordDispatchAsync(Guid, string, CancellationToken)"/>,
+/// <see cref="FlowOrchestrator.Core.Storage.IFlowRunStore.ReleaseDispatchAsync(Guid, string, CancellationToken)"/>, and
 /// <see cref="FlowOrchestrator.Core.Storage.IFlowRunStore.GetDispatchedStepKeysAsync"/>.
 /// </summary>
 public sealed class FlowRunStoreDispatchContractTests

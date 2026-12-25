@@ -150,6 +150,7 @@ CREATE TABLE FlowStepParks (
 CREATE INDEX IX_FlowStepParks_NextAttemptAt ON FlowStepParks (NextAttemptAt);
 ALTER TABLE FlowRuns ADD ManifestHash CHAR(64) COLLATE Latin1_General_BIN2 NULL, FlowVersion NVARCHAR(64) NULL;
 ALTER TABLE FlowServers ADD HonoursPins BIT NULL;
+ALTER TABLE FlowStepDispatches ADD DispatchToken UNIQUEIDENTIFIER NULL;   -- not for pinning, but 2.2 needs it
 ```
 
 ```sql
@@ -164,4 +165,5 @@ CREATE TABLE flow_step_parks (
 CREATE INDEX ix_flow_step_parks_next_attempt_at ON flow_step_parks (next_attempt_at);
 ALTER TABLE flow_runs ADD COLUMN manifest_hash VARCHAR(64), ADD COLUMN flow_version VARCHAR(64);
 ALTER TABLE flow_servers ADD COLUMN honours_pins BOOLEAN;
+ALTER TABLE flow_step_dispatches ADD COLUMN dispatch_token UUID;   -- not for pinning, but 2.2 needs it
 ```

@@ -215,7 +215,7 @@ internal sealed partial class FlowOrchestratorEngine
 
             if (next is { Count: > 0 })
             {
-                if (PassLimitReached(flow, pass))
+                if (PassLimit.IsReached(flow, pass))
                 {
                     // Safety net against a cascade that does not converge. Leave the run open rather than
                     // close it under unfinished work; recovery re-evaluates the whole graph.
@@ -267,7 +267,7 @@ internal sealed partial class FlowOrchestratorEngine
             var gate = _graphPlanner.Evaluate(flow, statuses);
             if (gate.BlockedStepKeys.Count > 0 || (termination is null && gate.ReadyStepKeys.Count > 0))
             {
-                if (PassLimitReached(flow, pass))
+                if (PassLimit.IsReached(flow, pass))
                 {
                     EngineLog.ContinuationPassLimitReached(_logger, runId, pass);
                     return;
@@ -665,38 +665,6 @@ internal sealed partial class FlowOrchestratorEngine
 
         var statuses = await _runtimeStore.GetStepStatusesAsync(runId).ConfigureAwait(false);
         return _graphPlanner.Evaluate(flow, statuses);
-    }
-
-    /// <summary>
-    /// Returns <see langword="true"/> once <paramref name="pass"/> exceeds the number of passes a
-    /// converging continuation could need: one per step in the manifest, across every scope, plus slack.
-    /// </summary>
-    /// <param name="flow">The flow being executed.</param>
-    /// <param name="pass">The 1-based number of the pass that just finished.</param>
-    /// <remarks>
-    /// Every extra pass is caused by a status row the previous one wrote, so a converging cascade needs
-    /// at most one pass per dependency level. The deep count walks nested scopes and is only taken once
-    /// the cheap top-level bound is exceeded, so the common completion never pays for it.
-    /// </remarks>
-    private static bool PassLimitReached(IFlowDefinition flow, int pass)
-    {
-        const int slack = 4;
-        return pass > flow.Manifest.Steps.Count + slack && pass > CountStepsDeep(flow.Manifest.Steps) + slack;
-
-        static int CountStepsDeep(StepCollection steps)
-        {
-            var count = 0;
-            foreach (var metadata in steps.Values)
-            {
-                count++;
-                if (metadata is IScopedStep scoped)
-                {
-                    count += CountStepsDeep(scoped.Steps);
-                }
-            }
-
-            return count;
-        }
     }
 
     /// <summary>

@@ -549,7 +549,7 @@ public sealed partial class FlowOrchestratorSqlMigrator : IHostedService, IDispo
     [LoggerMessage(EventId = 7222, Level = LogLevel.Information, Message = "Another host is creating the schema at the same time ({Reason}). Trying again.")]
     private partial void LogMigrationConflict(string reason);
 
-    [LoggerMessage(EventId = 7221, Level = LogLevel.Information, Message = "Adding the columns for pinned runs has to wait for a transaction that is using FlowRuns or FlowServers: {Reason} Trying again.")]
+    [LoggerMessage(EventId = 7221, Level = LogLevel.Information, Message = "Adding the columns of 2.2 has to wait for a transaction that is using FlowRuns, FlowServers or FlowStepDispatches: {Reason} Trying again.")]
     private partial void LogPinColumnsWaiting(string reason);
 
     [LoggerMessage(EventId = 7216, Level = LogLevel.Information, Message = "Building the open-step index IX_FlowSteps_RunId_Open online in the background ({Rows} steps); the completion gate's open-row check reads each run's rows until it exists.")]
@@ -938,7 +938,7 @@ public sealed partial class FlowOrchestratorSqlMigrator : IHostedService, IDispo
     /// The columns 2.2 adds to tables of earlier versions. Not part of <see cref="MigrationSql"/>: adding a column needs the whole table for a moment,
     /// and while that request waits for a transaction that is open on <c>FlowRuns</c>, every other statement on the table waits behind it.
     /// <see cref="AddPinColumnsAsync"/> gives up after a short wait and tries again. <c>ManifestHash</c> is NULL for a run that follows the latest
-    /// manifest; without a default, no row is rewritten.
+    /// manifest, and <c>DispatchToken</c> for a dispatch that a host of 2.1 recorded; without a default, no row is rewritten.
     /// </summary>
     internal const string PinColumnsSql = """
         SET LOCK_TIMEOUT 2000;
@@ -948,6 +948,8 @@ public sealed partial class FlowOrchestratorSqlMigrator : IHostedService, IDispo
             ALTER TABLE [FlowRuns] ADD [FlowVersion] NVARCHAR(64) NULL;
         IF COL_LENGTH(N'FlowServers', N'HonoursPins') IS NULL
             ALTER TABLE [FlowServers] ADD [HonoursPins] BIT NULL;
+        IF COL_LENGTH(N'FlowStepDispatches', N'DispatchToken') IS NULL
+            ALTER TABLE [FlowStepDispatches] ADD [DispatchToken] UNIQUEIDENTIFIER NULL;
         """;
 
     /// <summary>SQL Server's "lock request time out period exceeded" error number.</summary>

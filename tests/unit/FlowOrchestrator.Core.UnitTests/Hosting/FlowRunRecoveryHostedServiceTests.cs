@@ -98,7 +98,7 @@ public class FlowRunRecoveryHostedServiceTests
             .Returns(Task.FromResult(EmptyStatuses()));
         _runStore.GetDispatchedStepKeysAsync(runId)
             .Returns(Task.FromResult(EmptyDispatched()));
-        _runStore.TryRecordDispatchAsync(runId, "step1", Arg.Any<CancellationToken>())
+        _runStore.TryRecordDispatchAsync(runId, "step1", Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(true));
 
         // Act
@@ -129,7 +129,7 @@ public class FlowRunRecoveryHostedServiceTests
             .Returns(Task.FromResult(EmptyStatuses()));
         _runStore.GetDispatchedStepKeysAsync(runId)
             .Returns(Task.FromResult(EmptyDispatched()));
-        _runStore.TryRecordDispatchAsync(runId, "step1", Arg.Any<CancellationToken>())
+        _runStore.TryRecordDispatchAsync(runId, "step1", Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .Returns(_ =>
             {
                 shutdown.Cancel();
@@ -148,8 +148,9 @@ public class FlowRunRecoveryHostedServiceTests
             Arg.Is<IStepInstance>(s => s!.Key == "step1"),
             Arg.Is<CancellationToken>(t => !t.CanBeCanceled));
         await _runStore.Received(1).AnnotateDispatchAsync(
-            runId, "step1", "job-1", Arg.Is<CancellationToken>(t => !t.CanBeCanceled));
-        await _runStore.DidNotReceiveWithAnyArgs().ReleaseDispatchAsync(default, default!, default);
+            runId, "step1", Arg.Is<Guid>(token => token != Guid.Empty), "job-1", Arg.Is<CancellationToken>(t => !t.CanBeCanceled));
+        await _runStore.DidNotReceiveWithAnyArgs().ReleaseDispatchAsync(default, default!, default(Guid), default);
+        await _runStore.DidNotReceiveWithAnyArgs().ReleaseDispatchAsync(default, default!, default(CancellationToken));
     }
 
     [Fact]
@@ -192,7 +193,7 @@ public class FlowRunRecoveryHostedServiceTests
             .Returns(Task.FromResult(EmptyStatuses()));
         _runStore.GetDispatchedStepKeysAsync(runId)
             .Returns(Task.FromResult(EmptyDispatched()));
-        _runStore.TryRecordDispatchAsync(runId, "step1", Arg.Any<CancellationToken>())
+        _runStore.TryRecordDispatchAsync(runId, "step1", Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(false));
 
         // Act
@@ -219,7 +220,7 @@ public class FlowRunRecoveryHostedServiceTests
             .Returns(Task.FromResult(EmptyStatuses()));
         _runStore.GetDispatchedStepKeysAsync(runId)
             .Returns(Task.FromResult(EmptyDispatched()));
-        _runStore.TryRecordDispatchAsync(runId, "step1", Arg.Any<CancellationToken>())
+        _runStore.TryRecordDispatchAsync(runId, "step1", Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(true));
         _dispatcher.EnqueueStepAsync(Arg.Any<IExecutionContext>(), Arg.Any<IFlowDefinition>(), Arg.Any<IStepInstance>(), Arg.Any<CancellationToken>())
             .Returns<ValueTask<string?>>(_ => throw new InvalidOperationException("broker down"));
@@ -229,8 +230,8 @@ public class FlowRunRecoveryHostedServiceTests
 
         // Assert
         Assert.Null(ex);
-        await _runStore.Received(1).ReleaseDispatchAsync(runId, "step1", CancellationToken.None);
-        await _runStore.DidNotReceive().AnnotateDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        await _runStore.Received(1).ReleaseDispatchAsync(runId, "step1", Arg.Is<Guid>(token => token != Guid.Empty), CancellationToken.None);
+        await _runStore.DidNotReceiveWithAnyArgs().AnnotateDispatchAsync(default, default!, default(Guid), default!, default);
     }
 
     [Fact]
@@ -321,7 +322,7 @@ public class FlowRunRecoveryHostedServiceTests
             .Returns(Task.FromResult(EmptyDispatched()));
         _runStore.TryCompleteRunningStepAsync(runId, "loop", Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<string?>())
             .Returns(Task.FromResult(true));
-        _runStore.TryRecordDispatchAsync(runId, "after", Arg.Any<CancellationToken>())
+        _runStore.TryRecordDispatchAsync(runId, "after", Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(true));
 
         // Act

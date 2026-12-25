@@ -1,10 +1,13 @@
 using Dapper;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Configuration;
+using FlowOrchestrator.Core.Execution;
 using FlowOrchestrator.Core.Storage;
 using FlowOrchestrator.Testing.Shared;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging.Abstractions;
+using NSubstitute;
+using ExecutionContext = FlowOrchestrator.Core.Execution.ExecutionContext;
 
 namespace FlowOrchestrator.SqlServer.Tests;
 
@@ -90,7 +93,7 @@ public sealed class SqlRunTransitionStoreContractTests(SqlServerFixture fixture)
         {
             DecidedOn = new Dictionary<string, StepStatus> { ["a"] = StepStatus.Failed }
         }));
-        await UntilSomebodyWaitsForAsync(other, transaction);
+        await UntilWaitingAsync(other, transaction, 1);
         Assert.True(await store.TryClaimStepAsync(runId, "k"));
         await store.RecordStepStartAsync(runId, "k", "Work", null, null);
         await transaction.CommitAsync(TestContext.Current.CancellationToken);
@@ -98,6 +101,91 @@ public sealed class SqlRunTransitionStoreContractTests(SqlServerFixture fixture)
         // Assert
         Assert.False(await complete);
         Assert.Equal("Running", await store.GetRunStatusAsync(runId));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheCallsThatRecordAnEnd_AreRepeated_WhenSqlServerBreaksThemOff(bool hasSearchIndex)
+    {
+        // Arrange - each of them locks the step and then its attempt
+        const string output = """{"found":"okapi"}""";
+        var index = hasSearchIndex ? new SqlServerRunSearchTokenIndex(fixture.ConnectionString, new RunSearchIndexOptions { Enabled = true }) : null;
+        var store = new SqlFlowRunStore(fixture.ConnectionString, index);
+
+        // Act
+        var ends = await Task.WhenAll(
+            BreakOffAsync(store, (lease, _) => store.TryCompleteRunningStepAsync(lease.RunId, lease.StepKey, "Succeeded", output, null)),
+            BreakOffAsync(store, (lease, _) => store.TryRecordLeasedStepCompleteAsync(lease, "Succeeded", output, null)),
+            BreakOffAsync(store, async (lease, _) =>
+            {
+                await store.RecordStepCompleteAsync(lease.RunId, lease.StepKey, "Succeeded", output, null);
+                return true;
+            }));
+
+        // Assert - an end that is not recorded has the handler run again, or nobody go on from it
+        await using var connection = new SqlConnection(fixture.ConnectionString);
+        foreach (var (runId, isRecorded) in ends)
+        {
+            Assert.True(isRecorded);
+            Assert.Equal(StepStatus.Succeeded, (await store.GetStepStatusesAsync(runId))["k"]);
+            var indexed = await connection.QueryAsync<string>("SELECT Token FROM FlowRunSearchTokens WHERE RunId = @runId", new { runId });
+            Assert.Equal(hasSearchIndex, indexed.Contains("okapi"));
+        }
+    }
+
+    [Fact]
+    public async Task TheCallThatEndsALoop_SaysSo_WhenItIsBrokenOffAfterTheCommit()
+    {
+        // Arrange - the call has ended the loop, and reads the run for the search index. The read waits between two sessions that deadlock, and that matter more.
+        var store = new SqlFlowRunStore(fixture.ConnectionString, new SqlServerRunSearchTokenIndex(fixture.ConnectionString, new RunSearchIndexOptions { Enabled = true }));
+        var runId = await StartWithFailedStepAsync(store);
+        await store.RecordStepStartAsync(runId, "each", "ForEach", null, null);
+        await using var before = await OpenSessionThatMattersMoreAsync(priority: 10);
+        await using var behind = await OpenSessionThatMattersMoreAsync();
+        await using var first = await before.BeginTransactionAsync(TestContext.Current.CancellationToken);
+        await using var second = await behind.BeginTransactionAsync(TestContext.Current.CancellationToken);
+        await before.ExecuteAsync("UPDATE FlowRuns SET TriggerKey = 'x' WHERE Id = @runId", new { runId }, first);
+        await behind.ExecuteAsync("UPDATE FlowSteps SET JobId = 'x' WHERE RunId = @runId AND StepKey = 'a'", new { runId }, second);
+
+        // Act
+        var end = Task.Run(() => store.TryCompleteRunningStepAsync(runId, "each", "Succeeded", """{"found":"okapi"}""", null));
+        await UntilWaitingAsync(before, first, 1);
+        var queued = Task.Run(() => behind.ExecuteAsync("UPDATE FlowRuns SET TriggerKey = 'y' WHERE Id = @runId", new { runId }, second));
+        await UntilWaitingAsync(before, first, 2);
+        await before.ExecuteAsync("UPDATE FlowSteps SET JobId = 'y' WHERE RunId = @runId AND StepKey = 'a'", new { runId }, first);
+        await first.CommitAsync(TestContext.Current.CancellationToken);
+
+        // Assert - SQL Server ends the read, and the session behind it as well. Repeated as a whole, the call would find the loop over, and nobody would go on from it.
+        Assert.True(await end);
+        Assert.Equal(1205, (await Assert.ThrowsAsync<SqlException>(() => queued)).Number);
+        await using var connection = new SqlConnection(fixture.ConnectionString);
+        Assert.DoesNotContain("okapi", await connection.QueryAsync<string>("SELECT Token FROM FlowRunSearchTokens WHERE RunId = @runId", new { runId }));
+    }
+
+    [Fact]
+    public async Task AnOutput_IsSaved_WhenSqlServerBreaksTheCallOff()
+    {
+        // Arrange - the call replaces an output that another session has read, and is about to replace as well
+        var store = new SqlFlowRunStore(fixture.ConnectionString);
+        var outputs = new SqlOutputsRepository(fixture.ConnectionString);
+        var flow = Substitute.For<IFlowDefinition>();
+        ValueTask SaveAsync(Guid runId, string output)
+            => outputs.SaveStepOutputAsync(new ExecutionContext { RunId = runId }, flow, new StepInstance("k", "Work"), new StepResult { Key = "k", Result = output });
+
+        // Act
+        var (runId, _) = await BreakOffAsync(
+            store,
+            async (lease, isFirst) =>
+            {
+                await SaveAsync(lease.RunId, isFirst ? "before" : "after");
+                return true;
+            },
+            "SELECT ValueJson FROM FlowOutputs WITH (HOLDLOCK) WHERE RunId = @RunId AND [Key] = 'k'",
+            "UPDATE FlowOutputs SET ValueJson = '1' WHERE RunId = @RunId AND [Key] = 'k'");
+
+        // Assert - otherwise a step whose handler has succeeded is recorded as failed
+        Assert.Equal("after", ((System.Text.Json.JsonElement)(await outputs.GetStepOutputAsync(runId, "k"))!).GetString());
     }
 
     [Fact]
@@ -131,12 +219,60 @@ public sealed class SqlRunTransitionStoreContractTests(SqlServerFixture fixture)
         return runId;
     }
 
-    /// <summary>Returns once another session is blocked by <paramref name="holder"/>.</summary>
-    private async Task UntilSomebodyWaitsForAsync(SqlConnection holder, System.Data.Common.DbTransaction transaction)
+    /// <summary>
+    /// Makes <paramref name="call"/> the victim of a deadlock with a session that matters more: that has what <paramref name="first"/> locks, and wants what the call
+    /// has locked before it waits.
+    /// </summary>
+    /// <param name="store">The store.</param>
+    /// <param name="call">Gets the lease of a running step k, and whether this is before the other session comes in.</param>
+    /// <param name="first">The first statement of the other session; by default it changes the attempt of k.</param>
+    /// <param name="second">Its second statement; by default it changes k.</param>
+    /// <returns>The run, and what the call has answered in the end.</returns>
+    private async Task<(Guid RunId, bool Answer)> BreakOffAsync(
+        SqlFlowRunStore store,
+        Func<StepLease, bool, Task<bool>> call,
+        string? first = null,
+        string second = "UPDATE FlowSteps SET JobId = 'x' WHERE RunId = @RunId AND StepKey = 'k'")
+    {
+        var runId = await StartWithFailedStepAsync(store);
+        var lease = (await store.TryAcquireStepLeaseAsync(runId, "k", "worker", TimeSpan.FromMinutes(5)))!;
+        await store.RecordStepStartAsync(runId, "k", "Work", null, null);
+        if (first is not null)
+        {
+            _ = await call(lease, true);
+        }
+
+        await using var other = await OpenSessionThatMattersMoreAsync();
+        await using var transaction = await other.BeginTransactionAsync(TestContext.Current.CancellationToken);
+        await other.ExecuteAsync(first ?? "UPDATE FlowStepAttempts SET JobId = 'x' WHERE RunId = @RunId AND StepKey = 'k'", new { RunId = runId }, transaction);
+        var victim = Task.Run(() => call(lease, false));
+        await UntilWaitingAsync(other, transaction, 1);
+        await other.ExecuteAsync(second, new { RunId = runId }, transaction);
+        await transaction.CommitAsync(TestContext.Current.CancellationToken);
+        return (runId, await victim);
+    }
+
+    /// <summary>Opens a session that SQL Server does not choose as the victim of a deadlock with one of the store.</summary>
+    /// <param name="priority">More than the 0 of the store's sessions, and at most 10.</param>
+    private async Task<SqlConnection> OpenSessionThatMattersMoreAsync(int priority = 5)
+    {
+        var connection = new SqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync(TestContext.Current.CancellationToken);
+        await connection.ExecuteAsync($"SET DEADLOCK_PRIORITY {priority}"); // by itself: with parameters it would only last as long as the statement
+        return connection;
+    }
+
+    /// <summary>Returns once <paramref name="count"/> sessions are blocked by <paramref name="holder"/>, or by one that is.</summary>
+    private async Task UntilWaitingAsync(SqlConnection holder, System.Data.Common.DbTransaction transaction, int count)
     {
         var session = await holder.ExecuteScalarAsync<int>("SELECT @@SPID", transaction: transaction);
         await using var observer = new SqlConnection(fixture.ConnectionString);
-        while (await observer.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM sys.dm_exec_requests WHERE blocking_session_id = @session", new { session }) == 0)
+        const string sql = """
+            SELECT COUNT(*) FROM sys.dm_exec_requests AS r
+            WHERE r.blocking_session_id = @session
+               OR r.blocking_session_id IN (SELECT session_id FROM sys.dm_exec_requests WHERE blocking_session_id = @session)
+            """;
+        while (await observer.ExecuteScalarAsync<int>(sql, new { session }) < count)
         {
             await Task.Delay(20, TestContext.Current.CancellationToken);
         }

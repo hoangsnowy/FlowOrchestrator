@@ -1,3 +1,6 @@
+- name: "Telling the dispatches of a step apart (2026-12-25)"
+  href: dispatch-ledger-2026-12-25.md
+
 - name: "Pinning runs to their manifest (2026-12-25)"
   href: manifest-pinning-2026-12-25.md
 

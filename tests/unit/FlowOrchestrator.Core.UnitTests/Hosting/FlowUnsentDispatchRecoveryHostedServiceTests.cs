@@ -50,7 +50,8 @@ public sealed class FlowUnsentDispatchRecoveryHostedServiceTests
     {
         // Arrange
         var runId = Guid.NewGuid();
-        Lease([new UnsentDispatch(runId, _flow.Id, "a")]);
+        var token = Guid.NewGuid();
+        Lease([new UnsentDispatch(runId, _flow.Id, "a") { DispatchToken = token }]);
         _outputs.GetTriggerDataAsync(runId).Returns(new ValueTask<object?>("payload"));
 
         // Act
@@ -63,8 +64,24 @@ public sealed class FlowUnsentDispatchRecoveryHostedServiceTests
             _flow,
             Arg.Is<IStepInstance>(s => s.Key == "a" && s.Type == "Work" && Equals(s.Inputs["x"], 1) && s.RunId == runId),
             CancellationToken.None);
-        await _store.Received(1).AnnotateDispatchAsync(runId, "a", "job-a", CancellationToken.None);
+        await _store.Received(1).AnnotateDispatchAsync(runId, "a", token, "job-a", CancellationToken.None);
         await _store.Received(1).LeaseUnsentDispatchesAsync(Timeout, UnsentDispatchRecoverer.BatchSize, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task A_row_from_a_store_without_tokens_is_annotated_without_one()
+    {
+        // Arrange — such a store may have the annotation with a token all the same, and would find no row for an empty one.
+        var row = new UnsentDispatch(Guid.NewGuid(), _flow.Id, "a");
+        Lease([row]);
+
+        // Act
+        var count = await CreateRecoverer().RecoverAsync(Timeout, CancellationToken.None);
+
+        // Assert
+        Assert.Equal(1, count);
+        await _store.Received(1).AnnotateDispatchAsync(row.RunId, "a", "job-a", CancellationToken.None);
+        await _store.DidNotReceiveWithAnyArgs().AnnotateDispatchAsync(default, default!, default(Guid), default!, default);
     }
 
     [Fact]
@@ -106,8 +123,8 @@ public sealed class FlowUnsentDispatchRecoveryHostedServiceTests
     public async Task A_failed_redelivery_is_logged_and_the_next_row_is_still_redelivered()
     {
         // Arrange — the first enqueue throws the adapter's own cancellation; it must not end the pass.
-        var first = new UnsentDispatch(Guid.NewGuid(), _flow.Id, "a");
-        var second = new UnsentDispatch(Guid.NewGuid(), _flow.Id, "b");
+        var first = new UnsentDispatch(Guid.NewGuid(), _flow.Id, "a") { DispatchToken = Guid.NewGuid() };
+        var second = new UnsentDispatch(Guid.NewGuid(), _flow.Id, "b") { DispatchToken = Guid.NewGuid() };
         Lease([first, second]);
         _dispatcher.EnqueueStepAsync(
                 Arg.Is<IExecutionContext>(c => c.RunId == first.RunId), Arg.Any<IFlowDefinition>(), Arg.Any<IStepInstance>(), Arg.Any<CancellationToken>())
@@ -118,8 +135,8 @@ public sealed class FlowUnsentDispatchRecoveryHostedServiceTests
 
         // Assert
         Assert.Equal(1, count);
-        await _store.DidNotReceive().AnnotateDispatchAsync(first.RunId, Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
-        await _store.Received(1).AnnotateDispatchAsync(second.RunId, "b", "job-b", CancellationToken.None);
+        await _store.DidNotReceive().AnnotateDispatchAsync(first.RunId, Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        await _store.Received(1).AnnotateDispatchAsync(second.RunId, "b", second.DispatchToken, "job-b", CancellationToken.None);
         Assert.Contains(5041, LoggedEventIds());
     }
 
@@ -127,9 +144,9 @@ public sealed class FlowUnsentDispatchRecoveryHostedServiceTests
     public async Task A_failed_annotation_is_logged_and_still_counts_as_redelivered()
     {
         // Arrange
-        var row = new UnsentDispatch(Guid.NewGuid(), _flow.Id, "a");
+        var row = new UnsentDispatch(Guid.NewGuid(), _flow.Id, "a") { DispatchToken = Guid.NewGuid() };
         Lease([row]);
-        _store.AnnotateDispatchAsync(row.RunId, "a", Arg.Any<string>(), Arg.Any<CancellationToken>())
+        _store.AnnotateDispatchAsync(row.RunId, "a", Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
             .ThrowsAsync(new InvalidOperationException("db blip"));
 
         // Act

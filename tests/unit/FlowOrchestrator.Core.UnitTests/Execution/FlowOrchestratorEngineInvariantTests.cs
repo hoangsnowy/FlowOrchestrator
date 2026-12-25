@@ -14,7 +14,7 @@ namespace FlowOrchestrator.Core.Tests.Execution;
 /// <summary>
 /// Tests for the core execution invariants of <see cref="FlowOrchestratorEngine"/>,
 /// validating the "Dispatch many, Execute once" contract enforced by the two-layer
-/// guard: dispatch ledger (<see cref="IFlowRunStore.TryRecordDispatchAsync"/>) and
+/// guard: dispatch ledger (<see cref="IFlowRunStore.TryRecordDispatchAsync(Guid, string, CancellationToken)"/>) and
 /// runtime claim (<see cref="IFlowRunRuntimeStore.TryClaimStepAsync"/>).
 /// </summary>
 public sealed class FlowOrchestratorEngineInvariantTests
@@ -35,7 +35,7 @@ public sealed class FlowOrchestratorEngineInvariantTests
     public FlowOrchestratorEngineInvariantTests()
     {
         _runStore.TryRecordDispatchAsync(
-                Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+                Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .ReturnsForAnyArgs(Task.FromResult(true));
     }
 
@@ -125,7 +125,7 @@ public sealed class FlowOrchestratorEngineInvariantTests
     {
         // Arrange
         _runStore.TryRecordDispatchAsync(
-                Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+                Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .ReturnsForAnyArgs(Task.FromResult(false));
         var ctx = MakeTriggerCtx(MakeFlow("step1"));
 
@@ -177,21 +177,44 @@ public sealed class FlowOrchestratorEngineInvariantTests
         await runtimeStore.DidNotReceiveWithAnyArgs().TryClaimStepAsync(Arg.Any<Guid>(), Arg.Any<string>());
     }
 
+    [Fact]
+    public async Task TriggerAsync_WhenTheQueueRefusesAStep_TakesBackItsOwnReservation_AndSurfacesTheRefusal()
+    {
+        // Arrange — taking it back fails as well.
+        _dispatcher.EnqueueStepAsync(Arg.Any<IExecutionContext>(), Arg.Any<IFlowDefinition>(), Arg.Any<IStepInstance>(), Arg.Any<CancellationToken>())
+            .Returns<ValueTask<string?>>(_ => throw new InvalidOperationException("broker down"));
+        _runStore.ReleaseDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
+            .Returns(_ => Task.FromException(new TimeoutException("db down")));
+        _logger.IsEnabled(Arg.Any<LogLevel>()).Returns(true);
+        var ctx = MakeTriggerCtx(MakeFlow("step1"));
+
+        // Act
+        var ex = await Record.ExceptionAsync(() => CreateEngine().TriggerAsync(ctx).AsTask());
+
+        // Assert — the original failure wins; that of the ledger is logged as EventId 3011.
+        Assert.Equal("broker down", Assert.IsType<InvalidOperationException>(ex).Message);
+        var recorded = (Guid)_runStore.ReceivedCalls().Single(c => c.GetMethodInfo().Name == nameof(IFlowRunStore.TryRecordDispatchAsync)).GetArguments()[2]!;
+        await _runStore.Received(1).ReleaseDispatchAsync(Arg.Any<Guid>(), "step1", recorded, CancellationToken.None);
+        Assert.Contains(_logger.ReceivedCalls(), c =>
+            c.GetMethodInfo().Name == nameof(ILogger.Log)
+            && c.GetArguments()[1] is EventId { Id: 3011 });
+    }
+
     // ── Invariant 3: Polling rescheduling order ───────────────────────────────
 
     [Fact]
-    public async Task RunStepAsync_WhenPending_ReleasesDispatchBeforeSchedulingNextAttempt()
+    public async Task RunStepAsync_WhenPending_RenewsTheDispatchBeforeSchedulingNextAttempt()
     {
         // Arrange
-        var releaseWasCalled = false;
-        var scheduleObservedReleaseFirst = false;
+        var renewalWasCalled = false;
+        var scheduleObservedRenewalFirst = false;
 
-        _runStore.ReleaseDispatchAsync(
-                Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+        _runStore.RenewDispatchAsync(
+                Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .Returns(_ =>
             {
-                releaseWasCalled = true;
-                return Task.CompletedTask;
+                renewalWasCalled = true;
+                return Task.FromResult(true);
             });
 
         _dispatcher.ScheduleStepAsync(
@@ -202,7 +225,7 @@ public sealed class FlowOrchestratorEngineInvariantTests
                 Arg.Any<CancellationToken>())
             .Returns(_ =>
             {
-                scheduleObservedReleaseFirst = releaseWasCalled;
+                scheduleObservedRenewalFirst = renewalWasCalled;
                 return new ValueTask<string?>("job-rescheduled");
             });
 
@@ -224,14 +247,14 @@ public sealed class FlowOrchestratorEngineInvariantTests
 
         // Assert
         await _runStore.Received(1)
-            .ReleaseDispatchAsync(runId, "step1", Arg.Any<CancellationToken>());
+            .RenewDispatchAsync(runId, "step1", Arg.Is<Guid>(token => token != Guid.Empty), Arg.Any<CancellationToken>());
         await _dispatcher.Received(1).ScheduleStepAsync(
             Arg.Any<IExecutionContext>(),
             flow,
             Arg.Is<IStepInstance>(s => s!.Key == "step1"),
             Arg.Is<TimeSpan>(d => d == TimeSpan.FromSeconds(5)),
             Arg.Any<CancellationToken>());
-        Assert.True(scheduleObservedReleaseFirst);
+        Assert.True(scheduleObservedRenewalFirst);
     }
 
     [Fact]

@@ -424,7 +424,7 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
     [LoggerMessage(EventId = 7222, Level = LogLevel.Information, Message = "Another host is creating the schema at the same time ({Reason}). Trying again.")]
     private partial void LogMigrationConflict(string reason);
 
-    [LoggerMessage(EventId = 7221, Level = LogLevel.Information, Message = "Adding the columns for pinned runs has to wait for a transaction that is using flow_runs or flow_servers: {Reason}. Trying again.")]
+    [LoggerMessage(EventId = 7221, Level = LogLevel.Information, Message = "Adding the columns of 2.2 has to wait for a transaction that is using flow_runs, flow_servers or flow_step_dispatches: {Reason}. Trying again.")]
     private partial void LogPinColumnsWaiting(string reason);
 
     // Every CREATE INDEX / ADD COLUMN below goes through EnsureIndex / EnsureColumn: see EnsureIndex for why a
@@ -689,14 +689,18 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
     /// The columns 2.2 adds to tables of earlier versions. Not part of <see cref="MigrationSql"/>: adding a column needs the whole table for a moment,
     /// and while that request waits for a transaction that is open on <c>flow_runs</c>, every other statement on the table waits behind it.
     /// <see cref="AddPinColumnsAsync"/> gives up after a short wait and tries again. <c>manifest_hash</c> is NULL for a run that follows the latest
-    /// manifest; without a default, no row is rewritten.
+    /// manifest, and <c>dispatch_token</c> for a dispatch that a host of 2.1 recorded; without a default, no row is rewritten.
     /// </summary>
-    internal static readonly string PinColumnsSql = $"""
-        SET LOCAL lock_timeout = '2s';
-        {EnsureColumn("flow_runs", "manifest_hash", "VARCHAR(64) NULL")}
-        {EnsureColumn("flow_runs", "flow_version", "VARCHAR(64) NULL")}
-        {EnsureColumn("flow_servers", "honours_pins", "BOOLEAN NULL")}
-        """;
+    /// <remarks>
+    /// One entry for each table and a transaction for each entry: a transaction keeps what it has locked until it ends, and must not keep one table while it
+    /// waits for the next, least of all <c>flow_runs</c> while it waits for the busy dispatch ledger.
+    /// </remarks>
+    internal static readonly string[] PinColumnsSql =
+    [
+        EnsureColumn("flow_runs", "manifest_hash", "VARCHAR(64) NULL") + "\n" + EnsureColumn("flow_runs", "flow_version", "VARCHAR(64) NULL"),
+        EnsureColumn("flow_servers", "honours_pins", "BOOLEAN NULL"),
+        EnsureColumn("flow_step_dispatches", "dispatch_token", "UUID NULL")
+    ];
 
     /// <summary>How long <see cref="AddPinColumnsAsync"/> goes on trying.</summary>
     private static readonly TimeSpan PinColumnsTimeout = TimeSpan.FromMinutes(1);
@@ -704,7 +708,7 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
     /// <summary>Adds the columns of <see cref="PinColumnsSql"/>, again and again while a table is busy.</summary>
     /// <param name="conn">An open connection.</param>
     /// <param name="cancellationToken">Host start-up cancellation.</param>
-    /// <remarks>On a schema that has them, one round trip that locks nothing.</remarks>
+    /// <remarks>On a schema that has them, a few round trips that lock nothing.</remarks>
     private async Task AddPinColumnsAsync(NpgsqlConnection conn, CancellationToken cancellationToken)
     {
         var started = Stopwatch.GetTimestamp();
@@ -712,12 +716,16 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
         {
             try
             {
-                await using var transaction = await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-                await using var cmd = conn.CreateCommand();
-                cmd.Transaction = transaction;
-                cmd.CommandText = PinColumnsSql;
-                await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                foreach (var columnsOfATable in PinColumnsSql)
+                {
+                    await using var transaction = await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+                    await using var cmd = conn.CreateCommand();
+                    cmd.Transaction = transaction;
+                    cmd.CommandText = "SET LOCAL lock_timeout = '2s';\n" + columnsOfATable;
+                    await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                }
+
                 return;
             }
             catch (PostgresException ex) when (ex.SqlState is PostgresErrorCodes.LockNotAvailable or PostgresErrorCodes.DeadlockDetected

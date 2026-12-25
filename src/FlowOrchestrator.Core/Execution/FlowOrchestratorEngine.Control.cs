@@ -51,12 +51,13 @@ internal sealed partial class FlowOrchestratorEngine
         //   - Schedule = "an execution attempt is queued" (idempotent ledger)
         //   - Execute  = "this worker is running it" (atomic claim at top of RunStepAsync)
         // The two responsibilities used to be conflated; splitting them makes broadcast delivery correct.
-        if (!await _runStore.TryRecordDispatchAsync(ctx.RunId, step.Key).ConfigureAwait(false))
+        var token = Guid.NewGuid();
+        if (!await _runStore.TryRecordDispatchAsync(ctx.RunId, step.Key, token, CancellationToken.None).ConfigureAwait(false))
         {
             return false;
         }
 
-        await DispatchReservedStepAsync(ctx, flow, step, delay).ConfigureAwait(false);
+        await DispatchReservedStepAsync(ctx, flow, step, delay, token).ConfigureAwait(false);
         return true;
     }
 
@@ -69,6 +70,10 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="flow">The flow being executed.</param>
     /// <param name="step">The step to send.</param>
     /// <param name="delay">When to deliver it, or <see langword="null"/> for at once.</param>
+    /// <param name="token">
+    /// The token the row was recorded with: the step can have run, failed and been retried before this is over, and the row is that of the retry then.
+    /// <see langword="null"/> when somebody else has recorded a row at the last moment. It is noted as sent, because this message is, and left alone when it is not.
+    /// </param>
     /// <param name="keepsReservation">
     /// Whether the ledger row stays when the hand-off fails, for the unsent-dispatch sweep to send the step; not when the caller
     /// or a repeated continuation dispatches it again.
@@ -88,22 +93,14 @@ internal sealed partial class FlowOrchestratorEngine
     /// <see cref="Hosting.FlowUnsentDispatchRecoveryHostedService"/>.
     /// </para>
     /// </remarks>
-    private async Task DispatchReservedStepAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, TimeSpan? delay, bool keepsReservation = false)
+    private async Task DispatchReservedStepAsync(
+        IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, TimeSpan? delay, Guid? token, bool keepsReservation = false)
     {
         // O(1) per dispatch: one extra store call, and only on the failure path.
-        ReservedInputs.Stamp(flow, step);
         string? jobId;
         try
         {
-            if (delay.HasValue)
-            {
-                step.ScheduledTime = DateTimeOffset.UtcNow + delay.Value;
-                jobId = await _dispatcher.ScheduleStepAsync(ctx, flow, step, delay.Value, CancellationToken.None).ConfigureAwait(false);
-            }
-            else
-            {
-                jobId = await _dispatcher.EnqueueStepAsync(ctx, flow, step, CancellationToken.None).ConfigureAwait(false);
-            }
+            jobId = await HandOverAsync(ctx, flow, step, delay).ConfigureAwait(false);
         }
         catch (Exception) when (!keepsReservation)
         {
@@ -117,13 +114,16 @@ internal sealed partial class FlowOrchestratorEngine
             // the adapter's own (an SDK or HTTP timeout surfacing as TaskCanceledException), and after the
             // durable ledger write even a genuine shutdown must not strand the row. Until this fix the filter
             // excluded it and the row stayed, unannotated, for ever.
-            try
+            if (token is { } ownToRelease)
             {
-                await _runStore.ReleaseDispatchAsync(ctx.RunId, step.Key, CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (Exception releaseFailure) when (releaseFailure is not OperationCanceledException)
-            {
-                EngineLog.DispatchReleaseAfterFailureFailed(_logger, releaseFailure, step.Key);
+                try
+                {
+                    await _runStore.ReleaseDispatchAsync(ctx.RunId, step.Key, ownToRelease, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception releaseFailure) when (releaseFailure is not OperationCanceledException)
+                {
+                    EngineLog.DispatchReleaseAfterFailureFailed(_logger, releaseFailure, step.Key);
+                }
             }
 
             throw;
@@ -135,11 +135,102 @@ internal sealed partial class FlowOrchestratorEngine
         // marker, so the row does not read as unsent.
         try
         {
-            await _runStore.AnnotateDispatchAsync(ctx.RunId, step.Key, DispatchLedgerMarker.For(jobId)).ConfigureAwait(false);
+            await (token is { } own
+                ? _runStore.AnnotateDispatchAsync(ctx.RunId, step.Key, own, DispatchLedgerMarker.For(jobId), CancellationToken.None)
+                : _runStore.AnnotateDispatchAsync(ctx.RunId, step.Key, DispatchLedgerMarker.For(jobId))).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             EngineLog.DispatchAnnotateFailed(_logger, ex, step.Key);
+        }
+    }
+
+    /// <summary>
+    /// Puts a message back on the queue that this host cannot handle. Its ledger row is there already.
+    /// </summary>
+    /// <param name="ctx">Execution context of the run.</param>
+    /// <param name="flow">The flow of the step.</param>
+    /// <param name="step">The step, with the marks of its message.</param>
+    /// <param name="delay">When to deliver it.</param>
+    /// <param name="runsTheStep">Whether the message is to run the step when it is delivered. One that only goes on from it does not stand for its dispatch.</param>
+    /// <remarks>
+    /// This host does not know which dispatch the row is about. When it is held up, another one can have run the step from this very message, it can have failed and
+    /// been retried, and the row is that of a retry which the queue may have refused. So it looks at the step first, and notes that the step was sent only while that
+    /// has not begun or waits: whoever recorded the row may have died before it could, and the unsent-dispatch sweep would send the step once more. One keyed read
+    /// and one keyed write per message that goes back.
+    /// </remarks>
+    private async Task PutBackAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, TimeSpan delay, bool runsTheStep = true)
+    {
+        string? jobId;
+        try
+        {
+            jobId = await HandOverAsync(ctx, flow, step, delay).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Catch-all-and-rethrow, as in DispatchReservedStepAsync: the throw makes the runtime deliver this message again, and when it gives up,
+            // recovery finds a step without a ledger row.
+            try
+            {
+                await ReleaseDispatchUnlessStartedAsync(ctx.RunId, step.Key).ConfigureAwait(false);
+            }
+            catch (Exception releaseFailure) when (releaseFailure is not OperationCanceledException)
+            {
+                EngineLog.DispatchReleaseAfterFailureFailed(_logger, releaseFailure, step.Key);
+            }
+
+            throw;
+        }
+
+        if (!runsTheStep)
+        {
+            return;
+        }
+
+        try
+        {
+            var statuses = await _runtimeStore.GetStepStatusesAsync(ctx.RunId, [step.Key]).ConfigureAwait(false);
+            if (!statuses.TryGetValue(step.Key, out var status) || status == StepStatus.Pending)
+            {
+                await _runStore.AnnotateDispatchAsync(ctx.RunId, step.Key, DispatchLedgerMarker.For(jobId)).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            EngineLog.DispatchAnnotateFailed(_logger, ex, step.Key);
+        }
+    }
+
+    /// <summary>Gives a step to the runtime adapter.</summary>
+    /// <returns>The id the runtime gave the message, if it gives any.</returns>
+    private ValueTask<string?> HandOverAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, TimeSpan? delay)
+    {
+        ReservedInputs.Stamp(flow, step);
+        if (delay is not { } wait)
+        {
+            return _dispatcher.EnqueueStepAsync(ctx, flow, step, CancellationToken.None);
+        }
+
+        step.ScheduledTime = DateTimeOffset.UtcNow + wait;
+        return _dispatcher.ScheduleStepAsync(ctx, flow, step, wait, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Deletes the ledger row of a step that has not begun, for a worker that does not know which dispatch the row is about. One keyed read and one keyed write,
+    /// on failure paths only.
+    /// </summary>
+    /// <param name="runId">The run owning the step.</param>
+    /// <param name="stepKey">The step.</param>
+    /// <remarks>
+    /// Without the row, recovery and the next evaluation of the graph send the step again. They only do so for a step that has no status row. When it has one, somebody
+    /// has run it from another copy of the message, and the ledger row may be that of an operator's retry which the queue refused: nobody would find it without.
+    /// </remarks>
+    private async Task ReleaseDispatchUnlessStartedAsync(Guid runId, string stepKey)
+    {
+        var status = await _runtimeStore.GetStepStatusesAsync(runId, [stepKey]).ConfigureAwait(false);
+        if (!status.ContainsKey(stepKey))
+        {
+            await _runStore.ReleaseDispatchAsync(runId, stepKey, CancellationToken.None).ConfigureAwait(false);
         }
     }
 

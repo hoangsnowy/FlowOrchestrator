@@ -52,21 +52,17 @@ internal sealed class WhenSkipGate
     /// <param name="flow">The flow being executed.</param>
     /// <param name="stepKey">The (runtime) key of the ready step.</param>
     /// <param name="metadata">The step's manifest metadata.</param>
-    /// <returns>
-    /// <see langword="true"/> when a <c>When</c> clause is false — the step must NOT be dispatched, whether
-    /// this call recorded the skip or another worker already holds the step's claim; <see langword="false"/>
-    /// when the step has no <c>When</c> clause or every clause is true.
-    /// </returns>
+    /// <returns>Whether the step may be dispatched, and if not, whether this call has recorded that.</returns>
     /// <remarks>
     /// A malformed expression is an authoring error and skips the step with a synthetic trace, exactly as the
     /// engine does, so the dashboard surfaces it. Cost: one evaluation (output reads per referenced step)
     /// plus, on a false clause, one status write.
     /// </remarks>
-    public async ValueTask<bool> IsFalseAndSkippedAsync(IExecutionContext ctx, IFlowDefinition flow, string stepKey, StepMetadata metadata)
+    public async ValueTask<WhenVerdict> SkipIfFalseAsync(IExecutionContext ctx, IFlowDefinition flow, string stepKey, StepMetadata metadata)
     {
         if (metadata.RunAfter.Count == 0 || !HasAnyWhen(metadata))
         {
-            return false;
+            return WhenVerdict.Runs;
         }
 
         WhenEvaluationTrace? trace;
@@ -89,16 +85,16 @@ internal sealed class WhenSkipGate
 
         if (trace is null)
         {
-            return false;
+            return WhenVerdict.Runs;
         }
 
         // Refused when another worker has the step; then that one records the skip.
-        _ = await _runtimeStore.TryRecordSkippedStepAsync(
+        var isRecorded = await _runtimeStore.TryRecordSkippedStepAsync(
             new StepSkip(ctx.RunId, stepKey, metadata.Type, $"When clause '{trace.Expression}' evaluated to false ({trace.Resolved}).")
             {
                 EvaluationTraceJson = JsonSerializer.Serialize(trace, TraceJsonOptions)
             }).ConfigureAwait(false);
-        return true;
+        return isRecorded ? WhenVerdict.Skipped : WhenVerdict.SkippedElsewhere;
     }
 
     /// <summary>
@@ -128,4 +124,17 @@ internal sealed class WhenSkipGate
 
         return false;
     }
+}
+
+/// <summary>What <see cref="WhenSkipGate.SkipIfFalseAsync"/> has found.</summary>
+internal enum WhenVerdict
+{
+    /// <summary>The step has no <c>When</c> clause, or every clause is true.</summary>
+    Runs,
+
+    /// <summary>A clause is false, and the call has recorded the skip.</summary>
+    Skipped,
+
+    /// <summary>A clause is false, and another worker has claimed the step to record that. Nothing was written.</summary>
+    SkippedElsewhere
 }

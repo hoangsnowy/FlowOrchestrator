@@ -19,6 +19,13 @@ namespace FlowOrchestrator.Core.Hosting.Internal;
 /// </remarks>
 internal sealed class RunRecoverer
 {
+    /// <summary>
+    /// After this many sweeps, and more than the flow has steps, recovery gives a run up. Every sweep but one that is followed by another has written a status, so this is
+    /// only against a store that says it has recorded a skip and has not. Workers of other hosts may finish steps meanwhile whose skips this pass finds first, so
+    /// the number of steps alone is no limit.
+    /// </summary>
+    private const int MaxSweeps = 1_000;
+
     private readonly IFlowRunStore _runStore;
     private readonly IFlowRunRuntimeStore _runtimeStore;
     private readonly IFlowGraphPlanner _graphPlanner;
@@ -107,11 +114,14 @@ internal sealed class RunRecoverer
 
         // The same fixed point the engine's continuation reaches: a When-skip or blocked-skip recorded in one
         // sweep can unblock (or block) dependents, settle a loop or free a loop slot, so sweep again until a
-        // sweep writes no status. Bounded like the continuation's loop. Each sweep is O(steps in the run);
+        // sweep writes no status: nobody else goes on from what this pass has written. Each sweep is O(steps in the run);
         // recovery runs once per active run at startup, never per step completion.
         var sweeps = 0;
+        var hasLookedAgain = false;
         while (true)
         {
+            var isSkipRefused = false;
+
             // Loop barriers first: the host can have died between the last iteration completing and
             // the continuation settling its loop step, which would leave the loop Running forever and
             // its downstream steps unreachable. Settling here makes them Ready for the pass below.
@@ -164,6 +174,10 @@ internal sealed class RunRecoverer
                     wroteStatus = wroteSinceDispatch = true;
                     HostingLog.RecoverySkippedBlockedStep(_logger, blockedKey, run.Id);
                 }
+                else
+                {
+                    isSkipRefused = true;
+                }
             }
 
             // Ready steps — re-enqueue if no dispatch record (crash between persist and enqueue).
@@ -183,10 +197,16 @@ internal sealed class RunRecoverer
                 // When is evaluated only at schedule time; RunStepAsync never re-checks it. Recovery is a
                 // scheduling path, so it applies the clause here — otherwise a host that died between a
                 // parent's completion and its continuation runs a child whose When is false on restart.
-                if (await _whenGate.IsFalseAndSkippedAsync(ctx, flow, stepKey, metadata).ConfigureAwait(false))
+                var verdict = await _whenGate.SkipIfFalseAsync(ctx, flow, stepKey, metadata).ConfigureAwait(false);
+                if (verdict == WhenVerdict.Skipped)
                 {
                     wroteStatus = wroteSinceDispatch = true;
                     HostingLog.RecoverySkippedWhenFalse(_logger, stepKey, run.Id);
+                }
+
+                if (verdict != WhenVerdict.Runs)
+                {
+                    isSkipRefused |= verdict == WhenVerdict.SkippedElsewhere;
                     continue;
                 }
 
@@ -221,10 +241,17 @@ internal sealed class RunRecoverer
 
             if (!wroteStatus)
             {
-                break;
+                if (!isSkipRefused || hasLookedAgain)
+                {
+                    break;
+                }
+
+                // Another worker has the step. It may have recorded the skip since the statuses were read, and have died before it went on from it. Only one more
+                // look: a claim that a dead worker left behind is refused every time, and hosts at work in a long loop record one skip after the other.
+                hasLookedAgain = true;
             }
 
-            if (++sweeps > flow.Manifest.Steps.Count + 4)
+            if (++sweeps > MaxSweeps && PassLimit.IsReached(flow, sweeps))
             {
                 // Not converged: the statuses in hand predate the last writes, so take no decision to close the run on them.
                 HostingLog.RecoveryNothingOrphaned(_logger, run.Id);
@@ -264,11 +291,22 @@ internal sealed class RunRecoverer
             return;
         }
 
+        // A blocked step still has no row here because the store refused to skip it: a worker has claimed it and is about to start it. It was sent before an
+        // operator's retry changed what it should have followed. A claim without a ledger row is one that a dead worker left behind.
+        foreach (var blockedKey in evaluation.BlockedStepKeys)
+        {
+            if (await _runStore.IsStepDispatchedAsync(run.Id, blockedKey).ConfigureAwait(false))
+            {
+                HostingLog.RecoveryNothingOrphaned(_logger, run.Id);
+                return;
+            }
+        }
+
         var terminalStatus = RunTerminationClassifier.ComputeTerminalStatus(flow, statuses);
         try
         {
             // Only if it is still Running and its steps are the ones just read: the last step's own continuation can be
-            // closing it at the same time, or an operator retrying a step. A queued or claimed step without a row does not
+            // closing it at the same time, or an operator retrying a step. Any other queued or claimed step without a row does not
             // hold it open here: this manifest does not have it, and nothing tells whether a newer version still runs it.
             var completion = new RunCompletion(run.Id, terminalStatus) { DecidedOn = statuses, IgnoresUnstartedSteps = true };
             if (await _runStore.TryCompleteRunAsync(completion).ConfigureAwait(false))
@@ -611,7 +649,9 @@ internal sealed class RunRecoverer
 
             try
             {
-                if (!ledger.Contains(stepKey) && !await _runStore.TryRecordDispatchAsync(run.Id, stepKey, CancellationToken.None).ConfigureAwait(false))
+                // A row that is there was recorded by the process before, under a token that ended with it.
+                Guid? token = ledger.Contains(stepKey) ? null : Guid.NewGuid();
+                if (token is { } own && !await _runStore.TryRecordDispatchAsync(run.Id, stepKey, own, CancellationToken.None).ConfigureAwait(false))
                 {
                     continue; // a worker has just scheduled it
                 }
@@ -624,7 +664,7 @@ internal sealed class RunRecoverer
 
                 // Annotate the re-delivery: an unannotated row reads as a hand-off that never returned, and the
                 // unsent-dispatch sweep would deliver the step yet again.
-                await AnnotateBestEffortAsync(ctx.RunId, stepKey, jobId).ConfigureAwait(false);
+                await AnnotateBestEffortAsync(ctx.RunId, stepKey, token, jobId).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -679,7 +719,8 @@ internal sealed class RunRecoverer
         CancellationToken ct)
     {
         // Idempotent guard — only one replica wins this INSERT.
-        if (!await _runStore.TryRecordDispatchAsync(ctx.RunId, step.Key, ct).ConfigureAwait(false))
+        var token = Guid.NewGuid();
+        if (!await _runStore.TryRecordDispatchAsync(ctx.RunId, step.Key, token, ct).ConfigureAwait(false))
         {
             return false;
         }
@@ -706,7 +747,7 @@ internal sealed class RunRecoverer
             // DispatchReservedStepAsync.
             try
             {
-                await _runStore.ReleaseDispatchAsync(ctx.RunId, step.Key, CancellationToken.None).ConfigureAwait(false);
+                await _runStore.ReleaseDispatchAsync(ctx.RunId, step.Key, token, CancellationToken.None).ConfigureAwait(false);
             }
             catch (Exception releaseFailure) when (releaseFailure is not OperationCanceledException)
             {
@@ -716,7 +757,7 @@ internal sealed class RunRecoverer
             throw;
         }
 
-        await AnnotateBestEffortAsync(ctx.RunId, step.Key, jobId).ConfigureAwait(false);
+        await AnnotateBestEffortAsync(ctx.RunId, step.Key, token, jobId).ConfigureAwait(false);
         return true;
     }
 
@@ -724,11 +765,13 @@ internal sealed class RunRecoverer
     /// Records the runtime job id — or <see cref="DispatchLedgerMarker.AcceptedWithoutJobId"/> when the runtime
     /// gave none — on the step's ledger row; a failure is logged, never thrown.
     /// </summary>
-    private async Task AnnotateBestEffortAsync(Guid runId, string stepKey, string? jobId)
+    private async Task AnnotateBestEffortAsync(Guid runId, string stepKey, Guid? token, string? jobId)
     {
         try
         {
-            await _runStore.AnnotateDispatchAsync(runId, stepKey, DispatchLedgerMarker.For(jobId), CancellationToken.None).ConfigureAwait(false);
+            await (token is { } own
+                ? _runStore.AnnotateDispatchAsync(runId, stepKey, own, DispatchLedgerMarker.For(jobId), CancellationToken.None)
+                : _runStore.AnnotateDispatchAsync(runId, stepKey, DispatchLedgerMarker.For(jobId), CancellationToken.None)).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

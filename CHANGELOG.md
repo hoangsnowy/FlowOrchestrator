@@ -29,8 +29,8 @@ options.UseManifestPinning(pin => pin.Pin<OrderFlow>());   // or pin.PinAll(), a
 
 See [Pinning Runs to Their Manifest](docs/articles/manifest-pinning.md).
 
-**Schema:** two new tables (`FlowManifestVersions`, `FlowStepParks`) and three nullable columns (`FlowRuns.ManifestHash`, `FlowRuns.FlowVersion`,
-`FlowServers.HonoursPins`), created at startup whether you pin or not. Hosts of 2.1 can run next to those of 2.2. If you own the DDL yourself, [add
+**Schema:** two new tables (`FlowManifestVersions`, `FlowStepParks`) and four nullable columns (`FlowRuns.ManifestHash`, `FlowRuns.FlowVersion`,
+`FlowServers.HonoursPins`, `FlowStepDispatches.DispatchToken`), created at startup whether you pin or not. Hosts of 2.1 can run next to those of 2.2. If you own the DDL yourself, [add
 them](docs/articles/manifest-pinning.md#storage) before you deploy.
 
 **If you wrote your own store,** it goes on working. To pin runs it has to implement `IFlowManifestPinStore`; a host that asks for pinning without it does not start.
@@ -61,6 +61,51 @@ while the worker still holds the step, as its outcome already was. This affected
 
 When a retried `ForEach` was settled by a late message of one of its children before the retry's own message arrived, that message started the loop once more, in a
 run that was over. The loop stayed `Running` for ever.
+
+### Fixed — a retried step could stay Running when the queue refused it
+
+The worker that hands a step to the queue notes in the database afterwards that it did. When the step had run, failed and been retried before that, the note landed on the
+record of the retry. If the queue refused the retry at that moment, nobody sent it again: the step was marked as sent, and the run stayed `Running` until the host
+started again or somebody cancelled it. The same happened when the first hand-off reached the queue but was reported as failed, when a host put a message back that it could not handle, and when the first
+start of the step failed in the database. Each dispatch has a token of its own now, and what is said about it only counts for its own record. This affected 2.1.0 on every runtime and store. It was found by simulation, once in about 160,000 runs, not by a report.
+
+- As long as a host of 2.1 runs on the same database, this can still happen.
+- **If you wrote your own store,** it goes on working as before. To get the fix, override the overloads of `TryRecordDispatchAsync`, `AnnotateDispatchAsync` and `ReleaseDispatchAsync`
+  that take a token, keep `StepRetry.DispatchToken`, and return the token of each row you lease in `UnsentDispatch.DispatchToken`. All or none of them. **If you wrap a built-in store,** forward them.
+
+### Fixed — a loop could stay Running after the retry of a step that polls
+
+A step that polls failed inside a `ForEach`, and the database failed as well before everything that follows from the failure had been sent. When an operator then retried the step, and the
+message of its last check arrived before that of the retry, the steps that had not been sent never were. This affected 2.1.0 on every runtime and store, and was found by simulation, once in about 90,000 runs.
+
+### Fixed — a step that polls inside a ForEach could be checked twice as often
+
+Before a step that waits was scheduled again, its entry in the dispatch ledger was deleted and written anew. A loop that was still starting its iterations could look for the entry in between, find
+none, and send the step as well. From then on two messages checked it in turn until it ended. No call had to fail for that. The entry is replaced in one write now. This affected 2.0 and 2.1 on every
+runtime and store, and was found by simulation. A scheduled check now reads one row more than in 2.1 and writes once less.
+
+- **If you wrote your own store,** override `IFlowRunStore.RenewDispatchAsync` with one atomic write; the default implementation has the gap. **If you wrap a built-in store,** forward it.
+
+### Fixed — startup recovery could stop half way through a loop
+
+When a host died just before it could skip the steps that no longer had a reason to run, startup recovery does so. It gave up after about five such steps in a row, however long the row was
+inside a `ForEach`: the loop stayed `Running`, and each further start did five more. It also did not go on from such a step when another host had skipped it at the same moment and died right
+after. This affected 2.0 and 2.1 on every runtime and store, and was found by simulation.
+
+### Fixed — a host that starts could complete a run that was still at work
+
+A host that starts completes runs that nobody goes on with. It took a run for one of those when all its steps were over except one that no longer had a reason to run, because an operator's
+retry had succeeded, but that another worker had already taken from the queue. That step then ran in a completed run, and the steps after it did not. This affected 2.1 and before on every runtime and store, and was found by simulation.
+
+### Fixed — a deadlock on SQL Server could make a finished step run again
+
+SQL Server ends one side of a deadlock with an error, and not every call was repeated after that. In rare cases it hit one that comes after the handler has done its work:
+
+- **Recording the end of the step:** the handler ran a second time about a minute later. With leases turned off, the step stayed `Running`.
+- **Saving the output:** the step was recorded as `Failed` although its handler had succeeded.
+- **Ending a `ForEach`:** the message was delivered again, so nothing was lost.
+
+All of them are repeated at once now, as the calls around an operator's retry already were. This affected 2.0 and 2.1 on SQL Server.
 
 ### Fixed — the in-memory runtime on a database lost steps when the database was away or the process died
 

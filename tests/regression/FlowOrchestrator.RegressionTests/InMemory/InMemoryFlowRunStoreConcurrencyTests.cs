@@ -5,7 +5,7 @@ namespace FlowOrchestrator.InMemory.Tests;
 /// <summary>
 /// Concurrency stress tests for <see cref="InMemoryFlowRunStore"/> verifying that
 /// the atomic primitives backing the "Dispatch Many, Execute Once" guarantee — namely
-/// <see cref="InMemoryFlowRunStore.TryRecordDispatchAsync"/>,
+/// <see cref="InMemoryFlowRunStore.TryRecordDispatchAsync(Guid, string, CancellationToken)"/>,
 /// <see cref="InMemoryFlowRunStore.TryClaimStepAsync"/>, and
 /// <see cref="InMemoryFlowRunStore.TryRegisterIdempotencyKeyAsync"/> — elect exactly
 /// one winner under high parallelism (Section G3 concurrency).

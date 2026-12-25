@@ -93,7 +93,9 @@ public sealed class RunTransitionDefaultImplementationTests
         string[] dependents = ["b", "c"];
 
         // Act
-        var accepted = await DefaultBody<StepRetry, StepRetryReset>(store, nameof(IFlowRunStore.TryRetryStepAsync))(new StepRetry(RunId, "a") { Dependents = dependents });
+        var token = Guid.NewGuid();
+        var accepted = await DefaultBody<StepRetry, StepRetryReset>(store, nameof(IFlowRunStore.TryRetryStepAsync))(
+            new StepRetry(RunId, "a") { Dependents = dependents, DispatchToken = token });
 
         // Assert
         Assert.Equal(StepRetryReset.Reset, accepted);
@@ -101,7 +103,7 @@ public sealed class RunTransitionDefaultImplementationTests
         {
             store.RetryStepAsync(RunId, "a");
             store.ResetCascadeSkippedDependentsAsync(RunId, dependents);
-            store.TryRecordDispatchAsync(RunId, "a");
+            store.TryRecordDispatchAsync(RunId, "a", token, CancellationToken.None);
         });
     }
 
@@ -111,7 +113,7 @@ public sealed class RunTransitionDefaultImplementationTests
         // Arrange - the row may have been written although the call failed. The engine then puts the step back, unless a worker has it.
         var store = Substitute.For<IFlowRunStore>();
         store.RetryStepAsync(RunId, "a").Returns(true);
-        store.TryRecordDispatchAsync(RunId, "a").ThrowsAsync(new TimeoutException());
+        store.TryRecordDispatchAsync(RunId, "a", Arg.Any<Guid>(), Arg.Any<CancellationToken>()).ThrowsAsync(new TimeoutException());
 
         // Act
         await Assert.ThrowsAsync<TimeoutException>(
@@ -135,7 +137,31 @@ public sealed class RunTransitionDefaultImplementationTests
         // Assert
         Assert.Equal(StepRetryReset.NotFailed, accepted);
         await store.DidNotReceiveWithAnyArgs().ResetCascadeSkippedDependentsAsync(default, default!);
-        await store.DidNotReceiveWithAnyArgs().TryRecordDispatchAsync(default, default!);
+        await store.DidNotReceiveWithAnyArgs().TryRecordDispatchAsync(default, default!, default(Guid), default);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Renewal_DeletesTheRecordAndWritesANewOne_AndSaysWhetherItIsItsOwn(bool isOwn)
+    {
+        // Arrange - somebody else may record the step between the two calls
+        var token = Guid.NewGuid();
+        var store = Substitute.For<IFlowRunStore>();
+        store.TryRecordDispatchAsync(RunId, "a", token, Arg.Any<CancellationToken>()).Returns(isOwn);
+        var renewal = (Func<Guid, string, Guid, CancellationToken, Task<bool>>)Activator.CreateInstance(
+            typeof(Func<Guid, string, Guid, CancellationToken, Task<bool>>), store, typeof(IFlowRunStore).GetMethod(nameof(IFlowRunStore.RenewDispatchAsync))!.MethodHandle.GetFunctionPointer())!;
+
+        // Act
+        var renewed = await renewal(RunId, "a", token, CancellationToken.None);
+
+        // Assert
+        Assert.Equal(isOwn, renewed);
+        Received.InOrder(() =>
+        {
+            store.ReleaseDispatchAsync(RunId, "a", CancellationToken.None);
+            store.TryRecordDispatchAsync(RunId, "a", token, CancellationToken.None);
+        });
     }
 
     /// <summary>The interface's own body of a method, which a substitute replaces.</summary>

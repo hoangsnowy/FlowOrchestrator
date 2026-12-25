@@ -179,7 +179,7 @@ internal sealed partial class InMemoryFlowRunStore : IFlowManifestPinStore
                     parks[park.StepKey] = new ParkState { Id = Guid.NewGuid(), Park = park, FirstParkedAt = now, NextAttemptAt = now + park.FirstDelay };
                 }
 
-                if (_stepDispatches.TryAdd(key, new DispatchEntry(ParkedLedgerMarker, now)))
+                if (_stepDispatches.TryAdd(key, new DispatchEntry(ParkedLedgerMarker, now, Token: Guid.Empty)))
                 {
                     _dispatchesByRun.GetOrAdd(park.RunId, _newRunStringSet).TryAdd(park.StepKey, 0);
                 }
@@ -226,7 +226,8 @@ internal sealed partial class InMemoryFlowRunStore : IFlowManifestPinStore
                 parks.TryRemove(stepKey, out _);
                 if (isRunOver && !hasRow && _stepKeysByRun.TryGetValue(runId, out var rows) && !rows.IsEmpty)
                 {
-                    _ = ReleaseDispatchAsync(runId, stepKey);
+                    // Not by ReleaseDispatchAsync: it takes the run gate, which comes before the two locks held here, and is another one when the run has been removed.
+                    RemoveDispatch(runId, stepKey);
                 }
 
                 continue;

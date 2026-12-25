@@ -8,7 +8,7 @@ namespace FlowOrchestrator.InMemory.Tests.Storage;
 /// replicas may try to dispatch the same sub-step concurrently; the dispatch ledger guards
 /// must elect exactly one winner per <c>(runId, sub-step-key)</c>.
 ///
-/// Models the production race by hammering <see cref="InMemoryFlowRunStore.TryRecordDispatchAsync"/>
+/// Models the production race by hammering <see cref="InMemoryFlowRunStore.TryRecordDispatchAsync(Guid, string, CancellationToken)"/>
 /// with the canonical ForEach sub-step key shape across many concurrent contestants.
 /// </summary>
 public sealed class ForEachSubStepDispatchConcurrencyTests
