@@ -1142,6 +1142,7 @@ internal sealed partial class FlowOrchestratorEngine
             IScopedStep scoped, string loopKey, HashSet<int> touched, int iterations, IReadOnlyDictionary<string, StepStatus> statuses)
         {
             var (anySettled, anyOpen) = (false, false);
+            // foreach on purpose (CLAUDE.md hot-path rule): per step completion, no closure.
             foreach (var index in touched)
             {
                 if (index < iterations)
