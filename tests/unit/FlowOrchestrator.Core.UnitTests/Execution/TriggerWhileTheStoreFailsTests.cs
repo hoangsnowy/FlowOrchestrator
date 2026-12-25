@@ -255,12 +255,14 @@ public sealed class TriggerWhileTheStoreFailsTests
         Assert.Single(sim.Executions);
     }
 
-    [Fact]
-    public async Task ATriggerWithAFixedId_WhoseRunWasAbandonedWithAStepRecordedAsSent_IsRefused()
+    [Theory]
+    [InlineData(true, "Failed")]
+    [InlineData(false, "Running")]
+    public async Task ATriggerWithAFixedId_WhoseRunWasAbandonedWithAStepRecordedAsSent_IsRefused(bool canBeClosed, string left)
     {
         // Arrange - answered with the id of its run, the runtime would take the trigger as done
         var sim = await StartAsync();
-        sim.ShouldFail = static (call, after) => call == nameof(IFlowRunStore.TryRecordDispatchAsync) && after;
+        sim.ShouldFail = (call, after) => call == nameof(IFlowRunStore.TryRecordDispatchAsync) ? after : !canBeClosed && call == nameof(IFlowRunStore.CompleteRunIfActiveAsync) && !after;
         var runId = Guid.NewGuid();
         await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, runId, Key));
 
@@ -270,6 +272,7 @@ public sealed class TriggerWhileTheStoreFailsTests
 
         // Assert
         Assert.IsType<InvalidOperationException>(failure);
+        Assert.Equal(left, sim.RunStatus(runId));
         Assert.Empty(sim.Executions);
     }
 

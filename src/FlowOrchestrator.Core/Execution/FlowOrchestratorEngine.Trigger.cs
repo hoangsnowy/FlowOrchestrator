@@ -614,8 +614,10 @@ internal sealed partial class FlowOrchestratorEngine
     /// <exception cref="InvalidOperationException">The run was closed before it had begun.</exception>
     private async Task ThrowIfClosedBeforeItBeganAsync(FlowRunRecord? run)
     {
-        if (run is not null && run.Status != nameof(StepStatus.Running)
-            && (await IsAbandonedAsync(run.Id).ConfigureAwait(false) || !await HasStartedWorkAsync(run.Id).ConfigureAwait(false)))
+        // An abandoned run can still be Running, when it could be cancelled and not closed any more.
+        if (run is not null
+            && (await IsAbandonedAsync(run.Id).ConfigureAwait(false)
+                || (run.Status != nameof(StepStatus.Running) && !await HasStartedWorkAsync(run.Id).ConfigureAwait(false))))
         {
             throw new InvalidOperationException($"Run {run.Id} was closed as {run.Status} before it had begun. Nothing was started.");
         }
