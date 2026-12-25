@@ -188,6 +188,92 @@ public sealed class ParkedStepTests
     }
 
     [Fact]
+    public async Task ALateMessage_ThatFailedWhileItWentOnFromTheStep_DoesSoOnceTheVersionIsBack()
+    {
+        // Arrange - two messages of one park. The first runs a, and before it goes on, the second goes on from a as well: it records the skip of c, which is therefore
+        // its to follow, and fails before it has sent e. Then the version is gone. In a loop, because nobody looks at the whole graph again before that has ended.
+        var c = Work("a");
+        c.RunAfter["a"] = new RunAfterCondition { Statuses = [StepStatus.Succeeded], When = "1 == 2" };
+        var e = Work("c");
+        e.RunAfter["c"] = new RunAfterCondition { Statuses = [StepStatus.Skipped] };
+        var (sim, runId) = await StartWithTwoMessagesOfAParkAsync(new StepCollection { ["a"] = Extra(), ["c"] = c, ["e"] = e });
+        var isOver = false;
+        sim.OnCall = name =>
+        {
+            if (isOver)
+            {
+                sim.OnCall = null;
+                sim.ShouldFail = static (call, after) => call == nameof(IFlowRunStore.TryRecordDispatchAsync) && !after;
+                sim.RunIndexAlone(1, 0);
+                sim.ShouldFail = null;
+            }
+
+            isOver = name == nameof(IFlowRunRuntimeStore.TryRecordLeasedStepCompleteAsync);
+        };
+        sim.RunIndexAlone(1, 0);
+        var stored = await RemoveVersionAsync(sim, runId);
+        var before = (string.Join(",", sim.QueuedKeys), sim.Statuses(runId)["each.0.c"], sim.Statuses(runId).ContainsKey("each.0.e"));
+
+        // Act
+        sim.RunIndexAlone(1, 0);
+        var meanwhile = string.Join(",", sim.QueuedKeys);
+        ReplaceVersion(sim.Store, stored, stored);
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.Equal(("each.0.a", StepStatus.Skipped, false), before);
+        Assert.Equal("each.0.a", meanwhile);
+        Assert.Equal(["each.0.a", "each.0.e"], sim.Executions.Select(x => x.Key));
+        Assert.Equal("Succeeded", sim.RunStatus(runId));
+    }
+
+    [Fact]
+    public async Task ALateMessage_OfAStepThatWaits_IsNotKeptUntilTheVersionIsBack()
+    {
+        // Arrange - the first message has started a, and scheduled its next check
+        var (sim, runId) = await StartWithTwoMessagesOfAParkAsync(new StepCollection { ["a"] = Extra() });
+        sim.Outcome = static (_, _) => StepStatus.Pending;
+        sim.RunIndexAlone(1, 0);
+        await RemoveVersionAsync(sim, runId);
+        var before = sim.MessagesFor("each.0.a").Select(m => m.Inputs.ContainsKey("__park")).ToList();
+
+        // Act
+        sim.RunIndexAlone(1, 0);
+
+        // Assert
+        Assert.Equal([true, false], before);
+        Assert.DoesNotContain("__park", Assert.Single(sim.MessagesFor("each.0.a")).Inputs.Keys);
+    }
+
+    /// <summary>A run with a loop of one iteration whose step a was parked, and two messages of the sweep on their way to host 1, which can run it.</summary>
+    private static async Task<(InterleavingSim Sim, Guid RunId)> StartWithTwoMessagesOfAParkAsync(StepCollection steps)
+    {
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false, faultRate: 1e-9) { Pinning = new ManifestPinningOptions { Enabled = true }.PinAll() };
+        sim.MissingTypes[0] = ["Extra"];
+        var loop = Loop(1, steps);
+        loop.ForEach = new List<object?> { 1 };
+        var flow = Flow(FlowId, "1", new StepCollection { ["each"] = loop });
+        await sim.StartReplicaAsync(0, flow, recover: false);
+        await sim.StartReplicaAsync(1, flow, recover: false);
+        var runId = sim.Trigger(0);
+        sim.RunAlone(0, "each");
+        sim.RunAlone(0, "each.0.a");
+        Sweep(sim, flow);
+        Sweep(sim, flow);
+        Assert.Equal(["each.0.a", "each.0.a"], sim.QueuedKeys);
+        return (sim, runId);
+    }
+
+    /// <summary>Removes the version of a run from the store and from the memory of the hosts.</summary>
+    private static async Task<FlowManifestVersion> RemoveVersionAsync(InterleavingSim sim, Guid runId)
+    {
+        var stored = (await sim.Store.GetVersionAsync(FlowId, (await sim.Store.GetRunPinAsync(runId)).ManifestHash!))!;
+        ReplaceVersion(sim.Store, stored, null);
+        sim.ForgetVersions();
+        return stored;
+    }
+
+    [Fact]
     public async Task TwoMessagesOfOnePark_LookAtItAtTheSameTime_OnlyOneClaimsTheStep()
     {
         // Arrange

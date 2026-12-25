@@ -80,7 +80,7 @@ internal sealed partial class FlowOrchestratorEngine
         var message = new Delivery(Admission.Execute, registered, step, isRecheck, isRetry, hasParkId ? parkId : null);
         RunPin pin = default;
         RunManifest? manifest = null;
-        var isLate = false;
+        Guid? endedPark = null;
         try
         {
             if (HonoursPins)
@@ -97,7 +97,7 @@ internal sealed partial class FlowOrchestratorEngine
             if (message.ParkId is { } id
                 && ((HonoursPins && !pin.HasParks) || await _pinStore!.GetParkIdAsync(ctx.RunId, step.Key).ConfigureAwait(false) != id))
             {
-                isLate = !await HasStartedStepAsync(ctx, step.Key).ConfigureAwait(false);
+                endedPark = await HasStartedStepAsync(ctx, step.Key).ConfigureAwait(false) ? null : id;
                 message = message with { ParkId = null };
             }
 
@@ -117,9 +117,9 @@ internal sealed partial class FlowOrchestratorEngine
 
         message = message with { MayBeParked = pin.FlowVersion is not null, HasParks = pin.HasParks, Flow = manifest?.Flow ?? registered };
         var hasGraph = manifest is null or { Flow: not null };
-        if (isLate)
+        if (endedPark is not null)
         {
-            return await FinishOnlyAsync(ctx, message, stamp, hasGraph, isLate: true).ConfigureAwait(false);
+            return await FinishOnlyAsync(ctx, message, stamp, hasGraph, endedPark).ConfigureAwait(false);
         }
 
         if (manifest is null)
@@ -215,7 +215,8 @@ internal sealed partial class FlowOrchestratorEngine
             case ParkStepResult.RunTerminating:
                 return message with { Admission = Admission.EndOnly };
             default:
-                return await FinishOnlyAsync(ctx, message with { ParkId = null }, stamp, hasGraph, isLate: result == ParkStepResult.ParkEnded).ConfigureAwait(false);
+                return await FinishOnlyAsync(
+                    ctx, message with { ParkId = null }, stamp, hasGraph, endedPark: result == ParkStepResult.ParkEnded ? message.ParkId : null).ConfigureAwait(false);
         }
     }
 
@@ -253,15 +254,26 @@ internal sealed partial class FlowOrchestratorEngine
     /// <summary>
     /// A message that is not to claim its step continues the run from it if need be. Without the run's version, that has to wait until it is back.
     /// </summary>
-    private async Task<Delivery?> FinishOnlyAsync(IExecutionContext ctx, Delivery message, string? stamp, bool hasGraph, bool isLate)
+    /// <param name="ctx">Execution context of the run.</param>
+    /// <param name="message">The delivered message.</param>
+    /// <param name="stamp">The version its inputs were built from.</param>
+    /// <param name="hasGraph">Whether the run's version is there.</param>
+    /// <param name="endedPark">The park the message was sent for, when that was over and another message has started the step.</param>
+    /// <returns>What is left to do, or <see langword="null"/>.</returns>
+    private async Task<Delivery?> FinishOnlyAsync(IExecutionContext ctx, Delivery message, string? stamp, bool hasGraph, Guid? endedPark)
     {
         if (hasGraph)
         {
             return message with { Admission = Admission.ContinueOnly };
         }
 
-        // One that is late has nothing to finish, unless the runtime gives no ids: then it may be the one that had started the step.
-        if (isLate ? ctx.JobId is not null : message is { IsRecheck: true, IsRetry: false } && !await MayHaveExecutedAsync(ctx, message.Step.Key).ConfigureAwait(false))
+        if (message is { IsRecheck: true, IsRetry: false } && !await MayHaveExecutedAsync(ctx, message.Step.Key).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        // One that is late has nothing to finish before the step is over. Afterwards it may have gone on from the step while the version was there, and failed half way.
+        if (endedPark is not null && !message.IsRetry && !await IsRecordedTerminalAsync(ctx.RunId, message.Step.Key).ConfigureAwait(false))
         {
             return null;
         }
@@ -269,16 +281,24 @@ internal sealed partial class FlowOrchestratorEngine
         if (await _runtimeStore.GetRunStatusAsync(ctx.RunId).ConfigureAwait(false) == StepStatus.Running.ToString())
         {
             EngineLog.ContinuationWaitsForVersion(_logger, message.Step.Key, ctx.RunId);
-            await HandBackAsync(ctx, message, stamp, MissingGraphDelay).ConfigureAwait(false);
+            await HandBackAsync(ctx, message, stamp, MissingGraphDelay, endedPark).ConfigureAwait(false);
         }
 
         return null;
     }
 
     /// <summary>Has a message delivered again later, with the marks it came with, but as an ordinary one: without the id of its park.</summary>
-    private async Task HandBackAsync(IExecutionContext ctx, Delivery message, string? stamp, TimeSpan delay)
+    /// <remarks>
+    /// Except for one whose park was over (<paramref name="endedPark"/>). It has to be told from an ordinary one next time as well, which would start a second chain of polls.
+    /// </remarks>
+    private async Task HandBackAsync(IExecutionContext ctx, Delivery message, string? stamp, TimeSpan delay, Guid? endedPark = null)
     {
         message.Step.Inputs = await MarkAgainAsync(ctx, message, stamp).ConfigureAwait(false);
+        if (endedPark is { } id)
+        {
+            message.Step.Inputs[ReservedInputs.Park] = id.ToString();
+        }
+
         await PutBackAsync(ctx, _flows.Find(message.Flow.Id) ?? message.Flow, message.Step, delay).ConfigureAwait(false);
     }
 
