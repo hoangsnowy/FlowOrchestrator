@@ -55,3 +55,7 @@ FlowOrchestrator.Testing.RunStatus.Skipped = 5 -> FlowOrchestrator.Testing.RunSt
 FlowOrchestrator.Testing.RunStatus.Succeeded = 1 -> FlowOrchestrator.Testing.RunStatus
 FlowOrchestrator.Testing.RunStatus.TimedOut = 4 -> FlowOrchestrator.Testing.RunStatus
 static FlowOrchestrator.Testing.FlowTestHost.For<TFlow>() -> FlowOrchestrator.Testing.FlowTestHostBuilder<TFlow!>!
+FlowOrchestrator.Testing.FlowTestHost<TFlow>.DeployAsync<TNext>(System.Action<FlowOrchestrator.Testing.FlowTestHostBuilder<TNext!>!>? configure = null) -> System.Threading.Tasks.Task<FlowOrchestrator.Testing.FlowTestHost<TNext!>!>!
+FlowOrchestrator.Testing.FlowTestHost<TFlow>.SignalAsync(System.Guid runId, string! signalName, object? payload = null) -> System.Threading.Tasks.Task<FlowOrchestrator.Core.Storage.SignalDeliveryResult>!
+FlowOrchestrator.Testing.FlowTestHost<TFlow>.StartRunAsync(string! triggerKey = "manual", object? body = null, System.Collections.Generic.IDictionary<string!, string!>? headers = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Guid>!
+FlowOrchestrator.Testing.FlowTestHost<TFlow>.WaitForStepAsync(System.Guid runId, string! stepKey, FlowOrchestrator.Core.Abstractions.StepStatus status, System.TimeSpan? timeout = null) -> System.Threading.Tasks.Task!

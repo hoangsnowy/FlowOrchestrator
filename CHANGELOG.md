@@ -6,6 +6,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-25
+
 ### Added — pin the runs of a flow to the manifest they started on (#279)
 
 Until now a run always followed the latest manifest: deploy a changed flow, and the runs in flight went on with the new steps. You can now pin a flow, so

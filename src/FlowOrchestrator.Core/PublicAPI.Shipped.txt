@@ -1426,3 +1426,360 @@ FlowOrchestrator.Core.Storage.StepRetryReset
 FlowOrchestrator.Core.Storage.StepRetryReset.NotFailed = 0 -> FlowOrchestrator.Core.Storage.StepRetryReset
 FlowOrchestrator.Core.Storage.StepRetryReset.Reset = 1 -> FlowOrchestrator.Core.Storage.StepRetryReset
 FlowOrchestrator.Core.Storage.StepRetryReset.ResetAndRecorded = 2 -> FlowOrchestrator.Core.Storage.StepRetryReset
+FlowOrchestrator.Core.Abstractions.FlowDefinitionExtensions
+FlowOrchestrator.Core.Configuration.FlowOrchestratorBuilder.UseManifestPinning(System.Action<FlowOrchestrator.Core.Configuration.ManifestPinningOptions!>? configure = null) -> FlowOrchestrator.Core.Configuration.FlowOrchestratorBuilder!
+FlowOrchestrator.Core.Configuration.ManifestPinningOptions
+FlowOrchestrator.Core.Configuration.ManifestPinningOptions.Enabled.get -> bool
+FlowOrchestrator.Core.Configuration.ManifestPinningOptions.FollowLatest<TFlow>() -> FlowOrchestrator.Core.Configuration.ManifestPinningOptions!
+FlowOrchestrator.Core.Configuration.ManifestPinningOptions.ManifestPinningOptions() -> void
+FlowOrchestrator.Core.Configuration.ManifestPinningOptions.ParkMaxDelay.get -> System.TimeSpan
+FlowOrchestrator.Core.Configuration.ManifestPinningOptions.ParkMaxDelay.set -> void
+FlowOrchestrator.Core.Configuration.ManifestPinningOptions.ParkReportAfter.get -> System.TimeSpan
+FlowOrchestrator.Core.Configuration.ManifestPinningOptions.ParkReportAfter.set -> void
+FlowOrchestrator.Core.Configuration.ManifestPinningOptions.ParkTimeout.get -> System.TimeSpan?
+FlowOrchestrator.Core.Configuration.ManifestPinningOptions.ParkTimeout.set -> void
+FlowOrchestrator.Core.Configuration.ManifestPinningOptions.Pin<TFlow>() -> FlowOrchestrator.Core.Configuration.ManifestPinningOptions!
+FlowOrchestrator.Core.Configuration.ManifestPinningOptions.PinAll() -> FlowOrchestrator.Core.Configuration.ManifestPinningOptions!
+FlowOrchestrator.Core.Configuration.ManifestPinningOptions.RequireStepHandlers.get -> bool
+FlowOrchestrator.Core.Configuration.ManifestPinningOptions.RequireStepHandlers.set -> void
+FlowOrchestrator.Core.Execution.IFlowRunPinService
+FlowOrchestrator.Core.Execution.IFlowRunPinService.UnpinAsync(System.Guid runId, string! expectedManifestHash, string? requestedBy = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<FlowOrchestrator.Core.Storage.UnpinRunResult>!
+FlowOrchestrator.Core.Execution.IRunManifestResolver
+FlowOrchestrator.Core.Execution.IRunManifestResolver.ResolveAsync(System.Guid runId, System.Guid flowId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<FlowOrchestrator.Core.Execution.RunManifest!>
+FlowOrchestrator.Core.Execution.RunManifest
+FlowOrchestrator.Core.Execution.RunManifest.<Clone>$() -> FlowOrchestrator.Core.Execution.RunManifest!
+FlowOrchestrator.Core.Execution.RunManifest.Detail.get -> string?
+FlowOrchestrator.Core.Execution.RunManifest.Detail.init -> void
+FlowOrchestrator.Core.Execution.RunManifest.Equals(FlowOrchestrator.Core.Execution.RunManifest? other) -> bool
+FlowOrchestrator.Core.Execution.RunManifest.Flow.get -> FlowOrchestrator.Core.Abstractions.IFlowDefinition?
+FlowOrchestrator.Core.Execution.RunManifest.Flow.init -> void
+FlowOrchestrator.Core.Execution.RunManifest.HasParks.get -> bool
+FlowOrchestrator.Core.Execution.RunManifest.HasParks.init -> void
+FlowOrchestrator.Core.Execution.RunManifest.ManifestHash.get -> string?
+FlowOrchestrator.Core.Execution.RunManifest.ManifestHash.init -> void
+FlowOrchestrator.Core.Execution.RunManifest.RunManifest() -> void
+FlowOrchestrator.Core.Execution.RunManifest.Status.get -> FlowOrchestrator.Core.Execution.RunManifestStatus
+FlowOrchestrator.Core.Execution.RunManifest.Status.init -> void
+FlowOrchestrator.Core.Execution.RunManifestStatus
+FlowOrchestrator.Core.Execution.RunManifestStatus.FlowNotRegistered = 1 -> FlowOrchestrator.Core.Execution.RunManifestStatus
+FlowOrchestrator.Core.Execution.RunManifestStatus.IntegrityMismatch = 3 -> FlowOrchestrator.Core.Execution.RunManifestStatus
+FlowOrchestrator.Core.Execution.RunManifestStatus.Resolved = 0 -> FlowOrchestrator.Core.Execution.RunManifestStatus
+FlowOrchestrator.Core.Execution.RunManifestStatus.VersionMissing = 2 -> FlowOrchestrator.Core.Execution.RunManifestStatus
+FlowOrchestrator.Core.Execution.StepRetryOutcome.ManifestUnavailable = 3 -> FlowOrchestrator.Core.Execution.StepRetryOutcome
+FlowOrchestrator.Core.Notifications.RunBlockedEvent
+FlowOrchestrator.Core.Notifications.RunBlockedEvent.Detail.get -> string?
+FlowOrchestrator.Core.Notifications.RunBlockedEvent.Detail.init -> void
+FlowOrchestrator.Core.Notifications.RunBlockedEvent.Equals(FlowOrchestrator.Core.Notifications.RunBlockedEvent? other) -> bool
+FlowOrchestrator.Core.Notifications.RunBlockedEvent.FlowId.get -> System.Guid
+FlowOrchestrator.Core.Notifications.RunBlockedEvent.FlowId.init -> void
+FlowOrchestrator.Core.Notifications.RunBlockedEvent.Reason.get -> FlowOrchestrator.Core.Storage.RunBlockedReason
+FlowOrchestrator.Core.Notifications.RunBlockedEvent.Reason.init -> void
+FlowOrchestrator.Core.Notifications.RunBlockedEvent.RunBlockedEvent() -> void
+FlowOrchestrator.Core.Notifications.RunBlockedEvent.StepKey.get -> string!
+FlowOrchestrator.Core.Notifications.RunBlockedEvent.StepKey.init -> void
+FlowOrchestrator.Core.Notifications.RunUnpinnedEvent
+FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.Equals(FlowOrchestrator.Core.Notifications.RunUnpinnedEvent? other) -> bool
+FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.ManifestHash.get -> string!
+FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.ManifestHash.init -> void
+FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.RunUnpinnedEvent() -> void
+FlowOrchestrator.Core.Observability.FlowOrchestratorTelemetry.StepParkedCounter.get -> System.Diagnostics.Metrics.Counter<long>!
+FlowOrchestrator.Core.Storage.BlockedRunPage
+FlowOrchestrator.Core.Storage.BlockedRunPage.<Clone>$() -> FlowOrchestrator.Core.Storage.BlockedRunPage!
+FlowOrchestrator.Core.Storage.BlockedRunPage.BlockedRunPage() -> void
+FlowOrchestrator.Core.Storage.BlockedRunPage.Equals(FlowOrchestrator.Core.Storage.BlockedRunPage? other) -> bool
+FlowOrchestrator.Core.Storage.BlockedRunPage.Items.get -> System.Collections.Generic.IReadOnlyList<FlowOrchestrator.Core.Storage.BlockedStep!>!
+FlowOrchestrator.Core.Storage.BlockedRunPage.Items.init -> void
+FlowOrchestrator.Core.Storage.BlockedRunPage.TotalCount.get -> int
+FlowOrchestrator.Core.Storage.BlockedRunPage.TotalCount.init -> void
+FlowOrchestrator.Core.Storage.BlockedStep
+FlowOrchestrator.Core.Storage.BlockedStep.<Clone>$() -> FlowOrchestrator.Core.Storage.BlockedStep!
+FlowOrchestrator.Core.Storage.BlockedStep.BlockedStep() -> void
+FlowOrchestrator.Core.Storage.BlockedStep.Detail.get -> string?
+FlowOrchestrator.Core.Storage.BlockedStep.Detail.init -> void
+FlowOrchestrator.Core.Storage.BlockedStep.Equals(FlowOrchestrator.Core.Storage.BlockedStep? other) -> bool
+FlowOrchestrator.Core.Storage.BlockedStep.FirstParkedAt.get -> System.DateTimeOffset
+FlowOrchestrator.Core.Storage.BlockedStep.FirstParkedAt.init -> void
+FlowOrchestrator.Core.Storage.BlockedStep.FlowId.get -> System.Guid
+FlowOrchestrator.Core.Storage.BlockedStep.FlowId.init -> void
+FlowOrchestrator.Core.Storage.BlockedStep.IsReported.get -> bool
+FlowOrchestrator.Core.Storage.BlockedStep.IsReported.init -> void
+FlowOrchestrator.Core.Storage.BlockedStep.Reason.get -> FlowOrchestrator.Core.Storage.RunBlockedReason
+FlowOrchestrator.Core.Storage.BlockedStep.Reason.init -> void
+FlowOrchestrator.Core.Storage.BlockedStep.RunId.get -> System.Guid
+FlowOrchestrator.Core.Storage.BlockedStep.RunId.init -> void
+FlowOrchestrator.Core.Storage.BlockedStep.StepKey.get -> string!
+FlowOrchestrator.Core.Storage.BlockedStep.StepKey.init -> void
+FlowOrchestrator.Core.Storage.DuePark
+FlowOrchestrator.Core.Storage.DuePark.<Clone>$() -> FlowOrchestrator.Core.Storage.DuePark!
+FlowOrchestrator.Core.Storage.DuePark.Detail.get -> string?
+FlowOrchestrator.Core.Storage.DuePark.Detail.init -> void
+FlowOrchestrator.Core.Storage.DuePark.DuePark() -> void
+FlowOrchestrator.Core.Storage.DuePark.Equals(FlowOrchestrator.Core.Storage.DuePark? other) -> bool
+FlowOrchestrator.Core.Storage.DuePark.FlowId.get -> System.Guid
+FlowOrchestrator.Core.Storage.DuePark.FlowId.init -> void
+FlowOrchestrator.Core.Storage.DuePark.InputsJson.get -> string?
+FlowOrchestrator.Core.Storage.DuePark.InputsJson.init -> void
+FlowOrchestrator.Core.Storage.DuePark.ParkId.get -> System.Guid
+FlowOrchestrator.Core.Storage.DuePark.ParkId.init -> void
+FlowOrchestrator.Core.Storage.DuePark.ParkedFor.get -> System.TimeSpan
+FlowOrchestrator.Core.Storage.DuePark.ParkedFor.init -> void
+FlowOrchestrator.Core.Storage.DuePark.PrincipalId.get -> string?
+FlowOrchestrator.Core.Storage.DuePark.PrincipalId.init -> void
+FlowOrchestrator.Core.Storage.DuePark.Reason.get -> FlowOrchestrator.Core.Storage.RunBlockedReason
+FlowOrchestrator.Core.Storage.DuePark.Reason.init -> void
+FlowOrchestrator.Core.Storage.DuePark.ReportNow.get -> bool
+FlowOrchestrator.Core.Storage.DuePark.ReportNow.init -> void
+FlowOrchestrator.Core.Storage.DuePark.RunId.get -> System.Guid
+FlowOrchestrator.Core.Storage.DuePark.RunId.init -> void
+FlowOrchestrator.Core.Storage.DuePark.StepKey.get -> string!
+FlowOrchestrator.Core.Storage.DuePark.StepKey.init -> void
+FlowOrchestrator.Core.Storage.DuePark.StepType.get -> string!
+FlowOrchestrator.Core.Storage.DuePark.StepType.init -> void
+FlowOrchestrator.Core.Storage.FlowManifestVersion
+FlowOrchestrator.Core.Storage.FlowManifestVersion.<Clone>$() -> FlowOrchestrator.Core.Storage.FlowManifestVersion!
+FlowOrchestrator.Core.Storage.FlowManifestVersion.CreatedAt.get -> System.DateTimeOffset
+FlowOrchestrator.Core.Storage.FlowManifestVersion.CreatedAt.init -> void
+FlowOrchestrator.Core.Storage.FlowManifestVersion.Equals(FlowOrchestrator.Core.Storage.FlowManifestVersion? other) -> bool
+FlowOrchestrator.Core.Storage.FlowManifestVersion.FlowId.get -> System.Guid
+FlowOrchestrator.Core.Storage.FlowManifestVersion.FlowId.init -> void
+FlowOrchestrator.Core.Storage.FlowManifestVersion.FlowManifestVersion() -> void
+FlowOrchestrator.Core.Storage.FlowManifestVersion.FlowVersion.get -> string!
+FlowOrchestrator.Core.Storage.FlowManifestVersion.FlowVersion.init -> void
+FlowOrchestrator.Core.Storage.FlowManifestVersion.FormatVersion.get -> byte
+FlowOrchestrator.Core.Storage.FlowManifestVersion.FormatVersion.init -> void
+FlowOrchestrator.Core.Storage.FlowManifestVersion.ManifestHash.get -> string!
+FlowOrchestrator.Core.Storage.FlowManifestVersion.ManifestHash.init -> void
+FlowOrchestrator.Core.Storage.FlowManifestVersion.SnapshotJson.get -> string!
+FlowOrchestrator.Core.Storage.FlowManifestVersion.SnapshotJson.init -> void
+FlowOrchestrator.Core.Storage.FlowServerRecord.HonoursPins.get -> bool?
+FlowOrchestrator.Core.Storage.FlowServerRecord.HonoursPins.init -> void
+FlowOrchestrator.Core.Storage.FlowVersionUsage
+FlowOrchestrator.Core.Storage.FlowVersionUsage.<Clone>$() -> FlowOrchestrator.Core.Storage.FlowVersionUsage!
+FlowOrchestrator.Core.Storage.FlowVersionUsage.ActiveRuns.get -> int
+FlowOrchestrator.Core.Storage.FlowVersionUsage.ActiveRuns.init -> void
+FlowOrchestrator.Core.Storage.FlowVersionUsage.CreatedAt.get -> System.DateTimeOffset
+FlowOrchestrator.Core.Storage.FlowVersionUsage.CreatedAt.init -> void
+FlowOrchestrator.Core.Storage.FlowVersionUsage.Equals(FlowOrchestrator.Core.Storage.FlowVersionUsage? other) -> bool
+FlowOrchestrator.Core.Storage.FlowVersionUsage.FlowVersion.get -> string!
+FlowOrchestrator.Core.Storage.FlowVersionUsage.FlowVersion.init -> void
+FlowOrchestrator.Core.Storage.FlowVersionUsage.FlowVersionUsage() -> void
+FlowOrchestrator.Core.Storage.FlowVersionUsage.ManifestHash.get -> string!
+FlowOrchestrator.Core.Storage.FlowVersionUsage.ManifestHash.init -> void
+FlowOrchestrator.Core.Storage.IFlowManifestPinStore
+FlowOrchestrator.Core.Storage.IFlowManifestPinStore.ClearParkAsync(System.Guid runId, string! stepKey, FlowOrchestrator.Core.Storage.StepLease? lease, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+FlowOrchestrator.Core.Storage.IFlowManifestPinStore.CountPinnedRunsAsync(System.Collections.Generic.IReadOnlyCollection<System.Guid>! registeredFlowIds, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<FlowOrchestrator.Core.Storage.PinnedRunCounts!>!
+FlowOrchestrator.Core.Storage.IFlowManifestPinStore.GetBlockedRunsAsync(bool includeUnreported, int take, System.Guid? runId = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<FlowOrchestrator.Core.Storage.BlockedRunPage!>!
+FlowOrchestrator.Core.Storage.IFlowManifestPinStore.GetParkIdAsync(System.Guid runId, string! stepKey, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Guid?>!
+FlowOrchestrator.Core.Storage.IFlowManifestPinStore.GetRunPinAsync(System.Guid runId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<FlowOrchestrator.Core.Storage.RunPin>
+FlowOrchestrator.Core.Storage.IFlowManifestPinStore.GetVersionAsync(System.Guid flowId, string! manifestHash, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<FlowOrchestrator.Core.Storage.FlowManifestVersion?>!
+FlowOrchestrator.Core.Storage.IFlowManifestPinStore.GetVersionUsageAsync(System.Guid flowId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<FlowOrchestrator.Core.Storage.FlowVersionUsage!>!>!
+FlowOrchestrator.Core.Storage.IFlowManifestPinStore.LeaseDueParksAsync(System.Collections.Generic.IReadOnlyCollection<System.Guid>! registeredFlowIds, FlowOrchestrator.Core.Storage.ParkSchedule! schedule, int maxCount, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<FlowOrchestrator.Core.Storage.DuePark!>!>!
+FlowOrchestrator.Core.Storage.IFlowManifestPinStore.ParkStepAsync(FlowOrchestrator.Core.Storage.StepPark! park, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<FlowOrchestrator.Core.Storage.ParkStepResult>!
+FlowOrchestrator.Core.Storage.IFlowManifestPinStore.SaveVersionAsync(FlowOrchestrator.Core.Storage.FlowManifestVersion! version, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+FlowOrchestrator.Core.Storage.IFlowManifestPinStore.StartPinnedRunAsync(FlowOrchestrator.Core.Storage.PinnedRunStart! run, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<FlowOrchestrator.Core.Storage.PinnedRunStartResult>!
+FlowOrchestrator.Core.Storage.IFlowManifestPinStore.TryClaimParkedStepAsync(System.Guid runId, string! stepKey, System.Guid parkId, string! ownerId, System.TimeSpan? leaseDuration, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<FlowOrchestrator.Core.Storage.ParkedStepClaim>!
+FlowOrchestrator.Core.Storage.IFlowManifestPinStore.TryUnpinRunAsync(System.Guid runId, string! expectedHash, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<FlowOrchestrator.Core.Storage.UnpinRunResult>!
+FlowOrchestrator.Core.Storage.IFlowManifestPinStore.WakeParksAsync(System.Guid runId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+FlowOrchestrator.Core.Storage.IFlowRunRuntimeStore.LeaseExpiredStepLeasesAsync(System.Collections.Generic.IReadOnlyCollection<System.Guid>! registeredFlowIds, System.TimeSpan redeliveryBackoff, int maxCount) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<FlowOrchestrator.Core.Storage.ExpiredStepLease!>!>!
+FlowOrchestrator.Core.Storage.IFlowRunStore.AnnotateDispatchAsync(System.Guid runId, string! stepKey, System.Guid token, string! jobId, System.Threading.CancellationToken ct) -> System.Threading.Tasks.Task!
+FlowOrchestrator.Core.Storage.IFlowRunStore.LeaseUnsentDispatchesAsync(System.Collections.Generic.IReadOnlyCollection<System.Guid>! registeredFlowIds, System.TimeSpan minimumAge, int maxCount, System.Threading.CancellationToken ct) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<FlowOrchestrator.Core.Storage.UnsentDispatch!>!>!
+FlowOrchestrator.Core.Storage.IFlowRunStore.ReleaseDispatchAsync(System.Guid runId, string! stepKey, System.Guid token, System.Threading.CancellationToken ct) -> System.Threading.Tasks.Task!
+FlowOrchestrator.Core.Storage.IFlowRunStore.RenewDispatchAsync(System.Guid runId, string! stepKey, System.Guid token, System.Threading.CancellationToken ct) -> System.Threading.Tasks.Task<bool>!
+FlowOrchestrator.Core.Storage.IFlowRunStore.TryRecordDispatchAsync(System.Guid runId, string! stepKey, System.Guid token, System.Threading.CancellationToken ct) -> System.Threading.Tasks.Task<bool>!
+FlowOrchestrator.Core.Storage.IFlowRunStore.TryRecordLeasedStepStartAsync(FlowOrchestrator.Core.Storage.StepLease! lease, string! stepType, string? inputJson, string? jobId, string? serverId) -> System.Threading.Tasks.Task<bool>!
+FlowOrchestrator.Core.Storage.IFlowSignalStore.DeliverSignalAsync(System.Guid runId, string! signalName, string! payloadJson, System.Guid dispatchToken, System.Threading.CancellationToken ct) -> System.Threading.Tasks.ValueTask<FlowOrchestrator.Core.Storage.SignalDeliveryResult>
+FlowOrchestrator.Core.Storage.ParkSchedule
+FlowOrchestrator.Core.Storage.ParkSchedule.<Clone>$() -> FlowOrchestrator.Core.Storage.ParkSchedule!
+FlowOrchestrator.Core.Storage.ParkSchedule.Equals(FlowOrchestrator.Core.Storage.ParkSchedule? other) -> bool
+FlowOrchestrator.Core.Storage.ParkSchedule.MaxDelay.get -> System.TimeSpan
+FlowOrchestrator.Core.Storage.ParkSchedule.MaxDelay.init -> void
+FlowOrchestrator.Core.Storage.ParkSchedule.MinDelay.get -> System.TimeSpan
+FlowOrchestrator.Core.Storage.ParkSchedule.MinDelay.init -> void
+FlowOrchestrator.Core.Storage.ParkSchedule.ParkSchedule() -> void
+FlowOrchestrator.Core.Storage.ParkSchedule.ReportAfter.get -> System.TimeSpan
+FlowOrchestrator.Core.Storage.ParkSchedule.ReportAfter.init -> void
+FlowOrchestrator.Core.Storage.ParkStepResult
+FlowOrchestrator.Core.Storage.ParkStepResult.AlreadyParked = 5 -> FlowOrchestrator.Core.Storage.ParkStepResult
+FlowOrchestrator.Core.Storage.ParkStepResult.ParkEnded = 3 -> FlowOrchestrator.Core.Storage.ParkStepResult
+FlowOrchestrator.Core.Storage.ParkStepResult.Parked = 6 -> FlowOrchestrator.Core.Storage.ParkStepResult
+FlowOrchestrator.Core.Storage.ParkStepResult.RunEnded = 0 -> FlowOrchestrator.Core.Storage.ParkStepResult
+FlowOrchestrator.Core.Storage.ParkStepResult.RunTerminating = 4 -> FlowOrchestrator.Core.Storage.ParkStepResult
+FlowOrchestrator.Core.Storage.ParkStepResult.StepFinished = 1 -> FlowOrchestrator.Core.Storage.ParkStepResult
+FlowOrchestrator.Core.Storage.ParkStepResult.StepRunning = 2 -> FlowOrchestrator.Core.Storage.ParkStepResult
+FlowOrchestrator.Core.Storage.ParkedStepClaim
+FlowOrchestrator.Core.Storage.ParkedStepClaim.Claimed.get -> bool
+FlowOrchestrator.Core.Storage.ParkedStepClaim.Claimed.init -> void
+FlowOrchestrator.Core.Storage.ParkedStepClaim.Equals(FlowOrchestrator.Core.Storage.ParkedStepClaim other) -> bool
+FlowOrchestrator.Core.Storage.ParkedStepClaim.Lease.get -> FlowOrchestrator.Core.Storage.StepLease?
+FlowOrchestrator.Core.Storage.ParkedStepClaim.Lease.init -> void
+FlowOrchestrator.Core.Storage.ParkedStepClaim.ParkedStepClaim() -> void
+FlowOrchestrator.Core.Storage.PinnedRunCounts
+FlowOrchestrator.Core.Storage.PinnedRunCounts.<Clone>$() -> FlowOrchestrator.Core.Storage.PinnedRunCounts!
+FlowOrchestrator.Core.Storage.PinnedRunCounts.Equals(FlowOrchestrator.Core.Storage.PinnedRunCounts? other) -> bool
+FlowOrchestrator.Core.Storage.PinnedRunCounts.OfOtherFlows.get -> int
+FlowOrchestrator.Core.Storage.PinnedRunCounts.OfOtherFlows.init -> void
+FlowOrchestrator.Core.Storage.PinnedRunCounts.OfRegisteredFlows.get -> int
+FlowOrchestrator.Core.Storage.PinnedRunCounts.OfRegisteredFlows.init -> void
+FlowOrchestrator.Core.Storage.PinnedRunCounts.PinnedRunCounts() -> void
+FlowOrchestrator.Core.Storage.PinnedRunStart
+FlowOrchestrator.Core.Storage.PinnedRunStart.<Clone>$() -> FlowOrchestrator.Core.Storage.PinnedRunStart!
+FlowOrchestrator.Core.Storage.PinnedRunStart.Equals(FlowOrchestrator.Core.Storage.PinnedRunStart? other) -> bool
+FlowOrchestrator.Core.Storage.PinnedRunStart.FlowId.get -> System.Guid
+FlowOrchestrator.Core.Storage.PinnedRunStart.FlowId.init -> void
+FlowOrchestrator.Core.Storage.PinnedRunStart.FlowName.get -> string!
+FlowOrchestrator.Core.Storage.PinnedRunStart.FlowName.init -> void
+FlowOrchestrator.Core.Storage.PinnedRunStart.FlowVersion.get -> string!
+FlowOrchestrator.Core.Storage.PinnedRunStart.FlowVersion.init -> void
+FlowOrchestrator.Core.Storage.PinnedRunStart.JobId.get -> string?
+FlowOrchestrator.Core.Storage.PinnedRunStart.JobId.init -> void
+FlowOrchestrator.Core.Storage.PinnedRunStart.ManifestHash.get -> string!
+FlowOrchestrator.Core.Storage.PinnedRunStart.ManifestHash.init -> void
+FlowOrchestrator.Core.Storage.PinnedRunStart.PinnedRunStart() -> void
+FlowOrchestrator.Core.Storage.PinnedRunStart.RunId.get -> System.Guid
+FlowOrchestrator.Core.Storage.PinnedRunStart.RunId.init -> void
+FlowOrchestrator.Core.Storage.PinnedRunStart.SourceRunId.get -> System.Guid?
+FlowOrchestrator.Core.Storage.PinnedRunStart.SourceRunId.init -> void
+FlowOrchestrator.Core.Storage.PinnedRunStart.TriggerDataJson.get -> string?
+FlowOrchestrator.Core.Storage.PinnedRunStart.TriggerDataJson.init -> void
+FlowOrchestrator.Core.Storage.PinnedRunStart.TriggerKey.get -> string!
+FlowOrchestrator.Core.Storage.PinnedRunStart.TriggerKey.init -> void
+FlowOrchestrator.Core.Storage.PinnedRunStartResult
+FlowOrchestrator.Core.Storage.PinnedRunStartResult.AlreadyStarted = 1 -> FlowOrchestrator.Core.Storage.PinnedRunStartResult
+FlowOrchestrator.Core.Storage.PinnedRunStartResult.RunIdInUse = 2 -> FlowOrchestrator.Core.Storage.PinnedRunStartResult
+FlowOrchestrator.Core.Storage.PinnedRunStartResult.Started = 0 -> FlowOrchestrator.Core.Storage.PinnedRunStartResult
+FlowOrchestrator.Core.Storage.RunBlockedReason
+FlowOrchestrator.Core.Storage.RunBlockedReason.IntegrityMismatch = 3 -> FlowOrchestrator.Core.Storage.RunBlockedReason
+FlowOrchestrator.Core.Storage.RunBlockedReason.MissingHandler = 1 -> FlowOrchestrator.Core.Storage.RunBlockedReason
+FlowOrchestrator.Core.Storage.RunBlockedReason.VersionMissing = 2 -> FlowOrchestrator.Core.Storage.RunBlockedReason
+FlowOrchestrator.Core.Storage.RunPin
+FlowOrchestrator.Core.Storage.RunPin.Equals(FlowOrchestrator.Core.Storage.RunPin other) -> bool
+FlowOrchestrator.Core.Storage.RunPin.FlowVersion.get -> string?
+FlowOrchestrator.Core.Storage.RunPin.FlowVersion.init -> void
+FlowOrchestrator.Core.Storage.RunPin.HasParks.get -> bool
+FlowOrchestrator.Core.Storage.RunPin.HasParks.init -> void
+FlowOrchestrator.Core.Storage.RunPin.ManifestHash.get -> string?
+FlowOrchestrator.Core.Storage.RunPin.ManifestHash.init -> void
+FlowOrchestrator.Core.Storage.RunPin.RunExists.get -> bool
+FlowOrchestrator.Core.Storage.RunPin.RunExists.init -> void
+FlowOrchestrator.Core.Storage.RunPin.RunPin() -> void
+FlowOrchestrator.Core.Storage.SignalDeliveryResult.IsDispatchRecorded.get -> bool
+FlowOrchestrator.Core.Storage.SignalDeliveryResult.IsDispatchRecorded.init -> void
+FlowOrchestrator.Core.Storage.StepPark
+FlowOrchestrator.Core.Storage.StepPark.<Clone>$() -> FlowOrchestrator.Core.Storage.StepPark!
+FlowOrchestrator.Core.Storage.StepPark.Detail.get -> string?
+FlowOrchestrator.Core.Storage.StepPark.Detail.init -> void
+FlowOrchestrator.Core.Storage.StepPark.Equals(FlowOrchestrator.Core.Storage.StepPark? other) -> bool
+FlowOrchestrator.Core.Storage.StepPark.FirstDelay.get -> System.TimeSpan
+FlowOrchestrator.Core.Storage.StepPark.FirstDelay.init -> void
+FlowOrchestrator.Core.Storage.StepPark.FlowId.get -> System.Guid
+FlowOrchestrator.Core.Storage.StepPark.FlowId.init -> void
+FlowOrchestrator.Core.Storage.StepPark.InputsJson.get -> string?
+FlowOrchestrator.Core.Storage.StepPark.InputsJson.init -> void
+FlowOrchestrator.Core.Storage.StepPark.ParkId.get -> System.Guid?
+FlowOrchestrator.Core.Storage.StepPark.ParkId.init -> void
+FlowOrchestrator.Core.Storage.StepPark.PrincipalId.get -> string?
+FlowOrchestrator.Core.Storage.StepPark.PrincipalId.init -> void
+FlowOrchestrator.Core.Storage.StepPark.Reason.get -> FlowOrchestrator.Core.Storage.RunBlockedReason
+FlowOrchestrator.Core.Storage.StepPark.Reason.init -> void
+FlowOrchestrator.Core.Storage.StepPark.RunId.get -> System.Guid
+FlowOrchestrator.Core.Storage.StepPark.RunId.init -> void
+FlowOrchestrator.Core.Storage.StepPark.StepKey.get -> string!
+FlowOrchestrator.Core.Storage.StepPark.StepKey.init -> void
+FlowOrchestrator.Core.Storage.StepPark.StepPark() -> void
+FlowOrchestrator.Core.Storage.StepPark.StepType.get -> string!
+FlowOrchestrator.Core.Storage.StepPark.StepType.init -> void
+FlowOrchestrator.Core.Storage.StepRetry.DispatchToken.get -> System.Guid
+FlowOrchestrator.Core.Storage.StepRetry.DispatchToken.init -> void
+FlowOrchestrator.Core.Storage.UnpinRunResult
+FlowOrchestrator.Core.Storage.UnpinRunResult.AlreadyUnpinned = 1 -> FlowOrchestrator.Core.Storage.UnpinRunResult
+FlowOrchestrator.Core.Storage.UnpinRunResult.Conflict = 2 -> FlowOrchestrator.Core.Storage.UnpinRunResult
+FlowOrchestrator.Core.Storage.UnpinRunResult.NotFound = 4 -> FlowOrchestrator.Core.Storage.UnpinRunResult
+FlowOrchestrator.Core.Storage.UnpinRunResult.NotRunning = 3 -> FlowOrchestrator.Core.Storage.UnpinRunResult
+FlowOrchestrator.Core.Storage.UnpinRunResult.Unpinned = 0 -> FlowOrchestrator.Core.Storage.UnpinRunResult
+FlowOrchestrator.Core.Storage.UnsentDispatch.DispatchToken.get -> System.Guid
+FlowOrchestrator.Core.Storage.UnsentDispatch.DispatchToken.init -> void
+override FlowOrchestrator.Core.Execution.RunManifest.Equals(object? obj) -> bool
+override FlowOrchestrator.Core.Execution.RunManifest.GetHashCode() -> int
+override FlowOrchestrator.Core.Execution.RunManifest.ToString() -> string!
+override FlowOrchestrator.Core.Notifications.RunBlockedEvent.<Clone>$() -> FlowOrchestrator.Core.Notifications.RunBlockedEvent!
+override FlowOrchestrator.Core.Notifications.RunBlockedEvent.Equals(object? obj) -> bool
+override FlowOrchestrator.Core.Notifications.RunBlockedEvent.GetHashCode() -> int
+override FlowOrchestrator.Core.Notifications.RunBlockedEvent.ToString() -> string!
+override FlowOrchestrator.Core.Notifications.RunBlockedEvent.Type.get -> string!
+override FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.<Clone>$() -> FlowOrchestrator.Core.Notifications.RunUnpinnedEvent!
+override FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.Equals(object? obj) -> bool
+override FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.GetHashCode() -> int
+override FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.ToString() -> string!
+override FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.Type.get -> string!
+override FlowOrchestrator.Core.Storage.BlockedRunPage.Equals(object? obj) -> bool
+override FlowOrchestrator.Core.Storage.BlockedRunPage.GetHashCode() -> int
+override FlowOrchestrator.Core.Storage.BlockedRunPage.ToString() -> string!
+override FlowOrchestrator.Core.Storage.BlockedStep.Equals(object? obj) -> bool
+override FlowOrchestrator.Core.Storage.BlockedStep.GetHashCode() -> int
+override FlowOrchestrator.Core.Storage.BlockedStep.ToString() -> string!
+override FlowOrchestrator.Core.Storage.DuePark.Equals(object? obj) -> bool
+override FlowOrchestrator.Core.Storage.DuePark.GetHashCode() -> int
+override FlowOrchestrator.Core.Storage.DuePark.ToString() -> string!
+override FlowOrchestrator.Core.Storage.FlowManifestVersion.Equals(object? obj) -> bool
+override FlowOrchestrator.Core.Storage.FlowManifestVersion.GetHashCode() -> int
+override FlowOrchestrator.Core.Storage.FlowManifestVersion.ToString() -> string!
+override FlowOrchestrator.Core.Storage.FlowVersionUsage.Equals(object? obj) -> bool
+override FlowOrchestrator.Core.Storage.FlowVersionUsage.GetHashCode() -> int
+override FlowOrchestrator.Core.Storage.FlowVersionUsage.ToString() -> string!
+override FlowOrchestrator.Core.Storage.ParkSchedule.Equals(object? obj) -> bool
+override FlowOrchestrator.Core.Storage.ParkSchedule.GetHashCode() -> int
+override FlowOrchestrator.Core.Storage.ParkSchedule.ToString() -> string!
+override FlowOrchestrator.Core.Storage.ParkedStepClaim.GetHashCode() -> int
+override FlowOrchestrator.Core.Storage.PinnedRunCounts.Equals(object? obj) -> bool
+override FlowOrchestrator.Core.Storage.PinnedRunCounts.GetHashCode() -> int
+override FlowOrchestrator.Core.Storage.PinnedRunCounts.ToString() -> string!
+override FlowOrchestrator.Core.Storage.PinnedRunStart.Equals(object? obj) -> bool
+override FlowOrchestrator.Core.Storage.PinnedRunStart.GetHashCode() -> int
+override FlowOrchestrator.Core.Storage.PinnedRunStart.ToString() -> string!
+override FlowOrchestrator.Core.Storage.RunPin.GetHashCode() -> int
+override FlowOrchestrator.Core.Storage.StepPark.Equals(object? obj) -> bool
+override FlowOrchestrator.Core.Storage.StepPark.GetHashCode() -> int
+override FlowOrchestrator.Core.Storage.StepPark.ToString() -> string!
+override sealed FlowOrchestrator.Core.Notifications.RunBlockedEvent.Equals(FlowOrchestrator.Core.Notifications.FlowLifecycleEvent? other) -> bool
+override sealed FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.Equals(FlowOrchestrator.Core.Notifications.FlowLifecycleEvent? other) -> bool
+static FlowOrchestrator.Core.Abstractions.FlowDefinitionExtensions.GetRegisteredDefinition(this FlowOrchestrator.Core.Abstractions.IFlowDefinition! flow) -> FlowOrchestrator.Core.Abstractions.IFlowDefinition!
+static FlowOrchestrator.Core.Execution.RunManifest.operator !=(FlowOrchestrator.Core.Execution.RunManifest? left, FlowOrchestrator.Core.Execution.RunManifest? right) -> bool
+static FlowOrchestrator.Core.Execution.RunManifest.operator ==(FlowOrchestrator.Core.Execution.RunManifest? left, FlowOrchestrator.Core.Execution.RunManifest? right) -> bool
+static FlowOrchestrator.Core.Notifications.RunBlockedEvent.operator !=(FlowOrchestrator.Core.Notifications.RunBlockedEvent? left, FlowOrchestrator.Core.Notifications.RunBlockedEvent? right) -> bool
+static FlowOrchestrator.Core.Notifications.RunBlockedEvent.operator ==(FlowOrchestrator.Core.Notifications.RunBlockedEvent? left, FlowOrchestrator.Core.Notifications.RunBlockedEvent? right) -> bool
+static FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.operator !=(FlowOrchestrator.Core.Notifications.RunUnpinnedEvent? left, FlowOrchestrator.Core.Notifications.RunUnpinnedEvent? right) -> bool
+static FlowOrchestrator.Core.Notifications.RunUnpinnedEvent.operator ==(FlowOrchestrator.Core.Notifications.RunUnpinnedEvent? left, FlowOrchestrator.Core.Notifications.RunUnpinnedEvent? right) -> bool
+static FlowOrchestrator.Core.Storage.BlockedRunPage.operator !=(FlowOrchestrator.Core.Storage.BlockedRunPage? left, FlowOrchestrator.Core.Storage.BlockedRunPage? right) -> bool
+static FlowOrchestrator.Core.Storage.BlockedRunPage.operator ==(FlowOrchestrator.Core.Storage.BlockedRunPage? left, FlowOrchestrator.Core.Storage.BlockedRunPage? right) -> bool
+static FlowOrchestrator.Core.Storage.BlockedStep.operator !=(FlowOrchestrator.Core.Storage.BlockedStep? left, FlowOrchestrator.Core.Storage.BlockedStep? right) -> bool
+static FlowOrchestrator.Core.Storage.BlockedStep.operator ==(FlowOrchestrator.Core.Storage.BlockedStep? left, FlowOrchestrator.Core.Storage.BlockedStep? right) -> bool
+static FlowOrchestrator.Core.Storage.DuePark.operator !=(FlowOrchestrator.Core.Storage.DuePark? left, FlowOrchestrator.Core.Storage.DuePark? right) -> bool
+static FlowOrchestrator.Core.Storage.DuePark.operator ==(FlowOrchestrator.Core.Storage.DuePark? left, FlowOrchestrator.Core.Storage.DuePark? right) -> bool
+static FlowOrchestrator.Core.Storage.FlowManifestVersion.operator !=(FlowOrchestrator.Core.Storage.FlowManifestVersion? left, FlowOrchestrator.Core.Storage.FlowManifestVersion? right) -> bool
+static FlowOrchestrator.Core.Storage.FlowManifestVersion.operator ==(FlowOrchestrator.Core.Storage.FlowManifestVersion? left, FlowOrchestrator.Core.Storage.FlowManifestVersion? right) -> bool
+static FlowOrchestrator.Core.Storage.FlowVersionUsage.operator !=(FlowOrchestrator.Core.Storage.FlowVersionUsage? left, FlowOrchestrator.Core.Storage.FlowVersionUsage? right) -> bool
+static FlowOrchestrator.Core.Storage.FlowVersionUsage.operator ==(FlowOrchestrator.Core.Storage.FlowVersionUsage? left, FlowOrchestrator.Core.Storage.FlowVersionUsage? right) -> bool
+static FlowOrchestrator.Core.Storage.ParkSchedule.operator !=(FlowOrchestrator.Core.Storage.ParkSchedule? left, FlowOrchestrator.Core.Storage.ParkSchedule? right) -> bool
+static FlowOrchestrator.Core.Storage.ParkSchedule.operator ==(FlowOrchestrator.Core.Storage.ParkSchedule? left, FlowOrchestrator.Core.Storage.ParkSchedule? right) -> bool
+static FlowOrchestrator.Core.Storage.ParkedStepClaim.operator !=(FlowOrchestrator.Core.Storage.ParkedStepClaim left, FlowOrchestrator.Core.Storage.ParkedStepClaim right) -> bool
+static FlowOrchestrator.Core.Storage.ParkedStepClaim.operator ==(FlowOrchestrator.Core.Storage.ParkedStepClaim left, FlowOrchestrator.Core.Storage.ParkedStepClaim right) -> bool
+static FlowOrchestrator.Core.Storage.PinnedRunCounts.operator !=(FlowOrchestrator.Core.Storage.PinnedRunCounts? left, FlowOrchestrator.Core.Storage.PinnedRunCounts? right) -> bool
+static FlowOrchestrator.Core.Storage.PinnedRunCounts.operator ==(FlowOrchestrator.Core.Storage.PinnedRunCounts? left, FlowOrchestrator.Core.Storage.PinnedRunCounts? right) -> bool
+static FlowOrchestrator.Core.Storage.PinnedRunStart.operator !=(FlowOrchestrator.Core.Storage.PinnedRunStart? left, FlowOrchestrator.Core.Storage.PinnedRunStart? right) -> bool
+static FlowOrchestrator.Core.Storage.PinnedRunStart.operator ==(FlowOrchestrator.Core.Storage.PinnedRunStart? left, FlowOrchestrator.Core.Storage.PinnedRunStart? right) -> bool
+static FlowOrchestrator.Core.Storage.RunPin.operator !=(FlowOrchestrator.Core.Storage.RunPin left, FlowOrchestrator.Core.Storage.RunPin right) -> bool
+static FlowOrchestrator.Core.Storage.RunPin.operator ==(FlowOrchestrator.Core.Storage.RunPin left, FlowOrchestrator.Core.Storage.RunPin right) -> bool
+static FlowOrchestrator.Core.Storage.StepPark.operator !=(FlowOrchestrator.Core.Storage.StepPark? left, FlowOrchestrator.Core.Storage.StepPark? right) -> bool
+static FlowOrchestrator.Core.Storage.StepPark.operator ==(FlowOrchestrator.Core.Storage.StepPark? left, FlowOrchestrator.Core.Storage.StepPark? right) -> bool
+static readonly FlowOrchestrator.Core.Observability.LogEvents.HostIgnoresPins -> Microsoft.Extensions.Logging.EventId
+static readonly FlowOrchestrator.Core.Observability.LogEvents.ManifestIntegrityMismatch -> Microsoft.Extensions.Logging.EventId
+static readonly FlowOrchestrator.Core.Observability.LogEvents.OtherHostsIgnorePins -> Microsoft.Extensions.Logging.EventId
+static readonly FlowOrchestrator.Core.Observability.LogEvents.ParkTimedOut -> Microsoft.Extensions.Logging.EventId
+static readonly FlowOrchestrator.Core.Observability.LogEvents.PinnedRunsOfUnknownFlows -> Microsoft.Extensions.Logging.EventId
+static readonly FlowOrchestrator.Core.Observability.LogEvents.RunBlocked -> Microsoft.Extensions.Logging.EventId
+static readonly FlowOrchestrator.Core.Observability.LogEvents.RunUnpinned -> Microsoft.Extensions.Logging.EventId
+static readonly FlowOrchestrator.Core.Observability.LogEvents.StepParked -> Microsoft.Extensions.Logging.EventId
+~override FlowOrchestrator.Core.Storage.ParkedStepClaim.Equals(object obj) -> bool
+~override FlowOrchestrator.Core.Storage.ParkedStepClaim.ToString() -> string
+~override FlowOrchestrator.Core.Storage.RunPin.Equals(object obj) -> bool
+~override FlowOrchestrator.Core.Storage.RunPin.ToString() -> string
