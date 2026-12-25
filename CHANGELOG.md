@@ -100,6 +100,14 @@ Twice a minute, every host looks for steps that were never sent, and for those w
 index of that kind, and read every active run or the whole history of steps instead: with a million steps up to 16,000 pages and 0.2 seconds of CPU time for each look. It now reads 3 pages, however long the
 history is. This affected 2.0 and 2.1 on SQL Server.
 
+- **The indexes `IX_FlowStepDispatches_Unsent` and `IX_FlowStepLeases_Live` have to exist, and under these names.** The sweeps fail without them. A host that starts creates them again when somebody has dropped them,
+  for example because they looked unused. If you manage the schema yourself, check both before you upgrade.
+
+### Fixed — a step taken over from a dead worker could be left alone
+
+When the database failed just as another worker took the step over, and the queue then gave its message up, nobody had the step any more, and the run stayed `Running`. The sweep for unsent steps now sends it
+again after about a minute. This affected 2.0 and 2.1, and was found by reading the code.
+
 ### Fixed — a warning that a worker had died, for every look at a waiting step
 
 Each look at a step that polls, each wake-up by a signal and each retry logged warning 3030, that the worker of the step had stopped renewing its lease, and set the tag `flow.step.lease_taken_over`. No worker had

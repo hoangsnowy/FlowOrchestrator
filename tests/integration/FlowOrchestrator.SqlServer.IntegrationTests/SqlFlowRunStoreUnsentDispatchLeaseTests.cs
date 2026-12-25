@@ -2,6 +2,7 @@ using Dapper;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Storage;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace FlowOrchestrator.SqlServer.Tests;
 
@@ -130,6 +131,25 @@ public sealed partial class SqlFlowRunStoreTests
         Assert.Empty(expired);
         Assert.Equal(3, pagesRead.Count);
         Assert.True(pagesRead.TrueForAll(read => read.Pages <= 20), string.Join(Environment.NewLine, pagesRead));
+    }
+
+    [Fact]
+    public async Task Indexes_that_the_sweeps_name_are_created_again_when_a_host_starts_without_them()
+    {
+        // Arrange — somebody has dropped them, because they are nearly always empty and looked unused
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.ExecuteAsync("DROP INDEX IX_FlowStepLeases_Live ON FlowStepLeases; DROP INDEX IX_FlowStepDispatches_Unsent ON FlowStepDispatches;");
+
+        // Act
+        await new FlowOrchestratorSqlMigrator(_connectionString, NullLogger<FlowOrchestratorSqlMigrator>.Instance).StartAsync(CancellationToken.None);
+        var failure = await Record.ExceptionAsync(async () =>
+        {
+            await _store.LeaseUnsentDispatchesAsync([Guid.NewGuid()], UnsentTimeout, 1, CancellationToken.None);
+            await _store.LeaseExpiredStepLeasesAsync([Guid.NewGuid()], UnsentTimeout, 1);
+        });
+
+        // Assert
+        Assert.Null(failure);
     }
 
     [Fact]

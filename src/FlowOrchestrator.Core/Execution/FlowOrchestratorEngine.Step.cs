@@ -155,7 +155,7 @@ internal sealed partial class FlowOrchestratorEngine
             catch (Exception)
             {
                 // Catch-all-and-rethrow: never swallowed, cancellation included.
-                await ReleaseAfterFailedStartAsync(ctx.RunId, step.Key, lease, isToBeSentAgain: isRetry || isRecheck, isParked: message.ParkId is not null).ConfigureAwait(false);
+                await ReleaseAfterFailedStartAsync(ctx.RunId, step.Key, lease, isToBeSentAgain: isRetry || isRecheck || lease is { Fence: > 1 }, isParked: message.ParkId is not null).ConfigureAwait(false);
                 throw;
             }
 
@@ -222,7 +222,7 @@ internal sealed partial class FlowOrchestratorEngine
                 // Catch-all-and-rethrow, as above: logged, released, never swallowed.
                 EngineLog.StepStartTrackingFailed(_logger, ex);
                 await ReleaseAfterFailedStartAsync(
-                    ctx.RunId, step.Key, lease, isToBeSentAgain: hasStarted || isRetry || isRecheck, isParked: message.ParkId is not null && !hasStarted).ConfigureAwait(false);
+                    ctx.RunId, step.Key, lease, isToBeSentAgain: hasStarted || isRetry || isRecheck || lease is { Fence: > 1 }, isParked: message.ParkId is not null && !hasStarted).ConfigureAwait(false);
                 throw;
             }
 
@@ -1022,7 +1022,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="runId">The run owning the step.</param>
     /// <param name="stepKey">The step whose start failed.</param>
     /// <param name="lease">The attempt's lease; <see langword="null"/> when leases are off.</param>
-    /// <param name="isToBeSentAgain">Whether the unsent-dispatch sweep has to find the step, because it has a status row: it was retried, or waits.</param>
+    /// <param name="isToBeSentAgain">Whether the unsent-dispatch sweep has to find the step, because it has, or may have, a status row: it was retried, waits, or somebody had it before.</param>
     /// <param name="isParked">
     /// Whether the step is still parked. Its park brings it back then, and its ledger row keeps the run open until it does.
     /// </param>

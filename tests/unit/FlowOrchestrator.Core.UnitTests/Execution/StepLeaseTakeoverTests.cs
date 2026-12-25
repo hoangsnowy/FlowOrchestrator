@@ -87,17 +87,18 @@ public sealed class StepLeaseTakeoverTests
         }
     }
 
-    private FlowOrchestratorEngine CreateEngine(StepLeaseKeeper? keeper, ILogger<FlowOrchestratorEngine>? logger = null) => new(
+    private FlowOrchestratorEngine CreateEngine(
+        StepLeaseKeeper? keeper, ILogger<FlowOrchestratorEngine>? logger = null, IFlowRunStore? runStore = null, IFlowRunControlStore? controlStore = null) => new(
         Substitute.For<IStepDispatcher>(),
         new FlowGraphPlanner(),
         _executor,
         Substitute.For<IFlowStore>(),
-        _store,
+        runStore ?? _store,
         _outputs,
         Substitute.For<IExecutionContextAccessor>(),
         new FlowRegistry([_flow]),
         [_store],
-        [_store],
+        [controlStore ?? _store],
         new FlowRunControlOptions(),
         new FlowObservabilityOptions { EnableOpenTelemetry = false },
         new FlowOrchestratorTelemetry(),
@@ -169,6 +170,41 @@ public sealed class StepLeaseTakeoverTests
         // Assert
         Assert.Equal(1, _executor.Calls);
         Assert.Equal(isReported, logger.ReceivedCalls().Any(call => call.GetMethodInfo().Name == nameof(ILogger.Log) && call.GetArguments()[1] is EventId { Id: 3030 }));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TakeoverThatCannotStart_WhenTheQueueGivesUp_LeavesTheStepToTheSweep(bool failsAtTheStartWrite)
+    {
+        // Arrange — the step was sent and started, its worker died, and the database fails right after the next one has taken the step over. Its message does not come again.
+        var token = Guid.NewGuid();
+        await _store.TryRecordDispatchAsync(_runId, "work", token, CancellationToken.None);
+        await _store.AnnotateDispatchAsync(_runId, "work", token, "job", CancellationToken.None);
+        await _store.TryAcquireStepLeaseAsync(_runId, "work", "earlier", LeaseDuration);
+        await _store.RecordStepStartAsync(_runId, "work", "Work", null, null);
+        _clock.Advance(LeaseDuration + TimeSpan.FromSeconds(1));
+        var runStore = new FaultInjectingRunStore(_store);
+        var controlStore = Substitute.For<IFlowRunControlStore>();
+        if (failsAtTheStartWrite)
+        {
+            runStore.FailNextStepStart("work", new TimeoutException("start"));
+        }
+        else
+        {
+            controlStore.GetRunControlAsync(_runId).Returns(Task.FromException<FlowRunControlRecord?>(new TimeoutException("control")));
+        }
+
+        // Act
+        var failure = await Record.ExceptionAsync(() => RunAsync(CreateEngine(NewKeeper(), runStore: runStore, controlStore: controlStore)));
+        _clock.Advance(TimeSpan.FromMinutes(2));
+        var unsent = await _store.LeaseUnsentDispatchesAsync([_flow.Id], TimeSpan.FromMinutes(1), 10, CancellationToken.None);
+        var expired = await _store.LeaseExpiredStepLeasesAsync([_flow.Id], TimeSpan.FromMinutes(1), 10);
+
+        // Assert
+        Assert.IsType<TimeoutException>(failure);
+        Assert.Equal(0, _executor.Calls);
+        Assert.Equal(["work"], unsent.Select(row => row.StepKey).Concat(expired.Select(row => row.StepKey)));
     }
 
     [Fact]
