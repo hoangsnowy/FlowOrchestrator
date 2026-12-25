@@ -541,10 +541,14 @@ internal sealed partial class FlowOrchestratorEngine
                             }
 
                             // A check from before the retry. It would come back as one, with nothing to finish: another message has to say so. With the inputs of the
-                            // manifest: when an operator has retried the step once more by then, it may be the one that runs it.
-                            var inputs = new Dictionary<string, object?>(flow.Manifest.Steps.FindStep(step.Key)?.Inputs ?? step.Inputs) { [RetryInput] = true };
-                            inputs.Remove(RecheckInput);
-                            await HandOverAsync(ctx, flow, new StepInstance(step.Key, step.Type) { RunId = ctx.RunId, Inputs = inputs }, delay: null).ConfigureAwait(false);
+                            // manifest: when an operator has retried the step once more by then, it may be the one that runs it. Lost when the queue refuses it as well.
+                            var toFinish = new StepInstance(step.Key, step.Type)
+                            {
+                                RunId = ctx.RunId,
+                                ScheduledTime = DateTimeOffset.UtcNow,
+                                Inputs = new Dictionary<string, object?>(flow.Manifest.Steps.FindStep(step.Key)?.Inputs ?? new Dictionary<string, object?>()) { [RetryInput] = true }
+                            };
+                            await HandOverAsync(ctx, flow, toFinish, delay: null).ConfigureAwait(false);
                         }
                     }
                 }

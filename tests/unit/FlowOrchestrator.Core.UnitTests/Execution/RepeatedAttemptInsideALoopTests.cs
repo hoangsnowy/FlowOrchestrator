@@ -106,6 +106,7 @@ public sealed partial class RepeatedAttemptInsideALoopTests
         var message = Assert.Single(rig.Queue, step => step.Key == "each.0.a");
         Assert.True(message.Inputs.ContainsKey(FlowOrchestratorEngine.RetryInput));
         Assert.Equal(1, message.Inputs["x"]);
+        Assert.NotEqual(default, message.ScheduledTime);
         await SettleAsync(rig);
         Assert.Equal("Succeeded", await rig.Store.GetRunStatusAsync(runId));
         Assert.Equal(3, rig.Executed.Count(key => key == "each.0.a"));
