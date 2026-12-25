@@ -163,11 +163,20 @@ internal sealed class StoreOutageScenario : IScenario
             stuck.Add(Inv($"{run.Id}: {string.Join(" ", steps.OrderBy(s => s.Key, StringComparer.Ordinal).Select(s => $"{s.Key}={s.Value}"))}"));
         }
 
+        // A run of a trigger that failed is closed as Failed, too, or as Cancelled. It has no step that failed, and the caller has got another one.
         var failed = new List<string>();
-        foreach (var run in runs.Concat(signalled).Concat(cronRuns).Where(r => r.Status == "Failed"))
+        var closed = 0;
+        foreach (var run in runs.Concat(signalled).Concat(cronRuns).Where(r => r.Status is "Failed" or "Cancelled"))
         {
-            var step = (await runStore.GetRunDetailAsync(run.Id).ConfigureAwait(false))?.Steps?.FirstOrDefault(s => s.Status == "Failed");
-            failed.Add(Inv($"{run.Id}: {step?.StepKey}: {step?.ErrorMessage?.Split('\n')[0].Trim()}"));
+            var steps = await runtime.GetStepStatusesAsync(run.Id).ConfigureAwait(false);
+            if (steps.FirstOrDefault(s => s.Value == StepStatus.Failed).Key is not { } key)
+            {
+                closed++;
+                continue;
+            }
+
+            var reason = (await runStore.GetStepAsync(run.Id, key).ConfigureAwait(false))?.ErrorMessage;
+            failed.Add(Inv($"{run.Id}: {key}: {reason?.Split('\n')[0].Trim()}"));
         }
 
         var cronStuck = cronRuns.Count(r => r.Status == "Running");
@@ -176,6 +185,7 @@ internal sealed class StoreOutageScenario : IScenario
         result.Metrics["runStatuses"] = statuses;
         result.Metrics["stuckRuns"] = stuck;
         result.Metrics["failedRuns"] = failed;
+        result.Metrics["runsClosedWithTheirTrigger"] = closed;
         result.Metrics["connectionCuts"] = cuts;
         result.Metrics["runsWithoutARecord"] = ghosts;
         result.Metrics["signalRunStatuses"] = signalled.GroupBy(r => r.Status).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
@@ -195,7 +205,7 @@ internal sealed class StoreOutageScenario : IScenario
         }
 
         result.Line();
-        result.Line(Inv($"The last run ended {settledAfter.TotalSeconds:0} s after the last cut."));
+        result.Line(Inv($"The last run ended {settledAfter.TotalSeconds:0} s after the last cut. {closed} runs were closed because their trigger failed; the caller sent it again."));
         result.Line();
         result.Line(Inv($"{signals.Count} signals were sent as the database went, each until it was answered: {string.Join(", ", signalled.GroupBy(r => r.Status).OrderBy(g => g.Key, StringComparer.Ordinal).Select(g => Inv($"{g.Count()} runs {g.Key}")))}."));
         result.Line();
