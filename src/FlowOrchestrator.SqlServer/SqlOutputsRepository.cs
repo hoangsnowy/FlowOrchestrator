@@ -100,22 +100,24 @@ internal sealed class SqlOutputsRepository : IOutputsRepository
         return await GetJsonElementAsync(runId, stepKey).ConfigureAwait(false);
     }
 
-    private async Task UpsertAsync(Guid runId, string key, string? valueJson)
-    {
-        await using var conn = new SqlConnection(_connectionString);
-        // HOLDLOCK, UPDLOCK: see SqlFlowStore.SaveAsync — a bare MERGE lets two concurrent first writes of
-        // one (run, key), e.g. a redelivered step persisting its output twice, collide on PK_FlowOutputs.
-        await conn.ExecuteAsync("""
-            MERGE FlowOutputs WITH (HOLDLOCK, UPDLOCK) AS target
-            USING (SELECT @RunId AS RunId, @Key AS [Key]) AS source
-            ON target.RunId = source.RunId AND target.[Key] = source.[Key]
-            WHEN MATCHED THEN
-                UPDATE SET ValueJson = @ValueJson
-            WHEN NOT MATCHED THEN
-                INSERT (RunId, [Key], ValueJson)
-                VALUES (@RunId, @Key, @ValueJson);
-            """, new { RunId = runId, Key = key, ValueJson = valueJson }).ConfigureAwait(false);
-    }
+    /// <summary>Writes one value. Repeated when SQL Server breaks it off: the engine takes an output that cannot be saved for a failure of the step.</summary>
+    private Task UpsertAsync(Guid runId, string key, string? valueJson)
+        => SqlDeadlockRetry.RunAsync(async () =>
+        {
+            await using var conn = new SqlConnection(_connectionString);
+            // HOLDLOCK, UPDLOCK: see SqlFlowStore.SaveAsync — a bare MERGE lets two concurrent first writes of
+            // one (run, key), e.g. a redelivered step persisting its output twice, collide on PK_FlowOutputs.
+            return await conn.ExecuteAsync("""
+                MERGE FlowOutputs WITH (HOLDLOCK, UPDLOCK) AS target
+                USING (SELECT @RunId AS RunId, @Key AS [Key]) AS source
+                ON target.RunId = source.RunId AND target.[Key] = source.[Key]
+                WHEN MATCHED THEN
+                    UPDATE SET ValueJson = @ValueJson
+                WHEN NOT MATCHED THEN
+                    INSERT (RunId, [Key], ValueJson)
+                    VALUES (@RunId, @Key, @ValueJson);
+                """, new { RunId = runId, Key = key, ValueJson = valueJson }).ConfigureAwait(false);
+        });
 
     private async Task<object?> GetJsonElementAsync(Guid runId, string key)
     {

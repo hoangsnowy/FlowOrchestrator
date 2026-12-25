@@ -97,10 +97,15 @@ after. This affected 2.0 and 2.1 on every runtime and store, and was found by si
 A host that starts completes runs that nobody goes on with. It took a run for one of those when all its steps were over except one that no longer had a reason to run, because an operator's
 retry had succeeded, but that another worker had already taken from the queue. That step then ran in a completed run, and the steps after it did not. This affected 2.1 and before on every runtime and store, and was found by simulation.
 
-### Fixed — ending a loop could fail with a deadlock on SQL Server
+### Fixed — a deadlock on SQL Server could make a finished step run again
 
-When a `ForEach` ended while it was being retried and started, SQL Server could pick the call that ends it as the deadlock victim. The call threw, and the runtime delivered the message again, so
-nothing was lost. It is now repeated at once, as the other calls around a retry already were.
+SQL Server ends one side of a deadlock with an error, and not every call was repeated after that. In rare cases it hit one that comes after the handler has done its work:
+
+- **Recording the end of the step:** the handler ran a second time about a minute later. With leases turned off, the step stayed `Running`.
+- **Saving the output:** the step was recorded as `Failed` although its handler had succeeded.
+- **Ending a `ForEach`:** the message was delivered again, so nothing was lost.
+
+All of them are repeated at once now, as the calls around an operator's retry already were. This affected 2.0 and 2.1 on SQL Server.
 
 ### Fixed — the in-memory runtime on a database lost steps when the database was away or the process died
 

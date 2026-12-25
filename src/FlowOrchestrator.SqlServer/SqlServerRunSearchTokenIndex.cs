@@ -70,12 +70,12 @@ internal sealed class SqlServerRunSearchTokenIndex : IRunSearchIndex
         """;
 
     /// <summary>
-    /// <see cref="InsertTokensSql"/> after a conditional write that is repeated when it ends as a deadlock victim. Reads the start of the run itself; expects
+    /// <see cref="InsertTokensSql"/> after a write that is repeated when it ends as a deadlock victim. Reads the start of the run itself; expects
     /// <c>@RunId</c> and <c>@SearchTokens</c>.
     /// </summary>
     /// <remarks>
     /// The read holds no lock, but while it waits it can be ended as part of the deadlock of those before and behind it. Were that not caught, the write would be
-    /// repeated, find itself done, and tell its caller that another worker was faster.
+    /// repeated though it is committed. A conditional one would find itself done, and tell its caller that another worker was faster.
     /// </remarks>
     internal const string InsertTokensOfRunSql = """
 

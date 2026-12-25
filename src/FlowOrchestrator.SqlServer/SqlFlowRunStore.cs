@@ -206,29 +206,25 @@ internal sealed partial class SqlFlowRunStore :
 
             """;
 
+    /// <inheritdoc/>
+    /// <remarks>
+    /// Repeated when SQL Server breaks it off as a deadlock victim, as every call that records the end of a step: the handler has done its work, and an end that is
+    /// not recorded has it run again or, without leases, leaves the step Running.
+    /// </remarks>
     public async Task RecordStepCompleteAsync(Guid runId, string stepKey, string status, string? outputJson, string? errorMessage)
     {
-        await using var conn = new SqlConnection(_connectionString);
-
         // Token index (opt-in): O(size of this step's key, error and output) to tokenize, plus one
         // statement in the same round trip AFTER the commit — never inside the step's transaction, so a
         // duplicate-key wait between concurrent steps of one run cannot hold the step's row locks. Off:
         // one null check.
         var tokens = _tokenIndex?.TokenizeStep(stepKey, errorMessage, outputJson);
-        if (tokens is not null)
+        var sql = tokens is null ? RecordStepCompleteSql : RecordStepCompleteSql + SqlServerRunSearchTokenIndex.InsertTokensOfRunSql;
+        var parameters = new { RunId = runId, StepKey = stepKey, Status = status, OutputJson = outputJson, ErrorMessage = errorMessage, SearchTokens = tokens };
+        await SqlDeadlockRetry.RunAsync(async () =>
         {
-            await conn.ExecuteAsync(RecordStepCompleteSql + """
-
-                DECLARE @SearchStartedAt DATETIMEOFFSET = (SELECT StartedAt FROM FlowRuns WHERE Id = @RunId);
-                DECLARE @SearchRunId UNIQUEIDENTIFIER = @RunId;
-                """ + SqlServerRunSearchTokenIndex.InsertTokensSql,
-                new { RunId = runId, StepKey = stepKey, Status = status, OutputJson = outputJson, ErrorMessage = errorMessage, SearchTokens = tokens });
-        }
-        else
-        {
-            await conn.ExecuteAsync(RecordStepCompleteSql,
-                new { RunId = runId, StepKey = stepKey, Status = status, OutputJson = outputJson, ErrorMessage = errorMessage });
-        }
+            await using var conn = new SqlConnection(_connectionString);
+            return await conn.ExecuteAsync(sql, parameters).ConfigureAwait(false);
+        }).ConfigureAwait(false);
 
         if (_externalIndex is { } index)
         {
@@ -1562,11 +1558,11 @@ internal sealed partial class SqlFlowRunStore :
     /// it too, so the two serialise), the fence and the claim are checked, then the same writes as
     /// <see cref="RecordStepCompleteAsync"/>. A terminal status clears the lease's expiry, which makes the claim
     /// permanent and drops the row from the live-lease index. The token index write, when on, follows the
-    /// commit, as in <see cref="TryCompleteRunningStepAsync"/>.
+    /// commit, as in <see cref="TryCompleteRunningStepAsync"/>. Repeated when SQL Server breaks it off, as
+    /// <see cref="RecordStepCompleteAsync"/>; the fence is checked anew each time.
     /// </remarks>
     public async Task<bool> TryRecordLeasedStepCompleteAsync(StepLease lease, string status, string? outputJson, string? errorMessage)
     {
-        await using var conn = new SqlConnection(_connectionString);
         var tokens = _tokenIndex?.TokenizeStep(lease.StepKey, errorMessage, outputJson);
         var parameters = new
         {
@@ -1580,16 +1576,20 @@ internal sealed partial class SqlFlowRunStore :
             SearchTokens = tokens,
         };
 
-        var won = tokens is not null
-            ? await conn.ExecuteScalarAsync<int>(RecordLeasedStepCompleteSql + """
+        var sql = tokens is null ? RecordLeasedStepCompleteSql + "SELECT @Won;" : RecordLeasedStepCompleteSql + """
+                IF @Won > 0
+                BEGIN
+                """ + SqlServerRunSearchTokenIndex.InsertTokensOfRunSql + """
 
-                DECLARE @SearchStartedAt DATETIMEOFFSET = CASE WHEN @Won > 0 THEN (SELECT StartedAt FROM FlowRuns WHERE Id = @RunId) END;
-                DECLARE @SearchRunId UNIQUEIDENTIFIER = @RunId;
-                """ + SqlServerRunSearchTokenIndex.InsertTokensSql + """
+                END
 
                 SELECT @Won;
-                """, parameters).ConfigureAwait(false)
-            : await conn.ExecuteScalarAsync<int>(RecordLeasedStepCompleteSql + "SELECT @Won;", parameters).ConfigureAwait(false);
+                """;
+        var won = await SqlDeadlockRetry.RunAsync(async () =>
+        {
+            await using var conn = new SqlConnection(_connectionString);
+            return await conn.ExecuteScalarAsync<int>(sql, parameters).ConfigureAwait(false);
+        }).ConfigureAwait(false);
 
         if (won > 0 && _externalIndex is { } index)
         {
