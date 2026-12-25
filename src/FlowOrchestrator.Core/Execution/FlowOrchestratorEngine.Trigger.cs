@@ -208,7 +208,10 @@ internal sealed partial class FlowOrchestratorEngine
         }
     }
 
-    /// <summary>The cancel reason of a run whose trigger has failed. It has done nothing, whatever its rows say: a step can have been recorded as sent although it was not, or as skipped.</summary>
+    /// <summary>
+    /// The cancel reason of a run whose trigger has failed. Its rows do not tell that nothing came of it: a step can have been recorded as sent although it was not, or as skipped. At the most
+    /// its first step has run, when the queue took the message, reported a failure, and a worker was faster than the cancel; nothing follows from that step any more.
+    /// </summary>
     private const string AbandonedReason = "Trigger failed before any step was dispatched.";
 
     /// <summary>
@@ -235,17 +238,16 @@ internal sealed partial class FlowOrchestratorEngine
                 return runId;
             }
 
-            var isAbandoned = (await _runControlStore.GetRunControlAsync(runId).ConfigureAwait(false))?.CancelReason == AbandonedReason;
+            var isAbandoned = await IsAbandonedAsync(runId).ConfigureAwait(false);
             if (!isAbandoned && await HasBegunAsync(triggerContext.Flow, runId).ConfigureAwait(false))
             {
                 return runId;
             }
 
             Guid? owner = runId;
-            if (isAbandoned)
+            if (isAbandoned && await _runControlStore.ReleaseIdempotencyKeyAsync(flowId, triggerKey, idempotencyKey, runId).ConfigureAwait(false))
             {
-                // Its trigger has failed, and could not free the key. That is done here in its place; nothing happens when the key is another run's by now.
-                await _runControlStore.ReleaseIdempotencyKeyAsync(flowId, triggerKey, idempotencyKey, runId).ConfigureAwait(false);
+                // Its trigger has failed, and could not free the key. That was done here in its place.
                 owner = null;
             }
             else if (run is null)
@@ -253,9 +255,9 @@ internal sealed partial class FlowOrchestratorEngine
                 // Not recorded yet, or its trigger has failed before that and freed the key.
                 owner = await _runControlStore.FindRunIdByIdempotencyKeyAsync(flowId, triggerKey, idempotencyKey).ConfigureAwait(false);
             }
-            else if (run.Status != nameof(StepStatus.Running))
+            else if (isAbandoned || run.Status != nameof(StepStatus.Running))
             {
-                // Closed, and without a step. No need to wait until the reservation has expired; the store checks once more that there is no step.
+                // Closed, and without a step; or the key is another run's by now, or the store cannot release one. No need to wait until the reservation has expired; the store checks once more that there is no step.
                 owner = await _runControlStore
                     .TryTakeOverStaleIdempotencyKeyAsync(flowId, triggerKey, idempotencyKey, runId, triggerContext.RunId, TimeSpan.Zero)
                     .ConfigureAwait(false);
@@ -286,12 +288,17 @@ internal sealed partial class FlowOrchestratorEngine
         }
     }
 
+    /// <summary>Whether the trigger of a run has failed and cancelled it. One point read.</summary>
+    private async Task<bool> IsAbandonedAsync(Guid runId)
+        => (await _runControlStore.GetRunControlAsync(runId).ConfigureAwait(false))?.CancelReason == AbandonedReason;
+
     /// <summary>Whether a run has begun. One point read when the first entry step has been sent, as in nearly every run; otherwise as <see cref="HasStartedWorkAsync"/>.</summary>
     private async Task<bool> HasBegunAsync(IFlowDefinition flow, Guid runId)
     {
         foreach (var (key, step) in flow.Manifest.Steps)
         {
-            if (step.RunAfter is null or { Count: 0 })
+            // The empty key is a condition on the trigger.
+            if (step.RunAfter is null or { Count: 0 } || (step.RunAfter.Count == 1 && step.RunAfter.ContainsKey(string.Empty)))
             {
                 if (await _runStore.IsStepDispatchedAsync(runId, key).ConfigureAwait(false))
                 {
@@ -364,6 +371,13 @@ internal sealed partial class FlowOrchestratorEngine
             var winner = await _runControlStore
                 .FindRunIdByIdempotencyKeyAsync(flowId, triggerKey, idempotencyKey)
                 .ConfigureAwait(false);
+            if (winner is null
+                && await _runControlStore.TryRegisterIdempotencyKeyAsync(flowId, triggerKey, idempotencyKey, triggerContext.RunId).ConfigureAwait(false))
+            {
+                // The winner has failed and freed the key in between.
+                return (true, null);
+            }
+
             return (false, winner);
         }
 
@@ -600,7 +614,8 @@ internal sealed partial class FlowOrchestratorEngine
     /// <exception cref="InvalidOperationException">The run was closed before it had begun.</exception>
     private async Task ThrowIfClosedBeforeItBeganAsync(FlowRunRecord? run)
     {
-        if (run is not null && run.Status != nameof(StepStatus.Running) && !await HasStartedWorkAsync(run.Id).ConfigureAwait(false))
+        if (run is not null && run.Status != nameof(StepStatus.Running)
+            && (await IsAbandonedAsync(run.Id).ConfigureAwait(false) || !await HasStartedWorkAsync(run.Id).ConfigureAwait(false)))
         {
             throw new InvalidOperationException($"Run {run.Id} was closed as {run.Status} before it had begun. Nothing was started.");
         }

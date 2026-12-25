@@ -256,6 +256,24 @@ public sealed class TriggerWhileTheStoreFailsTests
     }
 
     [Fact]
+    public async Task ATriggerWithAFixedId_WhoseRunWasAbandonedWithAStepRecordedAsSent_IsRefused()
+    {
+        // Arrange - answered with the id of its run, the runtime would take the trigger as done
+        var sim = await StartAsync();
+        sim.ShouldFail = static (call, after) => call == nameof(IFlowRunStore.TryRecordDispatchAsync) && after;
+        var runId = Guid.NewGuid();
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, runId, Key));
+
+        // Act - a database refuses the id the second time; the in-memory store does not, so the refusal is simulated
+        sim.ShouldFail = static (call, after) => call == nameof(IFlowRunStore.StartRunAsync) && !after;
+        var failure = await Record.ExceptionAsync(() => sim.TriggerDirectlyAsync(0, runId, Key));
+
+        // Assert
+        Assert.IsType<InvalidOperationException>(failure);
+        Assert.Empty(sim.Executions);
+    }
+
+    [Fact]
     public async Task ATriggerWithAFixedId_DeliveredAgain_LeavesItsRunAtWork()
     {
         // Arrange - the run has begun, and long ago; then the worker died before the runtime knew that the trigger was done
