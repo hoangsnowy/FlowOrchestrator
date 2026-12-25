@@ -78,7 +78,7 @@ public sealed partial class RepeatedAttemptInsideALoopTests
     {
         // Arrange
         var rig = new Rig { Outcome = static (key, attempt) => key != "each.0.a" ? StepStatus.Succeeded : attempt switch { 1 => StepStatus.Failed, 2 => StepStatus.Pending, _ => StepStatus.Succeeded } };
-        await rig.DeployAsync(LoopFlow("1", 2, 1, new StepCollection { ["a"] = Work(), ["b"] = Work("a") }));
+        await rig.DeployAsync(LoopFlow("1", 2, 1, new StepCollection { ["a"] = new StepMetadata { Type = "Work", Inputs = { ["x"] = 1 } }, ["b"] = Work("a") }));
         var runId = await rig.TriggerAsync();
         await rig.RunAsync("each");
         await rig.RunAsync("each.0.a");
@@ -103,7 +103,9 @@ public sealed partial class RepeatedAttemptInsideALoopTests
 
         // Assert
         Assert.Equal("Succeeded", (await rig.Store.GetStepAsync(runId, "each.0.a"))!.Status);
-        Assert.True(Assert.Single(rig.Queue, step => step.Key == "each.0.a").Inputs.ContainsKey(FlowOrchestratorEngine.RetryInput));
+        var message = Assert.Single(rig.Queue, step => step.Key == "each.0.a");
+        Assert.True(message.Inputs.ContainsKey(FlowOrchestratorEngine.RetryInput));
+        Assert.Equal(1, message.Inputs["x"]);
         await SettleAsync(rig);
         Assert.Equal("Succeeded", await rig.Store.GetRunStatusAsync(runId));
         Assert.Equal(3, rig.Executed.Count(key => key == "each.0.a"));
