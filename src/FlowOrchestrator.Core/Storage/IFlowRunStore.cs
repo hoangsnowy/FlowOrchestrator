@@ -716,7 +716,7 @@ public interface IFlowRunStore
     /// <summary>
     /// <see cref="LeaseUnsentDispatchesAsync(TimeSpan, int, CancellationToken)"/> for the runs of some flows: those the caller can send.
     /// </summary>
-    /// <param name="flowIds">The flows that are registered at the caller. None: nothing is leased.</param>
+    /// <param name="registeredFlowIds">The flows that are registered at the caller. None: nothing is leased.</param>
     /// <param name="minimumAge">How long a row must have gone without a runtime job id to qualify.</param>
     /// <param name="maxCount">Upper bound on the rows returned by one call.</param>
     /// <param name="ct">Honoured before the lease is written; never after.</param>
@@ -725,6 +725,6 @@ public interface IFlowRunStore
     /// The row of another flow stays as it is. Leased by a host that does not know the flow, it is stamped and not sent, and a host that does know it has to wait for the next window, in which
     /// the first can be faster again. The default implementation leases the rows of every flow, as before 2.2.
     /// </remarks>
-    Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(IReadOnlyCollection<Guid> flowIds, TimeSpan minimumAge, int maxCount, CancellationToken ct)
+    Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(IReadOnlyCollection<Guid> registeredFlowIds, TimeSpan minimumAge, int maxCount, CancellationToken ct)
         => LeaseUnsentDispatchesAsync(minimumAge, maxCount, ct);
 }

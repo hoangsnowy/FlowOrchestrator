@@ -122,6 +122,6 @@ internal sealed class FaultInjectingRunStore(IFlowRunStore inner) : IFlowRunStor
     public Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(TimeSpan minimumAge, int maxCount, CancellationToken ct = default)
         => inner.LeaseUnsentDispatchesAsync(minimumAge, maxCount, ct);
 
-    public Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(IReadOnlyCollection<Guid> flowIds, TimeSpan minimumAge, int maxCount, CancellationToken ct)
-        => inner.LeaseUnsentDispatchesAsync(flowIds, minimumAge, maxCount, ct);
+    public Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(IReadOnlyCollection<Guid> registeredFlowIds, TimeSpan minimumAge, int maxCount, CancellationToken ct)
+        => inner.LeaseUnsentDispatchesAsync(registeredFlowIds, minimumAge, maxCount, ct);
 }

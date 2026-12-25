@@ -1043,8 +1043,8 @@ internal sealed partial class InMemoryFlowRunStore :
         => LeaseUnsentDispatches(flowIds: null, minimumAge, maxCount, ct);
 
     /// <inheritdoc/>
-    public Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(IReadOnlyCollection<Guid> flowIds, TimeSpan minimumAge, int maxCount, CancellationToken ct)
-        => LeaseUnsentDispatches([.. flowIds], minimumAge, maxCount, ct);
+    public Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(IReadOnlyCollection<Guid> registeredFlowIds, TimeSpan minimumAge, int maxCount, CancellationToken ct)
+        => LeaseUnsentDispatches([.. registeredFlowIds], minimumAge, maxCount, ct);
 
     private Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatches(HashSet<Guid>? flowIds, TimeSpan minimumAge, int maxCount, CancellationToken ct)
     {
@@ -1467,8 +1467,8 @@ internal sealed partial class InMemoryFlowRunStore :
         => LeaseExpiredStepLeases(flowIds: null, redeliveryBackoff, maxCount);
 
     /// <inheritdoc/>
-    public Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeasesAsync(IReadOnlyCollection<Guid> flowIds, TimeSpan redeliveryBackoff, int maxCount)
-        => LeaseExpiredStepLeases([.. flowIds], redeliveryBackoff, maxCount);
+    public Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeasesAsync(IReadOnlyCollection<Guid> registeredFlowIds, TimeSpan redeliveryBackoff, int maxCount)
+        => LeaseExpiredStepLeases([.. registeredFlowIds], redeliveryBackoff, maxCount);
 
     private Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeases(HashSet<Guid>? flowIds, TimeSpan redeliveryBackoff, int maxCount)
     {

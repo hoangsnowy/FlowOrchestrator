@@ -113,11 +113,6 @@ internal sealed partial class FlowOrchestratorEngine
 
             // Renewed until this attempt is over — the handler, its completion write and the continuation.
             using var leaseHandle = lease is null ? null : _leaseKeeper!.Track(lease);
-            if (lease is { Fence: > 1 })
-            {
-                activity?.SetTag("flow.step.lease_taken_over", true);
-                EngineLog.StepLeaseTakenOver(_logger, step.Key, lease.Fence);
-            }
 
             // From here until the start write succeeds the step is claimed with no status row. A failure
             // in that window must not leave it so: every later attempt would lose the claim and exit, and
@@ -141,6 +136,13 @@ internal sealed partial class FlowOrchestratorEngine
                     // that of the retry would, which comes too late or, when the queue refused it, not at all. But the step may as well be waiting still, when
                     // the worker of the last check died or could not write that down. So the attempt is not prepared like that of a retry, with a new deadline and wait.
                     (isRecheck, isRetry) = (false, true);
+                }
+                else if (lease is { Fence: > 1 } && !isRecheck && !isRetry && await IsRunningAsync(ctx.RunId, step.Key).ConfigureAwait(false))
+                {
+                    // The attempt before this one has not ended. A step that polls or waits, or was retried, has had one before as well, but that ended in good order.
+                    // One point read, only for a message that a sweep, startup recovery or the queue has sent once more.
+                    activity?.SetTag("flow.step.lease_taken_over", true);
+                    EngineLog.StepLeaseTakenOver(_logger, step.Key, lease.Fence);
                 }
 
                 controlStatus = await ResolveTerminationStatusAsync(ctx.RunId).ConfigureAwait(false);
@@ -1129,8 +1131,9 @@ internal sealed partial class FlowOrchestratorEngine
                 return (step, delay);
             }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not null)
         {
+            // Any failure. No token was passed, so a cancellation is the store's own timeout.
             var soon = delay < SignalRecheckDelay ? delay : SignalRecheckDelay;
             EngineLog.SignalRecheckFailed(_logger, ex, step.Key, soon.TotalSeconds);
             return (step, soon);

@@ -871,8 +871,8 @@ internal sealed partial class PostgreSqlFlowRunStore :
         => LeaseUnsentDispatchesOfAsync(flowIds: null, minimumAge, maxCount, ct);
 
     /// <inheritdoc/>
-    public Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(IReadOnlyCollection<Guid> flowIds, TimeSpan minimumAge, int maxCount, CancellationToken ct)
-        => LeaseUnsentDispatchesOfAsync([.. flowIds], minimumAge, maxCount, ct);
+    public Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(IReadOnlyCollection<Guid> registeredFlowIds, TimeSpan minimumAge, int maxCount, CancellationToken ct)
+        => LeaseUnsentDispatchesOfAsync([.. registeredFlowIds], minimumAge, maxCount, ct);
 
     /// <summary>What the job id of a dispatch says that nobody has noted, and whose step is over.</summary>
     private const string StepIsOverMarker = "(step is over)";
@@ -1453,8 +1453,8 @@ internal sealed partial class PostgreSqlFlowRunStore :
         => LeaseExpiredStepLeasesOfAsync(flowIds: null, redeliveryBackoff, maxCount);
 
     /// <inheritdoc/>
-    public Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeasesAsync(IReadOnlyCollection<Guid> flowIds, TimeSpan redeliveryBackoff, int maxCount)
-        => LeaseExpiredStepLeasesOfAsync([.. flowIds], redeliveryBackoff, maxCount);
+    public Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeasesAsync(IReadOnlyCollection<Guid> registeredFlowIds, TimeSpan redeliveryBackoff, int maxCount)
+        => LeaseExpiredStepLeasesOfAsync([.. registeredFlowIds], redeliveryBackoff, maxCount);
 
     private async Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeasesOfAsync(Guid[]? flowIds, TimeSpan redeliveryBackoff, int maxCount)
     {

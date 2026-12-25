@@ -87,7 +87,7 @@ public sealed class StepLeaseTakeoverTests
         }
     }
 
-    private FlowOrchestratorEngine CreateEngine(StepLeaseKeeper? keeper) => new(
+    private FlowOrchestratorEngine CreateEngine(StepLeaseKeeper? keeper, ILogger<FlowOrchestratorEngine>? logger = null) => new(
         Substitute.For<IStepDispatcher>(),
         new FlowGraphPlanner(),
         _executor,
@@ -101,7 +101,7 @@ public sealed class StepLeaseTakeoverTests
         new FlowRunControlOptions(),
         new FlowObservabilityOptions { EnableOpenTelemetry = false },
         new FlowOrchestratorTelemetry(),
-        Substitute.For<ILogger<FlowOrchestratorEngine>>(),
+        logger ?? Substitute.For<ILogger<FlowOrchestratorEngine>>(),
         NoopFlowEventNotifier.Instance,
         signalStore: null,
         leaseKeeper: keeper);
@@ -131,6 +131,44 @@ public sealed class StepLeaseTakeoverTests
         Assert.Equal(nameof(StepStatus.Succeeded), await StepStatusAsync());
         Assert.Equal("Succeeded", await _store.GetRunStatusAsync(_runId));
         Assert.False(deadAttempt.IsCompleted);
+    }
+
+    [Theory]
+    [InlineData("its worker died", null, true)]
+    [InlineData("it waits", FlowOrchestratorEngine.RecheckInput, false)]
+    [InlineData("it waits, and startup recovery sends it again", null, false)]
+    [InlineData("it failed, and an operator retries it", FlowOrchestratorEngine.RetryInput, false)]
+    public async Task NextAttempt_IsReportedAsATakeover_OnlyWhenTheWorkerBeforeItHasDied(string before, string? mark, bool isReported)
+    {
+        // Arrange — the step was started once
+        var earlier = await _store.TryAcquireStepLeaseAsync(_runId, "work", "earlier", LeaseDuration);
+        await _store.RecordStepStartAsync(_runId, "work", "Work", null, null);
+        if (before == "its worker died")
+        {
+            _clock.Advance(LeaseDuration + TimeSpan.FromSeconds(1));
+        }
+        else if (before.StartsWith("it waits", StringComparison.Ordinal))
+        {
+            await _store.RecordStepCompleteAsync(_runId, "work", nameof(StepStatus.Pending), null, null);
+            await _store.ReleaseStepLeaseAsync(earlier!);
+        }
+        else
+        {
+            await _store.RecordStepCompleteAsync(_runId, "work", nameof(StepStatus.Failed), null, null);
+            await _store.TryRetryStepAsync(new StepRetry(_runId, "work"));
+        }
+
+        _executor.ReleaseFirst(new StepResult { Key = "work", Status = StepStatus.Succeeded });
+        var logger = Substitute.For<ILogger<FlowOrchestratorEngine>>();
+        logger.IsEnabled(Arg.Any<LogLevel>()).Returns(true);
+        var message = new StepInstance("work", "Work") { RunId = _runId, Inputs = mark is null ? [] : new Dictionary<string, object?> { [mark] = true } };
+
+        // Act
+        await CreateEngine(NewKeeper(), logger).RunStepAsync(new CoreExecutionContext { RunId = _runId }, _flow, message);
+
+        // Assert
+        Assert.Equal(1, _executor.Calls);
+        Assert.Equal(isReported, logger.ReceivedCalls().Any(call => call.GetMethodInfo().Name == nameof(ILogger.Log) && call.GetArguments()[1] is EventId { Id: 3030 }));
     }
 
     [Fact]

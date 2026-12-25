@@ -330,12 +330,14 @@ public sealed class PendingPathClaimOrderingTests
         Assert.DoesNotContain("enqueue", _calls);
     }
 
-    [Fact]
-    public async Task A_failing_waiter_re_check_does_not_fail_the_step_which_looks_again_soon()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_failing_waiter_re_check_does_not_fail_the_step_which_looks_again_soon(bool isTimeoutOfTheClient)
     {
         // Arrange — the signal may have come while this invocation held the claim, and the handler wants to sleep for a day.
         _signalStore.GetWaiterAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
-            .ThrowsAsync(new InvalidOperationException("storage down"));
+            .ThrowsAsync(isTimeoutOfTheClient ? new TaskCanceledException("timeout of the client") : new InvalidOperationException("storage down"));
         var delay = TimeSpan.Zero;
         _dispatcher.When(d => d.ScheduleStepAsync(
                 Arg.Any<IExecutionContext>(), Arg.Any<IFlowDefinition>(), Arg.Any<IStepInstance>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>()))

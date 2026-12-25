@@ -79,6 +79,59 @@ public sealed partial class SqlFlowRunStoreTests
         Assert.Equal(["failed", "waits", "young"], await OpenRowsAsync());
     }
 
+    /// <summary>
+    /// SQL Server has no statistics of a filtered index without rows, and takes it for one that holds the whole table. Unless a sweep names its index, it reads every active run, or the
+    /// whole ledger, to find nothing.
+    /// </summary>
+    [Fact]
+    public async Task Sweeps_that_find_nothing_read_a_few_pages_however_many_runs_and_steps_there_are()
+    {
+        // Arrange — 5,000 runs, 50 of them active, with 50,000 steps that were sent and are over
+        var flowId = Guid.NewGuid();
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.ExecuteAsync(
+            """
+            UPDATE FlowStepDispatches SET DispatchJobId = 'job' WHERE DispatchJobId IS NULL;
+            UPDATE FlowStepLeases SET ExpiresAt = NULL WHERE ExpiresAt IS NOT NULL;
+            INSERT INTO FlowRuns (Id, FlowId, Status) SELECT TOP (4950) NEWID(), @flowId, 'Succeeded' FROM sys.all_columns;
+            INSERT INTO FlowRuns (Id, FlowId, Status) SELECT TOP (50) NEWID(), @flowId, 'Running' FROM sys.all_columns;
+            INSERT INTO FlowStepDispatches (RunId, StepKey, DispatchedAt, DispatchJobId)
+                SELECT r.Id, CONCAT('s', k.K), '2026-01-01', 'job'
+                FROM FlowRuns AS r CROSS JOIN (VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)) AS k (K) WHERE r.FlowId = @flowId;
+            INSERT INTO FlowSteps (RunId, StepKey, StepType, Status) SELECT RunId, StepKey, 'Work', 'Succeeded' FROM FlowStepDispatches WHERE DispatchedAt = '2026-01-01';
+            INSERT INTO FlowStepClaims (RunId, StepKey) SELECT RunId, StepKey FROM FlowStepDispatches WHERE DispatchedAt = '2026-01-01';
+            INSERT INTO FlowStepLeases (RunId, StepKey, Fence, Owner) SELECT RunId, StepKey, 1, 'host' FROM FlowStepDispatches WHERE DispatchedAt = '2026-01-01';
+            UPDATE STATISTICS FlowRuns; UPDATE STATISTICS FlowSteps; UPDATE STATISTICS FlowStepClaims; UPDATE STATISTICS FlowStepDispatches; UPDATE STATISTICS FlowStepLeases;
+            DBCC FREEPROCCACHE WITH NO_INFOMSGS;
+            """,
+            new { flowId });
+
+        // Act
+        var unsent = await _store.LeaseUnsentDispatchesAsync([flowId], UnsentTimeout, 100, CancellationToken.None);
+        var expired = await _store.LeaseExpiredStepLeasesAsync([flowId], UnsentTimeout, 100);
+        var pagesRead = (await connection.QueryAsync<(long Pages, string Statement)>(
+            """
+            SELECT s.total_logical_reads, SUBSTRING(t.text, s.statement_start_offset / 2 + 1, 60)
+            FROM sys.dm_exec_query_stats AS s CROSS APPLY sys.dm_exec_sql_text(s.sql_handle) AS t
+            WHERE t.text LIKE '%WITH (ROWLOCK, READPAST%' AND (t.text LIKE '%FROM FlowStepDispatches AS d%' OR t.text LIKE '%FROM FlowStepLeases AS l%') AND t.text NOT LIKE '%dm_exec%'
+            """)).ToList();
+        await connection.ExecuteAsync(
+            """
+            DELETE s FROM FlowSteps AS s INNER JOIN FlowRuns AS r ON r.Id = s.RunId WHERE r.FlowId = @flowId;
+            DELETE c FROM FlowStepClaims AS c INNER JOIN FlowRuns AS r ON r.Id = c.RunId WHERE r.FlowId = @flowId;
+            DELETE d FROM FlowStepDispatches AS d INNER JOIN FlowRuns AS r ON r.Id = d.RunId WHERE r.FlowId = @flowId;
+            DELETE l FROM FlowStepLeases AS l INNER JOIN FlowRuns AS r ON r.Id = l.RunId WHERE r.FlowId = @flowId;
+            DELETE FROM FlowRuns WHERE FlowId = @flowId;
+            """,
+            new { flowId });
+
+        // Assert — closing the rows of steps that are over, unsent dispatches, expired leases
+        Assert.Empty(unsent);
+        Assert.Empty(expired);
+        Assert.Equal(3, pagesRead.Count);
+        Assert.True(pagesRead.TrueForAll(read => read.Pages <= 20), string.Join(Environment.NewLine, pagesRead));
+    }
+
     [Fact]
     public async Task LeaseUnsentDispatchesAsync_does_not_lease_a_row_again_inside_the_window_and_an_annotation_ends_it()
     {

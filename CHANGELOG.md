@@ -88,10 +88,22 @@ and before on every runtime and store. In a simulation in which calls fail or pr
 ### Fixed — a host without the flow delayed the recovery of its steps
 
 Every host sweeps for steps that were never sent, and for those whose worker has died. A host that did not know the flow, such as one that only serves the dashboard, took such a step as well, could not send it, and
-kept it from the others for a minute, again and again. With one such host the step waited 2 minutes on average and up to 7, with three of them up to 12. A host now only sweeps for the flows it has registered.
-This affected 2.0 and 2.1 on every store.
+kept it from the others for a minute, again and again. In a simulation of one host with the flow and one without it, half of the steps waited more than 2 minutes, and the worst of 400 waited 7. With three hosts
+without the flow, the worst waited 12. A host now only sweeps for the flows it has registered. This affected 2.0 and 2.1 on every store, and it goes on for as long as a host with one of these versions, and without
+the flow, is running.
 
-- **If you wrote your own store,** override `IFlowRunStore.LeaseUnsentDispatchesAsync` and `IFlowRunRuntimeStore.LeaseExpiredStepLeasesAsync` with `flowIds`. **If you wrap a built-in store,** forward them.
+- **If you wrote your own store,** override `IFlowRunStore.LeaseUnsentDispatchesAsync` and `IFlowRunRuntimeStore.LeaseExpiredStepLeasesAsync` with `registeredFlowIds`. **If you wrap a built-in store,** forward them.
+
+### Fixed — on SQL Server, two sweeps read far more than they had to
+
+Twice a minute, every host looks for steps that were never sent, and for those whose worker has died. Both looks are meant to read a small index that is nearly always empty. SQL Server has no statistics of an empty
+index of that kind, and read every active run or the whole history of steps instead: with a million steps up to 16,000 pages and 0.2 seconds of CPU time for each look. It now reads 3 pages, however long the
+history is. This affected 2.0 and 2.1 on SQL Server.
+
+### Fixed — a warning that a worker had died, for every look at a waiting step
+
+Each look at a step that polls, each wake-up by a signal and each retry logged warning 3030, that the worker of the step had stopped renewing its lease, and set the tag `flow.step.lease_taken_over`. No worker had
+died. Both now come only when a step has really been taken over. This affected 2.0 and 2.1.
 
 ### Fixed — the end of some runs was not announced
 

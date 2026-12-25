@@ -294,11 +294,11 @@ internal sealed class CountingFlowRunStore(IFlowRunStore inner, StoreCallCounter
     }
 
     /// <inheritdoc/>
-    public async Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(IReadOnlyCollection<Guid> flowIds, TimeSpan minimumAge, int maxCount, CancellationToken ct)
+    public async Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(IReadOnlyCollection<Guid> registeredFlowIds, TimeSpan minimumAge, int maxCount, CancellationToken ct)
     {
         var t = StoreCallCounter.Begin();
         IReadOnlyList<UnsentDispatch>? r = null;
-        try { return r = await inner.LeaseUnsentDispatchesAsync(flowIds, minimumAge, maxCount, ct).ConfigureAwait(false); }
+        try { return r = await inner.LeaseUnsentDispatchesAsync(registeredFlowIds, minimumAge, maxCount, ct).ConfigureAwait(false); }
         finally { c.End(P + nameof(LeaseUnsentDispatchesAsync), t, r?.Count ?? 0); }
     }
 
@@ -410,11 +410,11 @@ internal sealed class CountingFlowRunRuntimeStore(IFlowRunRuntimeStore inner, St
     }
 
     /// <inheritdoc/>
-    public async Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeasesAsync(IReadOnlyCollection<Guid> flowIds, TimeSpan redeliveryBackoff, int maxCount)
+    public async Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeasesAsync(IReadOnlyCollection<Guid> registeredFlowIds, TimeSpan redeliveryBackoff, int maxCount)
     {
         var t = StoreCallCounter.Begin();
         IReadOnlyList<ExpiredStepLease>? r = null;
-        try { return r = await inner.LeaseExpiredStepLeasesAsync(flowIds, redeliveryBackoff, maxCount).ConfigureAwait(false); }
+        try { return r = await inner.LeaseExpiredStepLeasesAsync(registeredFlowIds, redeliveryBackoff, maxCount).ConfigureAwait(false); }
         finally { c.End(P + nameof(LeaseExpiredStepLeasesAsync), t, r?.Count ?? 0); }
     }
 
