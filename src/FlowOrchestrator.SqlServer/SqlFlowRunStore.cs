@@ -814,7 +814,7 @@ internal sealed partial class SqlFlowRunStore :
     /// </remarks>
     public Task<StepRetryReset> TryRetryStepAsync(StepRetry retry)
     {
-        var parameters = new { retry.RunId, retry.StepKey, StepKeys = retry.Dependents, Reason = StepSkipReasons.PrerequisitesUnmet, retry.DispatchToken };
+        var parameters = new { retry.RunId, retry.StepKey, StepKeys = retry.Dependents, Reason = StepSkipReasons.PrerequisitesUnmet, DispatchToken = TokenOrNull(retry.DispatchToken) };
         return SqlDeadlockRetry.RunAsync(async () =>
         {
             await using var conn = new SqlConnection(_connectionString);
@@ -874,7 +874,9 @@ internal sealed partial class SqlFlowRunStore :
 
     /// <inheritdoc/>
     public Task<bool> TryRecordDispatchAsync(Guid runId, string stepKey, Guid token, CancellationToken ct)
-        => RecordDispatchAsync(runId, stepKey, token);
+        => RecordDispatchAsync(runId, stepKey, TokenOrNull(token));
+
+    private static Guid? TokenOrNull(Guid token) => token == Guid.Empty ? null : token;
 
     private async Task<bool> RecordDispatchAsync(Guid runId, string stepKey, Guid? token)
     {
@@ -922,7 +924,7 @@ internal sealed partial class SqlFlowRunStore :
     {
         await using var conn = new SqlConnection(_connectionString);
         await conn.ExecuteAsync(
-            "DELETE FROM FlowStepDispatches WHERE RunId = @RunId AND StepKey = @StepKey AND DispatchToken = @Token",
+            "DELETE FROM FlowStepDispatches WHERE RunId = @RunId AND StepKey = @StepKey AND DispatchToken = @Token AND DispatchJobId IS NULL",
             new { RunId = runId, StepKey = stepKey, Token = token }).ConfigureAwait(false);
     }
 
@@ -976,12 +978,11 @@ internal sealed partial class SqlFlowRunStore :
         ct.ThrowIfCancellationRequested();
         await using var conn = new SqlConnection(_connectionString);
         var ageMs = (int)Math.Clamp(minimumAge.TotalMilliseconds, 0, int.MaxValue);
-        var token = Guid.NewGuid();
-        var rows = await conn.QueryAsync<(Guid RunId, Guid FlowId, string StepKey)>(
+        var rows = await conn.QueryAsync<(Guid RunId, Guid FlowId, string StepKey, Guid Token)>(
             """
             UPDATE TOP (@MaxCount) d
-            SET d.DispatchedAt = SYSDATETIMEOFFSET(), d.DispatchToken = @Token
-            OUTPUT inserted.RunId, r.FlowId, inserted.StepKey
+            SET d.DispatchedAt = SYSDATETIMEOFFSET(), d.DispatchToken = COALESCE(d.DispatchToken, @NewToken)
+            OUTPUT inserted.RunId, r.FlowId, inserted.StepKey, inserted.DispatchToken
             FROM FlowStepDispatches AS d WITH (ROWLOCK, READPAST)
             INNER JOIN FlowRuns AS r ON r.Id = d.RunId
             WHERE d.DispatchJobId IS NULL
@@ -995,10 +996,10 @@ internal sealed partial class SqlFlowRunStore :
                   SELECT 1 FROM FlowSteps AS s
                   WHERE s.RunId = d.RunId AND s.StepKey = d.StepKey AND s.Status NOT IN ('Pending', 'Running'));
             """,
-            new { MaxCount = maxCount, AgeMs = ageMs, Token = token }).ConfigureAwait(false);
+            new { MaxCount = maxCount, AgeMs = ageMs, NewToken = Guid.NewGuid() }).ConfigureAwait(false);
 
         var leased = new List<UnsentDispatch>();
-        foreach (var (runId, flowId, stepKey) in rows)
+        foreach (var (runId, flowId, stepKey, token) in rows)
         {
             leased.Add(new UnsentDispatch(runId, flowId, stepKey) { DispatchToken = token });
         }

@@ -22,8 +22,9 @@ What the engine relies on, whatever the database:
 - **`TryRecordDispatchAsync` is an idempotent insert.** Two callers recording the same `(runId, stepKey)` get
   exactly one `true`. This is what makes "dispatch many" safe.
 - **What is said about a dispatch only counts for its own record** (the overloads with a `token`, since 2.2). Keep the token of `TryRecordDispatchAsync` and
-  `StepRetry.DispatchToken` with the record, give each leased one a new one (`UnsentDispatch.DispatchToken`), and let `AnnotateDispatchAsync` and `ReleaseDispatchAsync` with
-  a token do nothing when it differs. Otherwise a worker that is late can mark a retry as sent that the queue refused. Implement all of these or none.
+  `StepRetry.DispatchToken` with the record, and let `AnnotateDispatchAsync` and `ReleaseDispatchAsync` with a token do nothing when it differs. The release also leaves a record
+  alone that says the step was sent. `LeaseUnsentDispatchesAsync` returns the token of each record (`UnsentDispatch.DispatchToken`), and gives a new one only to a record without one.
+  Otherwise a worker that is late can mark a retry as sent that the queue refused. Implement all of these or none.
 - **Step leases (`TryAcquireStepLeaseAsync`) and claims (`TryClaimStepAsync`) are exclusive.** At most one
   worker executes a step at a time; a lease that is not renewed expires, so another worker can take a step
   whose worker died. This is what makes "execute once" hold.

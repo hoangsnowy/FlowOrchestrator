@@ -66,12 +66,12 @@ run that was over. The loop stayed `Running` for ever.
 
 The worker that hands a step to the queue notes in the database afterwards that it did. When the step had run, failed and been retried before that, the note landed on the
 record of the retry. If the queue refused the retry at that moment, nobody sent it again: the step was marked as sent, and the run stayed `Running` until the host
-started again or somebody cancelled it. The same happened when the first hand-off reached the queue but was reported as failed. Each dispatch has a token of its own now, and what is said about it only counts for its
-own record. This affected 2.1.0 on every runtime and store. It was found by simulation, once in about 160,000 runs, not by a report.
+started again or somebody cancelled it. The same happened when the first hand-off reached the queue but was reported as failed, when a host put a message back that it could not handle, and when the first
+start of the step failed in the database. Each dispatch has a token of its own now, and what is said about it only counts for its own record. This affected 2.1.0 on every runtime and store. It was found by simulation, once in about 160,000 runs, not by a report.
 
-- While hosts of 2.1 and 2.2 run side by side, a host of 2.1 can still do this.
+- As long as a host of 2.1 runs on the same database, this can still happen.
 - **If you wrote your own store,** it goes on working as before. To get the fix, override the overloads of `TryRecordDispatchAsync`, `AnnotateDispatchAsync` and `ReleaseDispatchAsync`
-  that take a token, keep `StepRetry.DispatchToken`, and return a new `UnsentDispatch.DispatchToken` for each row you lease. All or none of them. **If you wrap a built-in store,** forward them.
+  that take a token, keep `StepRetry.DispatchToken`, and return the token of each row you lease in `UnsentDispatch.DispatchToken`. All or none of them. **If you wrap a built-in store,** forward them.
 
 ### Fixed — a loop could stay Running after the retry of a step that polls
 

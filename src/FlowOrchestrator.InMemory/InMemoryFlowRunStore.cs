@@ -932,12 +932,17 @@ internal sealed partial class InMemoryFlowRunStore :
     /// <inheritdoc/>
     public Task<bool> TryRecordDispatchAsync(Guid runId, string stepKey, Guid token, CancellationToken ct)
     {
-        var added = _stepDispatches.TryAdd((runId, stepKey), new DispatchEntry(null, Clock.GetUtcNow(), token));
-        if (added)
+        // The run gate, here and in the two releases: the entry and the per-run index change together.
+        lock (RunGate(runId))
         {
-            _dispatchesByRun.GetOrAdd(runId, _newRunStringSet).TryAdd(stepKey, 0);
+            var added = _stepDispatches.TryAdd((runId, stepKey), new DispatchEntry(null, Clock.GetUtcNow(), token));
+            if (added)
+            {
+                _dispatchesByRun.GetOrAdd(runId, _newRunStringSet).TryAdd(stepKey, 0);
+            }
+
+            return Task.FromResult(added);
         }
-        return Task.FromResult(added);
     }
 
     public Task AnnotateDispatchAsync(Guid runId, string stepKey, string jobId, CancellationToken ct = default)
@@ -958,7 +963,7 @@ internal sealed partial class InMemoryFlowRunStore :
         // Only a row that is there, as the UPDATE of the SQL stores: a fast step can have released it already, before the worker that sent it gets here. A row
         // put back now would be missing from the per-run index, and would look like a reservation to the step's next attempt.
         var key = (runId, stepKey);
-        while (_stepDispatches.TryGetValue(key, out var entry) && (token is null || entry.Token == token)
+        while (_stepDispatches.TryGetValue(key, out var entry) && (token is null || entry.IsOf(token.Value))
             && !_stepDispatches.TryUpdate(key, entry with { JobId = jobId }, entry))
         {
             // Changed in between; look again.
@@ -968,11 +973,11 @@ internal sealed partial class InMemoryFlowRunStore :
     /// <inheritdoc/>
     public Task ReleaseDispatchAsync(Guid runId, string stepKey, Guid token, CancellationToken ct)
     {
-        // The run gate, as in TryRetryStepAsync: between the entry and the per-run index, a retry must not put a new entry in.
         var key = (runId, stepKey);
         lock (RunGate(runId))
         {
-            if (_stepDispatches.TryGetValue(key, out var entry) && entry.Token == token
+            // Compared with the entry as it was read: a note takes no gate.
+            if (_stepDispatches.TryGetValue(key, out var entry) && entry.IsOf(token) && entry.JobId is null
                 && _stepDispatches.TryRemove(KeyValuePair.Create(key, entry))
                 && _dispatchesByRun.TryGetValue(runId, out var set))
             {
@@ -985,11 +990,15 @@ internal sealed partial class InMemoryFlowRunStore :
 
     public Task ReleaseDispatchAsync(Guid runId, string stepKey, CancellationToken ct = default)
     {
-        if (_stepDispatches.TryRemove((runId, stepKey), out _)
-            && _dispatchesByRun.TryGetValue(runId, out var set))
+        lock (RunGate(runId))
         {
-            set.TryRemove(stepKey, out _);
+            if (_stepDispatches.TryRemove((runId, stepKey), out _)
+                && _dispatchesByRun.TryGetValue(runId, out var set))
+            {
+                set.TryRemove(stepKey, out _);
+            }
         }
+
         return Task.CompletedTask;
     }
 
@@ -1025,7 +1034,6 @@ internal sealed partial class InMemoryFlowRunStore :
         var now = Clock.GetUtcNow();
         var cutoff = now - (minimumAge < TimeSpan.Zero ? TimeSpan.Zero : minimumAge);
         List<UnsentDispatch>? leased = null;
-        var token = Guid.NewGuid();
 
         foreach (var run in _runs.Values)
         {
@@ -1047,13 +1055,16 @@ internal sealed partial class InMemoryFlowRunStore :
                     || entry.At > cutoff
                     || _stepClaims.ContainsKey(key)
                     || IsParked(key)
-                    || (_steps.TryGetValue(key, out var step) && !IsOpenStatus(step.Status))
-                    || !_stepDispatches.TryUpdate(key, entry with { At = now, Token = token }, entry))
+                    || (_steps.TryGetValue(key, out var step) && !IsOpenStatus(step.Status)))
                 {
                     continue;
                 }
 
-                (leased ??= []).Add(new UnsentDispatch(run.Id, run.FlowId, stepKey) { DispatchToken = token });
+                var token = entry.Token == Guid.Empty ? Guid.NewGuid() : entry.Token;
+                if (_stepDispatches.TryUpdate(key, entry with { At = now, Token = token }, entry))
+                {
+                    (leased ??= []).Add(new UnsentDispatch(run.Id, run.FlowId, stepKey) { DispatchToken = token });
+                }
             }
         }
 
@@ -2159,7 +2170,11 @@ internal sealed partial class InMemoryFlowRunStore :
     /// <param name="JobId">The runtime job/message id; <see langword="null"/> until the hand-off returns.</param>
     /// <param name="At">When the row was recorded, re-stamped when <see cref="LeaseUnsentDispatchesAsync"/> leases it.</param>
     /// <param name="Token">Which dispatch it is; <see cref="Guid.Empty"/> when the caller gave no token.</param>
-    private readonly record struct DispatchEntry(string? JobId, DateTimeOffset At, Guid Token);
+    private readonly record struct DispatchEntry(string? JobId, DateTimeOffset At, Guid Token)
+    {
+        /// <summary>Whether this is the dispatch that was recorded with <paramref name="token"/>.</summary>
+        public bool IsOf(Guid token) => token != Guid.Empty && Token == token;
+    }
 
     /// <summary>An idempotency-key registration: the run it maps to and when it was registered.</summary>
     private readonly record struct IdempotencyReservation(Guid RunId, DateTimeOffset RegisteredAt);

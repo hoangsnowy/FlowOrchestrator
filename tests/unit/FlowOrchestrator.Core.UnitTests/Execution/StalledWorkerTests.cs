@@ -55,8 +55,9 @@ public sealed class StalledWorkerTests
     [InlineData(nameof(IFlowRunControlStore.GetRunControlAsync))]
     public async Task AMessageOfAStepWhoseRetryWasTakenBack_EndsTheRun_WhenTheRetryCouldNot(string failingCall)
     {
-        // Arrange - the answer to the retry is lost. Before the retry looks at what became of it, a message of the first attempt starts the step, cannot, and gives
-        // it back to come again later. So the retry records the step as failed again, and then it cannot go on from there either
+        // Arrange - the answer to the retry is lost, and with it the ledger row, as in a store that resets a step in several calls. Before the retry looks at what
+        // became of it, a message of the first attempt starts the step, cannot, and gives it back to come again later. So the retry records the step as failed
+        // again, and then it cannot go on from there either
         var sim = new InterleavingSim(seed: 1, yieldInStores: false, faultRate: 1e-9);
         var flow = Flow(FlowId, "1", new StepCollection { ["a"] = Work(), ["b"] = Work("a"), ["c"] = Work("b") });
         sim.Outcome = static (_, _) => StepStatus.Failed;
@@ -73,6 +74,7 @@ public sealed class StalledWorkerTests
             {
                 hasStarted = true;
                 sim.RunAlone(0, "a");
+                sim.Store.ReleaseDispatchAsync(runId, "a").GetAwaiter().GetResult();
             }
         };
         sim.ShouldFail = (call, after) => (after && call is nameof(IFlowRunStore.TryRetryStepAsync) or nameof(IFlowRunStore.TryRecordLeasedStepStartAsync))

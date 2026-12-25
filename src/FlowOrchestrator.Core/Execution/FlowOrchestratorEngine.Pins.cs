@@ -279,7 +279,7 @@ internal sealed partial class FlowOrchestratorEngine
     private async Task HandBackAsync(IExecutionContext ctx, Delivery message, string? stamp, TimeSpan delay)
     {
         message.Step.Inputs = await MarkAgainAsync(ctx, message, stamp).ConfigureAwait(false);
-        await DispatchReservedStepAsync(ctx, _flows.Find(message.Flow.Id) ?? message.Flow, message.Step, delay, token: null).ConfigureAwait(false);
+        await PutBackAsync(ctx, _flows.Find(message.Flow.Id) ?? message.Flow, message.Step, delay).ConfigureAwait(false);
     }
 
     /// <summary>The inputs of a message with the marks that were taken out of it.</summary>

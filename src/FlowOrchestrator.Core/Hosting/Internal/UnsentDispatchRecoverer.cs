@@ -149,7 +149,10 @@ internal sealed class UnsentDispatchRecoverer
 
         try
         {
-            await _runStore.AnnotateDispatchAsync(row.RunId, row.StepKey, row.DispatchToken, DispatchLedgerMarker.For(jobId), CancellationToken.None).ConfigureAwait(false);
+            // A store without tokens leases rows without one, and may yet have a note that asks for it.
+            await (row.DispatchToken == Guid.Empty
+                ? _runStore.AnnotateDispatchAsync(row.RunId, row.StepKey, DispatchLedgerMarker.For(jobId), CancellationToken.None)
+                : _runStore.AnnotateDispatchAsync(row.RunId, row.StepKey, row.DispatchToken, DispatchLedgerMarker.For(jobId), CancellationToken.None)).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

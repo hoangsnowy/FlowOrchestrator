@@ -501,7 +501,7 @@ internal sealed partial class FlowOrchestratorEngine
                         step.Inputs[RetryInput] = true;
                     }
 
-                    await DispatchReservedStepAsync(ctx, flow, step, retryDelay, dispatchToken).ConfigureAwait(false);
+                    await DispatchReservedStepAsync(ctx, flow, step, retryDelay, reserved ? dispatchToken : null).ConfigureAwait(false);
                 }
                 catch (Exception)
                 {
@@ -1015,7 +1015,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// <summary>
     /// Best-effort release of the execution claim and the dispatch-ledger row of a step whose start
     /// (run-control read or start write) threw after the claim was won, so the step is neither claimed
-    /// nor reserved while it has no status row. O(1): two or three point writes, on the failure path only.
+    /// nor reserved while it has no status row. O(1): two or three point calls, on the failure path only.
     /// </summary>
     /// <param name="runId">The run owning the step.</param>
     /// <param name="stepKey">The step whose start failed.</param>
@@ -1029,7 +1029,9 @@ internal sealed partial class FlowOrchestratorEngine
     /// The claim goes first. The runtime's retry of the job then claims the step again and runs it; the
     /// released ledger row only means "no attempt is queued", which is true when the runtime gives up, and
     /// lets startup recovery dispatch the ready step in that case. A duplicate dispatch, while the
-    /// runtime's own retry is still pending, is absorbed by the claim.
+    /// runtime's own retry is still pending, is absorbed by the claim. The other way round, a step sent between the two
+    /// would find the claim held, and its message would be gone. Another copy of the message may have run the step by the time
+    /// the row's turn comes; <see cref="ReleaseDispatchUnlessStartedAsync"/> leaves it alone then.
     /// </para>
     /// <para>
     /// A step that has a row is never "ready", so nobody would find it without a ledger row. Its ledger row is written anew instead,
@@ -1062,11 +1064,14 @@ internal sealed partial class FlowOrchestratorEngine
             }
 
             await ReleaseClaimAsync(runId, stepKey, lease).ConfigureAwait(false);
-            await _runStore.ReleaseDispatchAsync(runId, stepKey, CancellationToken.None).ConfigureAwait(false);
             if (isToBeSentAgain)
             {
+                await _runStore.ReleaseDispatchAsync(runId, stepKey, CancellationToken.None).ConfigureAwait(false);
                 await _runStore.TryRecordDispatchAsync(runId, stepKey, CancellationToken.None).ConfigureAwait(false);
+                return;
             }
+
+            await ReleaseDispatchUnlessStartedAsync(runId, stepKey).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -1312,9 +1317,7 @@ internal sealed partial class FlowOrchestratorEngine
             step.Inputs[RetryInput] = true;
         }
 
-        // The ledger row is held; DispatchReservedStepAsync releases it if the runtime rejects the message,
-        // and the throw makes the runtime retry this delivery.
-        await DispatchReservedStepAsync(ctx, flow, step, UnknownStepRedeliveryDelay, token: null).ConfigureAwait(false);
+        await PutBackAsync(ctx, flow, step, UnknownStepRedeliveryDelay).ConfigureAwait(false);
         return true;
     }
 

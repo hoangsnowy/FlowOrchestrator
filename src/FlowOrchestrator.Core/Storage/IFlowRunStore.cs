@@ -611,13 +611,17 @@ public interface IFlowRunStore
     Task ReleaseDispatchAsync(Guid runId, string stepKey, CancellationToken ct = default);
 
     /// <summary>
-    /// <see cref="ReleaseDispatchAsync(Guid, string, CancellationToken)"/> for one dispatch: does nothing when the record is that of another one.
+    /// <see cref="ReleaseDispatchAsync(Guid, string, CancellationToken)"/> for a dispatch that did not reach the runtime: does nothing when the record is that of
+    /// another one, or says that the step was sent.
     /// </summary>
     /// <param name="runId">The run the step belongs to.</param>
     /// <param name="stepKey">The runtime key of the step.</param>
     /// <param name="token">The token the dispatch was recorded with.</param>
     /// <param name="ct">Honoured before the record is removed; never after.</param>
-    /// <remarks>The default implementation ignores the token.</remarks>
+    /// <remarks>
+    /// The runtime can take minutes to refuse a step. A sweep has sent it by then (<see cref="LeaseUnsentDispatchesAsync"/>), under the same token. The default
+    /// implementation ignores the token and always removes the record.
+    /// </remarks>
     Task ReleaseDispatchAsync(Guid runId, string stepKey, Guid token, CancellationToken ct)
         => ReleaseDispatchAsync(runId, stepKey, ct);
 
@@ -671,8 +675,7 @@ public interface IFlowRunStore
     /// <paramref name="minimumAge"/>; its run is <c>Running</c>; no worker claims the step; and the step has
     /// no status row, a <see cref="StepStatus.Pending"/> one (a poll whose re-attempt was never
     /// handed over), or, since 2.1, a <see cref="StepStatus.Running"/> one (a retry that was never handed over; see
-    /// <see cref="TryRetryStepAsync"/>). Leasing re-stamps the row's dispatch time to now, and gives it a new token
-    /// (<see cref="UnsentDispatch.DispatchToken"/>), in the same atomic statement that
+    /// <see cref="TryRetryStepAsync"/>). Leasing re-stamps the row's dispatch time to now, in the same atomic statement that
     /// selects it, so concurrent callers (one per replica) never lease the same row twice inside one
     /// <paramref name="minimumAge"/> window, and a re-delivery that fails again is retried a window later.
     /// </para>

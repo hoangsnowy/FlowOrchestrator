@@ -729,7 +729,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
             ),
             dispatch_recorded AS (
                 INSERT INTO flow_step_dispatches (run_id, step_key, dispatch_token)
-                SELECT @RunId, step_key, @DispatchToken FROM won
+                SELECT @RunId, step_key, @DispatchToken::uuid FROM won
                 ON CONFLICT (run_id, step_key) DO UPDATE SET dispatched_at = NOW(), dispatch_job_id = NULL, dispatch_token = EXCLUDED.dispatch_token
             ),
             -- ForEach low-water marks (#302): committed atomically with the reopened row (one statement).
@@ -750,7 +750,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
                 retry.StepKey,
                 Dependents = retry.Dependents.ToArray(),
                 Reason = StepSkipReasons.PrerequisitesUnmet,
-                retry.DispatchToken
+                DispatchToken = TokenOrNull(retry.DispatchToken)
             }).ConfigureAwait(false);
 
         _ = await results.ReadAsync<string>().ConfigureAwait(false);
@@ -762,7 +762,9 @@ internal sealed partial class PostgreSqlFlowRunStore :
 
     /// <inheritdoc/>
     public Task<bool> TryRecordDispatchAsync(Guid runId, string stepKey, Guid token, CancellationToken ct)
-        => RecordDispatchAsync(runId, stepKey, token);
+        => RecordDispatchAsync(runId, stepKey, TokenOrNull(token));
+
+    private static Guid? TokenOrNull(Guid token) => token == Guid.Empty ? null : token;
 
     private async Task<bool> RecordDispatchAsync(Guid runId, string stepKey, Guid? token)
     {
@@ -804,7 +806,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
     {
         await using var conn = new NpgsqlConnection(_connectionString);
         await conn.ExecuteAsync(
-            "DELETE FROM flow_step_dispatches WHERE run_id = @RunId AND step_key = @StepKey AND dispatch_token = @Token",
+            "DELETE FROM flow_step_dispatches WHERE run_id = @RunId AND step_key = @StepKey AND dispatch_token = @Token AND dispatch_job_id IS NULL",
             new { RunId = runId, StepKey = stepKey, Token = token }).ConfigureAwait(false);
     }
 
@@ -857,8 +859,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
 
         ct.ThrowIfCancellationRequested();
         await using var conn = new NpgsqlConnection(_connectionString);
-        var token = Guid.NewGuid();
-        var rows = await conn.QueryAsync<(Guid RunId, Guid FlowId, string StepKey)>(
+        var rows = await conn.QueryAsync<(Guid RunId, Guid FlowId, string StepKey, Guid Token)>(
             """
             WITH due AS (
                 SELECT d.run_id, d.step_key, r.flow_id
@@ -879,15 +880,15 @@ internal sealed partial class PostgreSqlFlowRunStore :
                 FOR UPDATE OF d SKIP LOCKED
             )
             UPDATE flow_step_dispatches AS d
-            SET dispatched_at = NOW(), dispatch_token = @Token
+            SET dispatched_at = NOW(), dispatch_token = COALESCE(d.dispatch_token, @NewToken)
             FROM due
             WHERE d.run_id = due.run_id AND d.step_key = due.step_key
-            RETURNING d.run_id, due.flow_id, d.step_key
+            RETURNING d.run_id, due.flow_id, d.step_key, d.dispatch_token
             """,
-            new { MaxCount = maxCount, AgeSeconds = Math.Max(0d, minimumAge.TotalSeconds), Token = token }).ConfigureAwait(false);
+            new { MaxCount = maxCount, AgeSeconds = Math.Max(0d, minimumAge.TotalSeconds), NewToken = Guid.NewGuid() }).ConfigureAwait(false);
 
         var leased = new List<UnsentDispatch>();
-        foreach (var (runId, flowId, stepKey) in rows)
+        foreach (var (runId, flowId, stepKey, token) in rows)
         {
             leased.Add(new UnsentDispatch(runId, flowId, stepKey) { DispatchToken = token });
         }

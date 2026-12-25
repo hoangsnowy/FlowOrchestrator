@@ -10,9 +10,9 @@ namespace FlowOrchestrator.Core.Storage;
 public sealed record UnsentDispatch(Guid RunId, Guid FlowId, string StepKey)
 {
     /// <summary>
-    /// The token of the re-delivery, by which the caller says that it has sent the step
-    /// (<see cref="IFlowRunStore.AnnotateDispatchAsync(Guid, string, Guid, string, CancellationToken)"/>). Leasing the row gives it a new one, so that whoever recorded
-    /// it first has no more say in it. <see cref="Guid.Empty"/> from a store that has no tokens.
+    /// The token of the row, by which the caller says that it has sent the step
+    /// (<see cref="IFlowRunStore.AnnotateDispatchAsync(Guid, string, Guid, string, CancellationToken)"/>). It is the one the row was recorded with: the first sender may only be
+    /// slow, and what it says still counts. A row without one is given one by the lease. <see cref="Guid.Empty"/> from a store that has no tokens.
     /// </summary>
     public Guid DispatchToken { get; init; }
 }
