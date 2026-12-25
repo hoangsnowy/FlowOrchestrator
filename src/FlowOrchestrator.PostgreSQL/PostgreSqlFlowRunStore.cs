@@ -867,7 +867,17 @@ internal sealed partial class PostgreSqlFlowRunStore :
     /// in-flight or stranded dispatches, not the size of the ledger. Ages are measured on the database clock
     /// that stamped <c>dispatched_at</c>.
     /// </remarks>
-    public async Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(TimeSpan minimumAge, int maxCount, CancellationToken ct = default)
+    public Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(TimeSpan minimumAge, int maxCount, CancellationToken ct = default)
+        => LeaseUnsentDispatchesOfAsync(flowIds: null, minimumAge, maxCount, ct);
+
+    /// <inheritdoc/>
+    public Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(IReadOnlyCollection<Guid> flowIds, TimeSpan minimumAge, int maxCount, CancellationToken ct)
+        => LeaseUnsentDispatchesOfAsync([.. flowIds], minimumAge, maxCount, ct);
+
+    /// <summary>What the job id of a dispatch says that nobody has noted, and whose step is over.</summary>
+    private const string StepIsOverMarker = "(step is over)";
+
+    private async Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesOfAsync(Guid[]? flowIds, TimeSpan minimumAge, int maxCount, CancellationToken ct)
     {
         if (maxCount <= 0)
         {
@@ -876,6 +886,28 @@ internal sealed partial class PostgreSqlFlowRunStore :
 
         ct.ThrowIfCancellationRequested();
         await using var conn = new NpgsqlConnection(_connectionString);
+        var ageSeconds = Math.Max(0d, minimumAge.TotalSeconds);
+
+        // A step can be over although nobody has noted that it was sent: a WaitForSignal whose signal came as it went to sleep. No sweep has to look at its row again.
+        await conn.ExecuteAsync(
+            """
+            WITH over AS (
+                SELECT d.run_id, d.step_key
+                FROM flow_step_dispatches d
+                JOIN flow_steps s ON s.run_id = d.run_id AND s.step_key = d.step_key
+                WHERE d.dispatch_job_id IS NULL
+                  AND d.dispatched_at <= NOW() - make_interval(secs => @AgeSeconds)
+                  AND s.status NOT IN ('Pending', 'Running')
+                LIMIT 1000
+                FOR UPDATE OF d SKIP LOCKED
+            )
+            UPDATE flow_step_dispatches AS d
+            SET dispatch_job_id = @StepIsOver
+            FROM over
+            WHERE d.run_id = over.run_id AND d.step_key = over.step_key
+            """,
+            new { AgeSeconds = ageSeconds, StepIsOver = StepIsOverMarker }).ConfigureAwait(false);
+
         var rows = await conn.QueryAsync<(Guid RunId, Guid FlowId, string StepKey, Guid Token)>(
             """
             WITH due AS (
@@ -885,6 +917,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
                 WHERE d.dispatch_job_id IS NULL
                   AND d.dispatched_at <= NOW() - make_interval(secs => @AgeSeconds)
                   AND r.status = 'Running'
+                  AND (@FlowIds::uuid[] IS NULL OR r.flow_id = ANY(@FlowIds))
                   AND NOT EXISTS (
                       SELECT 1 FROM flow_step_claims c
                       WHERE c.run_id = d.run_id AND c.step_key = d.step_key)
@@ -902,7 +935,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
             WHERE d.run_id = due.run_id AND d.step_key = due.step_key
             RETURNING d.run_id, due.flow_id, d.step_key, d.dispatch_token
             """,
-            new { MaxCount = maxCount, AgeSeconds = Math.Max(0d, minimumAge.TotalSeconds), NewToken = Guid.NewGuid() }).ConfigureAwait(false);
+            new { MaxCount = maxCount, AgeSeconds = ageSeconds, NewToken = Guid.NewGuid(), FlowIds = flowIds }).ConfigureAwait(false);
 
         var leased = new List<UnsentDispatch>();
         foreach (var (runId, flowId, stepKey, token) in rows)
@@ -1416,7 +1449,14 @@ internal sealed partial class PostgreSqlFlowRunStore :
     /// sweep on another replica skips rows this one holds, and the <c>UPDATE … RETURNING</c> stamps them. The
     /// candidate scan is served by the partial index <c>ix_flow_step_leases_live</c>.
     /// </remarks>
-    public async Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeasesAsync(TimeSpan redeliveryBackoff, int maxCount)
+    public Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeasesAsync(TimeSpan redeliveryBackoff, int maxCount)
+        => LeaseExpiredStepLeasesOfAsync(flowIds: null, redeliveryBackoff, maxCount);
+
+    /// <inheritdoc/>
+    public Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeasesAsync(IReadOnlyCollection<Guid> flowIds, TimeSpan redeliveryBackoff, int maxCount)
+        => LeaseExpiredStepLeasesOfAsync([.. flowIds], redeliveryBackoff, maxCount);
+
+    private async Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeasesOfAsync(Guid[]? flowIds, TimeSpan redeliveryBackoff, int maxCount)
     {
         if (maxCount <= 0)
         {
@@ -1434,6 +1474,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
                   AND l.expires_at < clock_timestamp()
                   AND (l.redelivered_at IS NULL OR l.redelivered_at <= clock_timestamp() - make_interval(secs => @BackoffSeconds))
                   AND r.status = 'Running'
+                  AND (@FlowIds::uuid[] IS NULL OR r.flow_id = ANY(@FlowIds))
                   AND EXISTS (
                       SELECT 1 FROM flow_step_claims c
                       WHERE c.run_id = l.run_id AND c.step_key = l.step_key)
@@ -1451,7 +1492,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
             WHERE l.run_id = due.run_id AND l.step_key = due.step_key
             RETURNING l.run_id, due.flow_id, l.step_key
             """,
-            new { MaxCount = maxCount, BackoffSeconds = Math.Max(0d, redeliveryBackoff.TotalSeconds) }).ConfigureAwait(false);
+            new { MaxCount = maxCount, BackoffSeconds = Math.Max(0d, redeliveryBackoff.TotalSeconds), FlowIds = flowIds }).ConfigureAwait(false);
 
         var expired = new List<ExpiredStepLease>();
         foreach (var (runId, flowId, stepKey) in rows)

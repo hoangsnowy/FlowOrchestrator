@@ -25,7 +25,7 @@ public sealed class FlowStepLeaseShutdownTests
     private FlowStepLeaseHostedService CreateService() => new(
         new ServiceCollection()
             .AddSingleton(_store)
-            .AddSingleton(FlowRegistry.Empty)
+            .AddSingleton(new FlowRegistry([Substitute.For<IFlowDefinition>()]))
             .AddSingleton(Substitute.For<IStepDispatcher>())
             .AddSingleton(Substitute.For<IOutputsRepository>())
             .BuildServiceProvider()
@@ -39,7 +39,7 @@ public sealed class FlowStepLeaseShutdownTests
         // Arrange - a step holds a lease; the renewal after the stop request is the one that matters.
         var stopping = false;
         var renewedWhileStopping = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        _store.LeaseExpiredStepLeasesAsync(Arg.Any<TimeSpan>(), Arg.Any<int>()).Returns([]);
+        _store.LeaseExpiredStepLeasesAsync(Arg.Any<IReadOnlyCollection<Guid>>(), Arg.Any<TimeSpan>(), Arg.Any<int>()).Returns([]);
         _store.RenewStepLeasesAsync(Arg.Any<IReadOnlyList<StepLease>>(), Arg.Any<TimeSpan>()).Returns(call =>
         {
             if (Volatile.Read(ref stopping))
@@ -73,7 +73,7 @@ public sealed class FlowStepLeaseShutdownTests
         flow.Manifest.Returns(new FlowManifest { Steps = new StepCollection { ["a"] = new StepMetadata { Type = "Work" } } });
         var runId = Guid.NewGuid();
         var expired = new ExpiredStepLease(runId, flow.Id, "gone");
-        _store.LeaseExpiredStepLeasesAsync(Arg.Any<TimeSpan>(), Arg.Any<int>()).Returns([expired]);
+        _store.LeaseExpiredStepLeasesAsync(Arg.Any<IReadOnlyCollection<Guid>>(), Arg.Any<TimeSpan>(), Arg.Any<int>()).Returns([expired]);
         var dispatcher = Substitute.For<IStepDispatcher>();
         var sut = new ExpiredStepLeaseRecoverer(_store, new FlowRegistry([flow]), dispatcher, Substitute.For<IOutputsRepository>(), NullLogger.Instance);
 
@@ -90,7 +90,7 @@ public sealed class FlowStepLeaseShutdownTests
     public async Task Dispose_WithoutAStop_EndsBothLoops()
     {
         // Arrange - a host whose start failed is disposed without being stopped.
-        _store.LeaseExpiredStepLeasesAsync(Arg.Any<TimeSpan>(), Arg.Any<int>()).Returns([]);
+        _store.LeaseExpiredStepLeasesAsync(Arg.Any<IReadOnlyCollection<Guid>>(), Arg.Any<TimeSpan>(), Arg.Any<int>()).Returns([]);
         using var sut = CreateService();
         await sut.StartAsync(CancellationToken.None);
 

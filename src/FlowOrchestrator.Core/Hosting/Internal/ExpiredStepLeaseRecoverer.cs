@@ -8,7 +8,7 @@ namespace FlowOrchestrator.Core.Hosting.Internal;
 
 /// <summary>
 /// One pass of the expired-lease sweep: selects steps whose execution lease expired without a terminal status
-/// (<see cref="IFlowRunRuntimeStore.LeaseExpiredStepLeasesAsync"/>) and hands each to the runtime again; the
+/// (<see cref="IFlowRunRuntimeStore.LeaseExpiredStepLeasesAsync(TimeSpan, int)"/>) and hands each to the runtime again; the
 /// redelivered attempt takes the expired lease over.
 /// </summary>
 /// <remarks>
@@ -27,6 +27,7 @@ internal sealed class ExpiredStepLeaseRecoverer
 
     private readonly IFlowRunRuntimeStore _runtimeStore;
     private readonly FlowRegistry _flows;
+    private readonly Guid[] _flowIds;
     private readonly IStepDispatcher _dispatcher;
     private readonly IOutputsRepository _outputsRepository;
     private readonly ILogger _logger;
@@ -46,6 +47,7 @@ internal sealed class ExpiredStepLeaseRecoverer
     {
         _runtimeStore = runtimeStore;
         _flows = flows;
+        _flowIds = [.. flows.Flows.Select(flow => flow.Id)];
         _dispatcher = dispatcher;
         _outputsRepository = outputsRepository;
         _logger = logger;
@@ -57,12 +59,17 @@ internal sealed class ExpiredStepLeaseRecoverer
     /// <returns>The number of steps handed to the runtime again.</returns>
     public async Task<int> RecoverAsync(TimeSpan redeliveryBackoff, CancellationToken cancellationToken)
     {
+        if (_flowIds.Length == 0)
+        {
+            return 0;
+        }
+
         var redelivered = 0;
         Dictionary<Guid, IExecutionContext>? contexts = null;
 
         for (var batch = 0; batch < MaxBatchesPerPass && !cancellationToken.IsCancellationRequested; batch++)
         {
-            var expired = await _runtimeStore.LeaseExpiredStepLeasesAsync(redeliveryBackoff, BatchSize).ConfigureAwait(false);
+            var expired = await _runtimeStore.LeaseExpiredStepLeasesAsync(_flowIds, redeliveryBackoff, BatchSize).ConfigureAwait(false);
             foreach (var row in expired)
             {
                 contexts ??= [];
@@ -85,8 +92,8 @@ internal sealed class ExpiredStepLeaseRecoverer
     {
         if (!_flows.TryGetFlow(row.FlowId, out var flow))
         {
-            // Another host (a different flow set) may know it; the row qualifies again once
-            // the backoff has passed.
+            // Only with a store that selects the steps of every flow. Another host (a different flow set) may know it;
+            // the row qualifies again once the backoff has passed.
             HostingLog.ExpiredLeaseUnknownStep(_logger, row.StepKey, row.RunId, row.FlowId);
             return false;
         }

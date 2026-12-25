@@ -65,7 +65,8 @@ public sealed class FlowUnsentDispatchRecoveryHostedServiceTests
             Arg.Is<IStepInstance>(s => s.Key == "a" && s.Type == "Work" && Equals(s.Inputs["x"], 1) && s.RunId == runId),
             CancellationToken.None);
         await _store.Received(1).AnnotateDispatchAsync(runId, "a", token, "job-a", CancellationToken.None);
-        await _store.Received(1).LeaseUnsentDispatchesAsync(Timeout, UnsentDispatchRecoverer.BatchSize, Arg.Any<CancellationToken>());
+        await _store.Received(1).LeaseUnsentDispatchesAsync(
+            Arg.Is<IReadOnlyCollection<Guid>>(ids => ids!.Single() == _flow.Id), Timeout, UnsentDispatchRecoverer.BatchSize, Arg.Any<CancellationToken>());
     }
 
     [Fact]
@@ -87,7 +88,7 @@ public sealed class FlowUnsentDispatchRecoveryHostedServiceTests
     [Fact]
     public async Task A_row_for_an_unregistered_flow_is_left_alone()
     {
-        // Arrange
+        // Arrange — from a store written before 2.2, which leases the rows of every flow
         Lease([new UnsentDispatch(Guid.NewGuid(), Guid.NewGuid(), "a")]);
 
         // Act
@@ -179,7 +180,7 @@ public sealed class FlowUnsentDispatchRecoveryHostedServiceTests
         var full = Enumerable.Range(0, UnsentDispatchRecoverer.BatchSize)
             .Select(_ => new UnsentDispatch(Guid.NewGuid(), _flow.Id, "a"))
             .ToList();
-        _store.LeaseUnsentDispatchesAsync(Arg.Any<TimeSpan>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
+        _store.LeaseUnsentDispatchesAsync(Arg.Any<IReadOnlyCollection<Guid>>(), Arg.Any<TimeSpan>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
             .Returns(Task.FromResult<IReadOnlyList<UnsentDispatch>>(full), Task.FromResult<IReadOnlyList<UnsentDispatch>>([]));
 
         // Act
@@ -187,7 +188,7 @@ public sealed class FlowUnsentDispatchRecoveryHostedServiceTests
 
         // Assert
         Assert.Equal(UnsentDispatchRecoverer.BatchSize, count);
-        await _store.Received(2).LeaseUnsentDispatchesAsync(Arg.Any<TimeSpan>(), Arg.Any<int>(), Arg.Any<CancellationToken>());
+        await _store.Received(2).LeaseUnsentDispatchesAsync(Arg.Any<IReadOnlyCollection<Guid>>(), Arg.Any<TimeSpan>(), Arg.Any<int>(), Arg.Any<CancellationToken>());
     }
 
     [Theory]
@@ -232,7 +233,7 @@ public sealed class FlowUnsentDispatchRecoveryHostedServiceTests
         // keep sweeping, as the timeout sweep does.
         var secondPass = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var calls = 0;
-        _store.LeaseUnsentDispatchesAsync(Arg.Any<TimeSpan>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
+        _store.LeaseUnsentDispatchesAsync(Arg.Any<IReadOnlyCollection<Guid>>(), Arg.Any<TimeSpan>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
             .Returns(_ =>
             {
                 if (Interlocked.Increment(ref calls) == 1)
@@ -256,7 +257,7 @@ public sealed class FlowUnsentDispatchRecoveryHostedServiceTests
     }
 
     private void Lease(IReadOnlyList<UnsentDispatch> rows) =>
-        _store.LeaseUnsentDispatchesAsync(Arg.Any<TimeSpan>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
+        _store.LeaseUnsentDispatchesAsync(Arg.Any<IReadOnlyCollection<Guid>>(), Arg.Any<TimeSpan>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(rows), Task.FromResult<IReadOnlyList<UnsentDispatch>>([]));
 
     private UnsentDispatchRecoverer CreateRecoverer() =>

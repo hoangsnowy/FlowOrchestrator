@@ -85,6 +85,14 @@ and before on every runtime and store. In a simulation in which calls fail or pr
 - **If you wrote your own signal store,** it goes on working, with a smaller gap: only a process that ends right after the delivery leaves the step asleep. To close it, override
   `IFlowSignalStore.DeliverSignalAsync` with the `dispatchToken`. **If you wrap a built-in store,** forward it.
 
+### Fixed — a host without the flow delayed the recovery of its steps
+
+Every host sweeps for steps that were never sent, and for those whose worker has died. A host that did not know the flow, such as one that only serves the dashboard, took such a step as well, could not send it, and
+kept it from the others for a minute, again and again. With one such host the step waited 2 minutes on average and up to 7, with three of them up to 12. A host now only sweeps for the flows it has registered.
+This affected 2.0 and 2.1 on every store.
+
+- **If you wrote your own store,** override `IFlowRunStore.LeaseUnsentDispatchesAsync` and `IFlowRunRuntimeStore.LeaseExpiredStepLeasesAsync` with `flowIds`. **If you wrap a built-in store,** forward them.
+
 ### Fixed — the end of some runs was not announced
 
 `run.completed` and the counter `flow_runs_completed` were missing for runs that startup recovery completes, and for those that *Cancel* on the dashboard ends at once because nobody works on them. A custom

@@ -20,7 +20,7 @@ namespace FlowOrchestrator.Core.Hosting;
 /// loop runs once at startup and then every half of <see cref="FlowRunControlOptions.StepLeaseDuration"/> (1–30 s):
 /// it selects steps whose lease expired without a terminal status — their owner died mid-handler, between its
 /// claim and its start write, or between its handler and its completion write — and hands them to the runtime
-/// again (<see cref="IFlowRunRuntimeStore.LeaseExpiredStepLeasesAsync"/>). The runtime's own redelivery covers
+/// again (<see cref="IFlowRunRuntimeStore.LeaseExpiredStepLeasesAsync(TimeSpan, int)"/>). The runtime's own redelivery covers
 /// most of these, but it can come while the lease is still live (a Hangfire invisibility timeout or Service Bus
 /// lock shorter than the lease) and then never again; this sweep is what guarantees the step runs.
 /// </para>

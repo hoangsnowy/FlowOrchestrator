@@ -1040,6 +1040,13 @@ internal sealed partial class InMemoryFlowRunStore :
     /// a compare-and-swap on its entry, so two concurrent callers never lease the same row.
     /// </remarks>
     public Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(TimeSpan minimumAge, int maxCount, CancellationToken ct = default)
+        => LeaseUnsentDispatches(flowIds: null, minimumAge, maxCount, ct);
+
+    /// <inheritdoc/>
+    public Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(IReadOnlyCollection<Guid> flowIds, TimeSpan minimumAge, int maxCount, CancellationToken ct)
+        => LeaseUnsentDispatches([.. flowIds], minimumAge, maxCount, ct);
+
+    private Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatches(HashSet<Guid>? flowIds, TimeSpan minimumAge, int maxCount, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         if (maxCount <= 0)
@@ -1053,7 +1060,7 @@ internal sealed partial class InMemoryFlowRunStore :
 
         foreach (var run in _runs.Values)
         {
-            if (run.Status != "Running" || !_dispatchesByRun.TryGetValue(run.Id, out var dispatchSet))
+            if (run.Status != "Running" || flowIds?.Contains(run.FlowId) == false || !_dispatchesByRun.TryGetValue(run.Id, out var dispatchSet))
             {
                 continue;
             }
@@ -1457,6 +1464,13 @@ internal sealed partial class InMemoryFlowRunStore :
     /// <inheritdoc/>
     /// <remarks>O(leases ever taken in live runs): a scan of the lease map under the gate, at sweep cadence only.</remarks>
     public Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeasesAsync(TimeSpan redeliveryBackoff, int maxCount)
+        => LeaseExpiredStepLeases(flowIds: null, redeliveryBackoff, maxCount);
+
+    /// <inheritdoc/>
+    public Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeasesAsync(IReadOnlyCollection<Guid> flowIds, TimeSpan redeliveryBackoff, int maxCount)
+        => LeaseExpiredStepLeases([.. flowIds], redeliveryBackoff, maxCount);
+
+    private Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeases(HashSet<Guid>? flowIds, TimeSpan redeliveryBackoff, int maxCount)
     {
         List<ExpiredStepLease>? expired = null;
         lock (_leaseGate)
@@ -1477,6 +1491,7 @@ internal sealed partial class InMemoryFlowRunStore :
                     || IsParked(key)
                     || !_runs.TryGetValue(key.RunId, out var run)
                     || run.Status != "Running"
+                    || flowIds?.Contains(run.FlowId) == false
                     || (_steps.TryGetValue(key, out var step) && IsTerminal(step.Status)))
                 {
                     continue;
@@ -2184,7 +2199,7 @@ internal sealed partial class InMemoryFlowRunStore :
 
     /// <summary>One dispatch-ledger row: the runtime job id once annotated, and when it was recorded or last leased.</summary>
     /// <param name="JobId">The runtime job/message id; <see langword="null"/> until the hand-off returns.</param>
-    /// <param name="At">When the row was recorded, re-stamped when <see cref="LeaseUnsentDispatchesAsync"/> leases it.</param>
+    /// <param name="At">When the row was recorded, re-stamped when <see cref="LeaseUnsentDispatchesAsync(TimeSpan, int, CancellationToken)"/> leases it.</param>
     /// <param name="Token">Which dispatch it is; <see cref="Guid.Empty"/> when the caller gave no token.</param>
     private readonly record struct DispatchEntry(string? JobId, DateTimeOffset At, Guid Token)
     {

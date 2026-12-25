@@ -6,7 +6,7 @@ using Npgsql;
 namespace FlowOrchestrator.PostgreSQL.Tests;
 
 /// <summary>
-/// <see cref="PostgreSqlFlowRunStore.LeaseUnsentDispatchesAsync"/>: which dispatch-ledger rows count as a hand-off
+/// <see cref="PostgreSqlFlowRunStore.LeaseUnsentDispatchesAsync(TimeSpan, int, CancellationToken)"/>: which dispatch-ledger rows count as a hand-off
 /// that never returned, that a lease is handed out once per timeout window, and that concurrent callers (one
 /// per replica) never lease the same row twice.
 /// </summary>
@@ -48,6 +48,35 @@ public sealed partial class PostgreSqlFlowRunStoreTests
         // Assert
         Assert.Equal(["polling", "unsent"], leased.Select(l => l.StepKey).Order(StringComparer.Ordinal));
         Assert.All(leased, l => Assert.Equal((runId, flowId), (l.RunId, l.FlowId)));
+    }
+
+    [Fact]
+    public async Task LeaseUnsentDispatchesAsync_closes_the_rows_of_steps_that_are_over_and_a_retry_opens_them_again()
+    {
+        // Arrange — nobody has noted that these were sent. The partial index would keep them until the run is deleted.
+        var runId = Guid.NewGuid();
+        await _store.StartRunAsync(Guid.NewGuid(), "LeaseFlow", runId, "manual", null, null);
+        foreach (var (key, status) in new[] { ("done", "Succeeded"), ("failed", "Failed"), ("waits", "Pending"), ("young", "Succeeded") })
+        {
+            await _store.TryRecordDispatchAsync(runId, key);
+            await _store.RecordStepStartAsync(runId, key, "Work", null, null);
+            await _store.RecordStepCompleteAsync(runId, key, status, null, null);
+        }
+
+        await AgeDispatchesAsync([runId], except: "young");
+        await using var connection = new NpgsqlConnection(_connectionString);
+        async Task<IEnumerable<string>> OpenRowsAsync()
+            => await connection.QueryAsync<string>("SELECT step_key FROM flow_step_dispatches WHERE run_id = @runId AND dispatch_job_id IS NULL ORDER BY step_key", new { runId });
+
+        // Act
+        var leased = Mine(await _store.LeaseUnsentDispatchesAsync(UnsentTimeout, 1000), runId);
+        var open = await OpenRowsAsync();
+        await _store.TryRetryStepAsync(new StepRetry(runId, "failed") { DispatchToken = Guid.NewGuid() });
+
+        // Assert
+        Assert.Equal(["waits"], leased.Select(l => l.StepKey));
+        Assert.Equal(["waits", "young"], open);
+        Assert.Equal(["failed", "waits", "young"], await OpenRowsAsync());
     }
 
     [Fact]

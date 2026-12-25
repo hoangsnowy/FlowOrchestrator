@@ -256,8 +256,8 @@ are pushed within milliseconds of the engine recording them. Polling
 runs only as a fallback when the stream stalls (>20 s without events,
 or 3+ failed reconnects) and stops on the next live event.
 
-`run.completed` comes for every run that ends, also when startup recovery or *Cancel* ends it (since 2.2). Events are not stored: one is lost when the
-process ends between the change and the event.
+`run.completed` comes for every run that was announced with `run.started`, also when startup recovery or *Cancel* ends it (since 2.2). Events are not stored: one is lost when
+the process ends between the change and the event.
 
 - **Content-Type:** `text/event-stream; charset=utf-8`
 - **No compression:** Brotli/Gzip would buffer chunks; the endpoint

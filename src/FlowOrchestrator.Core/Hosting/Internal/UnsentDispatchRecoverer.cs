@@ -9,7 +9,7 @@ namespace FlowOrchestrator.Core.Hosting.Internal;
 
 /// <summary>
 /// One pass of the unsent-dispatch sweep: leases dispatch-ledger rows whose hand-off to the runtime never
-/// returned (<see cref="IFlowRunStore.LeaseUnsentDispatchesAsync"/>) and hands each step to the runtime
+/// returned (<see cref="IFlowRunStore.LeaseUnsentDispatchesAsync(IReadOnlyCollection{Guid}, TimeSpan, int, CancellationToken)"/>) and hands each step to the runtime
 /// again.
 /// </summary>
 /// <remarks>
@@ -34,6 +34,7 @@ internal sealed class UnsentDispatchRecoverer
 
     private readonly IFlowRunStore _runStore;
     private readonly FlowRegistry _flows;
+    private readonly Guid[] _flowIds;
     private readonly IStepDispatcher _dispatcher;
     private readonly IOutputsRepository _outputsRepository;
     private readonly ILogger _logger;
@@ -53,6 +54,7 @@ internal sealed class UnsentDispatchRecoverer
     {
         _runStore = runStore;
         _flows = flows;
+        _flowIds = [.. flows.Flows.Select(flow => flow.Id)];
         _dispatcher = dispatcher;
         _outputsRepository = outputsRepository;
         _logger = logger;
@@ -64,12 +66,17 @@ internal sealed class UnsentDispatchRecoverer
     /// <returns>The number of steps handed to the runtime again.</returns>
     public async Task<int> RecoverAsync(TimeSpan timeout, CancellationToken cancellationToken)
     {
+        if (_flowIds.Length == 0)
+        {
+            return 0;
+        }
+
         var redelivered = 0;
         Dictionary<Guid, IExecutionContext>? contexts = null;
 
         for (var batch = 0; batch < MaxBatchesPerPass && !cancellationToken.IsCancellationRequested; batch++)
         {
-            var leased = await _runStore.LeaseUnsentDispatchesAsync(timeout, BatchSize, cancellationToken).ConfigureAwait(false);
+            var leased = await _runStore.LeaseUnsentDispatchesAsync(_flowIds, timeout, BatchSize, cancellationToken).ConfigureAwait(false);
             foreach (var row in leased)
             {
                 contexts ??= [];
@@ -96,8 +103,8 @@ internal sealed class UnsentDispatchRecoverer
     {
         if (!_flows.TryGetFlow(row.FlowId, out var flow))
         {
-            // Another host (a different flow set) may know it; the lease expires and it
-            // qualifies again a window later.
+            // Only with a store that leases the rows of every flow. Another host (a different flow set) may know it;
+            // the lease expires and it qualifies again a window later.
             HostingLog.UnsentDispatchUnknownStep(_logger, row.StepKey, row.RunId, row.FlowId);
             return false;
         }
