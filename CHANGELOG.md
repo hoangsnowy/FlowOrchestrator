@@ -73,6 +73,12 @@ own record. This affected 2.1.0 on every runtime and store. It was found by simu
 - **If you wrote your own store,** it goes on working as before. To get the fix, override the overloads of `TryRecordDispatchAsync`, `AnnotateDispatchAsync` and `ReleaseDispatchAsync`
   that take a token, keep `StepRetry.DispatchToken`, and return a new `UnsentDispatch.DispatchToken` for each row you lease. All or none of them. **If you wrap a built-in store,** forward them.
 
+### Fixed — a loop could stay Running after the retry of a step that polls
+
+A step that polls failed inside a `ForEach`, and the database failed as well before everything that follows from the failure had been sent. When an operator then retried the step, and the
+message of its last check arrived before that of the retry, the steps that had not been sent never were. This affected 2.1.0 on every runtime and store, and was found by simulation, once in about 90,000 runs. Each
+scheduled check of a step that waits reads one row more now.
+
 ### Fixed — the in-memory runtime on a database lost steps when the database was away or the process died
 
 Hangfire and Service Bus deliver such steps again by themselves.

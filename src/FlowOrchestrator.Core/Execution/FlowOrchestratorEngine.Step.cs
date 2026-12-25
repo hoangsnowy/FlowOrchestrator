@@ -111,10 +111,6 @@ internal sealed partial class FlowOrchestratorEngine
                 return null;
             }
 
-            // Any other message can win the step that an operator retried, or whose worker died, also the one of the attempt before.
-            // A poll or a signal runs the step again as well, and its message says so. O(1), no store call.
-            var runsAgain = isRetry || (lease is { Fence: > 1 } && !isRecheck);
-
             // Renewed until this attempt is over — the handler, its completion write and the continuation.
             using var leaseHandle = lease is null ? null : _leaseKeeper!.Track(lease);
             if (lease is { Fence: > 1 })
@@ -131,6 +127,14 @@ internal sealed partial class FlowOrchestratorEngine
             string? controlStatus;
             try
             {
+                if (isRecheck && lease is { Fence: > 1 } && message.Admission == Admission.Execute
+                    && await IsRunningAsync(ctx.RunId, step.Key).ConfigureAwait(false))
+                {
+                    // Not a check of a step that waits: an operator has retried it, or the worker of a check died. This message does what that of the retry
+                    // would, which may come too late or, when the queue refused it, not at all.
+                    (isRecheck, isRetry) = (false, true);
+                }
+
                 if (isRetry && !isRecheck && message.Admission == Admission.Execute
                     && !await PrepareRetriedAttemptAsync(ctx, step.Key).ConfigureAwait(false))
                 {
@@ -558,7 +562,9 @@ internal sealed partial class FlowOrchestratorEngine
                 }
             }
 
-            if (runsAgain)
+            // Any other message can win the step that an operator retried, or whose worker died, also the one of the attempt before.
+            // A poll or a signal runs the step again as well, and its message says so. O(1), no store call.
+            if (isRetry || (lease is { Fence: > 1 } && !isRecheck))
             {
                 // The attempt before this one may have stopped half way through starting iterations or recording skips, also while
                 // an operator's retry was being accepted, and has nothing to finish any more. Here and not when the retry is
@@ -1360,6 +1366,13 @@ internal sealed partial class FlowOrchestratorEngine
     /// <summary>Whether the store has a terminal status for a step. One keyed read of one row, after a failed or refused write only.</summary>
     private async Task<bool> IsRecordedTerminalAsync(Guid runId, string stepKey)
         => (await _runtimeStore.GetStepStatusesAsync(runId, [stepKey]).ConfigureAwait(false)).TryGetValue(stepKey, out var status) && !IsInFlight(status);
+
+    /// <summary>
+    /// Whether the row of a step that this worker has just claimed says <see cref="StepStatus.Running"/>. One keyed read of one row, for each scheduled check of a
+    /// step.
+    /// </summary>
+    private async Task<bool> IsRunningAsync(Guid runId, string stepKey)
+        => (await _runtimeStore.GetStepStatusesAsync(runId, [stepKey]).ConfigureAwait(false)).TryGetValue(stepKey, out var status) && status == StepStatus.Running;
 
     /// <summary>Records that a step was not executed because its run is to end.</summary>
     /// <returns><see langword="false"/> when the step is over, or belongs to another worker by now; nothing was recorded then.</returns>
