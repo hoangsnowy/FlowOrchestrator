@@ -16,11 +16,12 @@ namespace FlowOrchestrator.StressHarness.Scenarios;
 /// The database goes away for some seconds while N healthy workers run steps, several times, as in a failover. No worker
 /// is restarted, so nothing but the running hosts can bring the runs to an end; a cron flow has to keep firing as well.
 /// Other runs wait for a signal, which is sent as the database goes, and again until there is an answer: they have to wake.
+/// At last the connections are cut again and again while the database stays, and runs are triggered meanwhile.
 /// </summary>
 /// <remarks>
-/// Runs are triggered while the database is up, so every run counted here exists. A step whose input or output could not be
-/// saved is recorded <c>Failed</c> with the store's message, which ends its run: a visible outcome an operator can retry. A
-/// run that stays <c>Running</c> is not, and that is what this scenario looks for.
+/// The handlers of these flows do not use the database, so no step has a reason to fail. Up to 2.2 one whose input or output could not be saved was recorded
+/// <c>Failed</c>, and a trigger whose run could not be recorded was answered with the id of a run that did not exist. Both need a database that is there again a moment
+/// later, which is what the cut connections are for.
 /// </remarks>
 internal sealed class StoreOutageScenario : IScenario
 {
@@ -99,6 +100,19 @@ internal sealed class StoreOutageScenario : IScenario
             await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
         }
 
+        var cutting = Databases.CutConnectionsAsync(options, cs, OutageLength, new Random(options.Seed), ct);
+        var flapping = new List<Guid?>();
+        while (!cutting.IsCompleted)
+        {
+            var wave = flapping.Count;
+            flapping.AddRange(await Task.WhenAll(Enumerable.Range(0, Math.Max(1, runsPerOutage / 8)).Select(i => TriggerAsync(set, flow, $"cut-{wave}-{i}", ct))).ConfigureAwait(false));
+            await Task.Delay(200, ct).ConfigureAwait(false);
+        }
+
+        var cuts = await cutting.ConfigureAwait(false);
+        triggered += flapping.Count(a => a is not null);
+        Console.WriteLine(Inv($"    connections cut {cuts} times until {clock.Elapsed.TotalSeconds:0.0} s, {flapping.Count} runs triggered meanwhile"));
+
         var back = DateTimeOffset.UtcNow;
         var sinceBack = Stopwatch.StartNew();
         var lastProgress = Stopwatch.GetTimestamp();
@@ -138,6 +152,8 @@ internal sealed class StoreOutageScenario : IScenario
         var signalled = (await runStore.GetRunsPageAsync(signalFlow.Id, null, 0, 10_000, null).ConfigureAwait(false)).Runs;
         var asleep = signalled.Count(r => r.Status == "Running");
         var runs = (await runStore.GetRunsPageAsync(flow.Id, null, 0, 10_000, null).ConfigureAwait(false)).Runs;
+        var known = runs.Select(r => r.Id).ToHashSet();
+        var ghosts = flapping.OfType<Guid>().Count(id => !known.Contains(id));
         var cronRuns = (await runStore.GetRunsPageAsync(cronFlow.Id, null, 0, 1_000, null).ConfigureAwait(false)).Runs;
         var statuses = runs.GroupBy(r => r.Status).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
         var stuck = new List<string>();
@@ -147,11 +163,21 @@ internal sealed class StoreOutageScenario : IScenario
             stuck.Add(Inv($"{run.Id}: {string.Join(" ", steps.OrderBy(s => s.Key, StringComparer.Ordinal).Select(s => $"{s.Key}={s.Value}"))}"));
         }
 
+        var failed = new List<string>();
+        foreach (var run in runs.Concat(signalled).Concat(cronRuns).Where(r => r.Status == "Failed"))
+        {
+            var step = (await runStore.GetRunDetailAsync(run.Id).ConfigureAwait(false))?.Steps?.FirstOrDefault(s => s.Status == "Failed");
+            failed.Add(Inv($"{run.Id}: {step?.StepKey}: {step?.ErrorMessage?.Split('\n')[0].Trim()}"));
+        }
+
         var cronStuck = cronRuns.Count(r => r.Status == "Running");
         var repeated = cronRuns.Where(r => r.BackgroundJobId is not null).GroupBy(r => r.BackgroundJobId).Where(g => g.Count(r => r.Status == "Succeeded") > 1).ToList();
         var missedMinutes = Enumerable.Range(0, 2).Select(m => firstMinute.AddMinutes(m)).Concat(outageMinute is { } during ? [during] : []).Where(m => !cronRuns.Any(r => r.StartedAt >= m && r.StartedAt < m.AddMinutes(1))).ToList();
         result.Metrics["runStatuses"] = statuses;
         result.Metrics["stuckRuns"] = stuck;
+        result.Metrics["failedRuns"] = failed;
+        result.Metrics["connectionCuts"] = cuts;
+        result.Metrics["runsWithoutARecord"] = ghosts;
         result.Metrics["signalRunStatuses"] = signalled.GroupBy(r => r.Status).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
         result.Metrics["cronMinuteDuringOutage"] = outageMinute;
         result.Metrics["settledAfterSeconds"] = settledAfter.TotalSeconds;
@@ -159,7 +185,7 @@ internal sealed class StoreOutageScenario : IScenario
 
         result.Line("## Store outage");
         result.Line();
-        result.Line(Inv($"{triggered} runs on {replicas} replicas; the database was gone {Outages} times for {OutageLength.TotalSeconds:0} s. No replica was restarted."));
+        result.Line(Inv($"{triggered} runs on {replicas} replicas; the database was gone {Outages} times for {OutageLength.TotalSeconds:0} s, and then its connections were cut {cuts} times while {flapping.Count} of the runs were triggered. No replica was restarted."));
         result.Line();
         result.Line("| Run status after settle | Runs |");
         result.Line("|---|---:|");
@@ -169,7 +195,7 @@ internal sealed class StoreOutageScenario : IScenario
         }
 
         result.Line();
-        result.Line(Inv($"The last run ended {settledAfter.TotalSeconds:0} s after the last outage. Failed runs contain a step whose input or output could not be saved."));
+        result.Line(Inv($"The last run ended {settledAfter.TotalSeconds:0} s after the last cut."));
         result.Line();
         result.Line(Inv($"{signals.Count} signals were sent as the database went, each until it was answered: {string.Join(", ", signalled.GroupBy(r => r.Status).OrderBy(g => g.Key, StringComparer.Ordinal).Select(g => Inv($"{g.Count()} runs {g.Key}")))}."));
         result.Line();
@@ -178,11 +204,18 @@ internal sealed class StoreOutageScenario : IScenario
             result.Line(Inv($"- stuck: `{line}`"));
         }
 
+        foreach (var line in failed.Take(8))
+        {
+            result.Line(Inv($"- failed: `{line}`"));
+        }
+
         result.Line(Inv($"Cron runs: {string.Join(", ", cronRuns.OrderBy(r => r.StartedAt).Select(r => Inv($"{r.StartedAt:HH:mm:ss} {r.Status}")))}"));
         await set.ReportWorkersAsync(result, errorsExpected: true).ConfigureAwait(false);
 
         result.Check("no run left Running", running == 0, Inv($"{running} of {runs.Count + signalled.Count} without progress for {Quiet.TotalSeconds:0} s"));
         result.Check("every signal is answered, and wakes its run", unanswered == 0 && asleep == 0 && signals.Count == Outages * signalsPerOutage, Inv($"{unanswered} unanswered, {asleep} runs asleep, {signals.Count} of {Outages * signalsPerOutage} sent"));
+        result.Check("no step failed because the database did", failed.Count == 0, Inv($"{failed.Count} runs failed"));
+        result.Check("every trigger that was answered has its run", ghosts == 0 && flapping.Count > 0, Inv($"{ghosts} of {flapping.Count} runs do not exist"));
         result.Check("every triggered run exists", runs.Count >= triggered, Inv($"{runs.Count} of {triggered}"));
         result.Check("no cron run left Running", cronStuck == 0, Inv($"{cronStuck} of {cronRuns.Count}"));
         result.Check("the cron schedule fires for the minute of the outage and goes on afterwards", missedMinutes.Count == 0, Inv($"no run at {string.Join(", ", missedMinutes.Select(m => m.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture)))}"));
