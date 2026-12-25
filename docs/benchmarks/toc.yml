@@ -1,3 +1,6 @@
+- name: "Pinning runs to their manifest (2026-12-25)"
+  href: manifest-pinning-2026-12-25.md
+
 - name: Viewer redaction — normalised secret names (2026-11-24)
   href: viewer-secret-name-normalisation-2026-11-24.md
 
