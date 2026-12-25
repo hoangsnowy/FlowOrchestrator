@@ -173,8 +173,8 @@ public sealed class CrashFuzzTests
                 }
             }
 
-            // One signal after the other for the steps that still wait, or begin to.
-            for (var i = 0; i < 40 && sim.RunStatus(runId) == "Running"; i++)
+            // One signal after the other for the steps that still wait, or begin to. A nested loop can have a hundred of them.
+            for (var i = 0; i < 200 && sim.RunStatus(runId) == "Running"; i++)
             {
                 sim.Signal(2, runId);
                 sim.Drain(3);

@@ -118,6 +118,11 @@ died. Both now come only when a step has really been taken over. This affected 2
 `run.completed` and the counter `flow_runs_completed` were missing for runs that startup recovery completes, and for those that *Cancel* on the dashboard ends at once because nobody works on them. A custom
 `IFlowEventNotifier` that waits for the end of a run never heard of it. `step.completed` was missing for a loop that startup recovery ends. This affected 2.1.0 and before.
 
+### Fixed — a ForEach could lose one of the steps that an iteration begins with
+
+This needs a loop body with two or more steps without `RunAfter`. When the queue failed between two of them, the message that was to send the rest could be replaced by that of an operator's retry, and nobody sent the
+missing step: the loop stayed `Running`. The next step of the iteration that ends now sends it. This affected 2.1.0 and before, and was found by simulation, once in about 100,000 runs.
+
 ### Fixed — a loop could stay Running after the retry of a step that polls
 
 A step that polls failed inside a `ForEach`, and the database failed as well before everything that follows from the failure had been sent. When an operator then retried the step, and the

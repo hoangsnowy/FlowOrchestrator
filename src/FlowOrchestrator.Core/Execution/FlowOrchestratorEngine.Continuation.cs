@@ -863,7 +863,8 @@ internal sealed partial class FlowOrchestratorEngine
 
     /// <summary>
     /// Advances one loop parked on its barrier: settles it when every iteration finished, otherwise admits the
-    /// iterations its <see cref="LoopStepMetadata.ConcurrencyLimit"/> now has room for.
+    /// iterations its <see cref="LoopStepMetadata.ConcurrencyLimit"/> now has room for. Sends the entry steps that a touched
+    /// iteration is missing.
     /// </summary>
     /// <param name="ctx">Execution context of the run.</param>
     /// <param name="flow">The flow being executed.</param>
@@ -971,9 +972,12 @@ internal sealed partial class FlowOrchestratorEngine
             return touchedIterations is not null && IsOver(statuses, loopKey) ? AlreadyOver : default;
         }
 
+        var completed = touchedIterations is not null && startsMore
+            ? await CompleteIterationsAsync(ctx, flow, loopKey, scoped, touchedIterations, iterations, statuses).ConfigureAwait(false)
+            : 0;
         if (touchedIterations is not null && !AnyIterationSettled(scoped, loopKey, touchedIterations, iterations, statuses))
         {
-            return default;
+            return new LoopAdvance(completed, Settled: false);
         }
 
         var limit = LoopAdmission.ConcurrencyLimitOf(scoped as StepMetadata);
@@ -988,25 +992,25 @@ internal sealed partial class FlowOrchestratorEngine
             }
 
             // Every iteration has started (the last one settled, so the prefix is complete): nothing to admit.
-            return default;
+            return new LoopAdvance(completed, Settled: false);
         }
 
         if (limit == LoopAdmission.Unbounded || !startsMore)
         {
             // The fan-out dispatched every iteration, and the loop cannot settle before its last one does.
-            return default;
+            return new LoopAdvance(completed, Settled: false);
         }
 
         var entries = LoopAdmission.EntrySteps(scoped);
         if (await IsIterationStartedAsync(runId, loopKey, last, entries, statuses).ConfigureAwait(false))
         {
             // The whole prefix has started: no iteration is left to admit.
-            return default;
+            return new LoopAdvance(completed, Settled: false);
         }
 
         settledCount = await CountSettledIterationsAsync(runId, loopKey, iterations, scoped).ConfigureAwait(false);
         var admitted = await AdmitWindowAsync(ctx, flow, loopKey, entries, iterations, settledCount, limit).ConfigureAwait(false);
-        return new LoopAdvance(admitted, Settled: false);
+        return new LoopAdvance(completed + admitted, Settled: false);
 
         static bool AnyIterationSettled(
             IScopedStep scoped, string loopKey, HashSet<int> touched, int iterations, IReadOnlyDictionary<string, StepStatus> statuses)
@@ -1021,6 +1025,48 @@ internal sealed partial class FlowOrchestratorEngine
 
             return false;
         }
+    }
+
+    /// <summary>Dispatches the entry steps that the touched iterations are still missing, and returns how many dispatches this call won.</summary>
+    /// <remarks>
+    /// A worker that started an iteration may have failed between two of its entry steps. Its message comes back and sends the rest, unless another message has taken its place by then: that of
+    /// an operator's retry, or of a signal. The iteration counts as started, so nobody else would look at it again. No read, and nothing to do for a body with one entry step. With several, one
+    /// ledger insert for each that has no row yet, which the ledger refuses when the step is queued: O(|entries|) per step completion.
+    /// </remarks>
+    private async Task<int> CompleteIterationsAsync(
+        IExecutionContext ctx,
+        IFlowDefinition flow,
+        string loopKey,
+        IScopedStep scoped,
+        HashSet<int> touched,
+        int iterations,
+        IReadOnlyDictionary<string, StepStatus> statuses)
+    {
+        var dispatched = 0;
+        // foreach on purpose (CLAUDE.md hot-path rule): per step completion, no closure.
+        foreach (var index in touched)
+        {
+            if (index >= iterations)
+            {
+                continue;
+            }
+
+            foreach (var (name, metadata) in scoped.Steps)
+            {
+                if (metadata.RunAfter.Count > 0)
+                {
+                    continue;
+                }
+
+                var key = $"{loopKey}.{index}.{name}";
+                if (!statuses.ContainsKey(key) && await TryScheduleEntryAsync(ctx, flow, key, metadata).ConfigureAwait(false))
+                {
+                    dispatched++;
+                }
+            }
+        }
+
+        return dispatched;
     }
 
     /// <summary>Dispatches an entry step of a loop iteration with its template inputs; see <see cref="AdmitWindowAsync"/>.</summary>

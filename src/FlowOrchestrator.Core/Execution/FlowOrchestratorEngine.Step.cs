@@ -139,8 +139,10 @@ internal sealed partial class FlowOrchestratorEngine
                 }
                 else if (lease is { Fence: > 1 } && !isRecheck && !isRetry && await IsRunningAsync(ctx.RunId, step.Key).ConfigureAwait(false))
                 {
-                    // The attempt before this one has not ended. A step that polls or waits, or was retried, has had one before as well, but that ended in good order.
-                    // One point read, only for a message that a sweep, startup recovery or the queue has sent once more.
+                    // The attempt before this one has not ended: its worker died, or an operator has retried the step and the message of the failed attempt comes first. A step that
+                    // polls or waits has had an attempt before as well, but one that ended in good order. As above, this message finishes what the attempt before left undone, also
+                    // when the step goes to sleep first: the mark goes with it. One point read, only for a message that a sweep, startup recovery or the queue has sent once more.
+                    isRetry = true;
                     activity?.SetTag("flow.step.lease_taken_over", true);
                     EngineLog.StepLeaseTakenOver(_logger, step.Key, lease.Fence);
                 }

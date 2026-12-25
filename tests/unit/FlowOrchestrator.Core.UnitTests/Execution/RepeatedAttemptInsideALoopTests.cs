@@ -33,6 +33,40 @@ public sealed partial class RepeatedAttemptInsideALoopTests
     private static IFlowDefinition LoopFlow(string version, int count, int limit, StepCollection body)
         => Flow(FlowId, version, new StepCollection { ["each"] = Items(count, Loop(limit, body)), ["z"] = Work("each") });
 
+    /// <summary>
+    /// The queue failed between the two steps an iteration begins with. The message that would send the second one had been replaced by that of an operator's retry, and then by a signal.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task IterationStartedHalfWay_TheStepThatEndsSendsTheOther_AndOnlyWhenItIsMissing(bool isMissing)
+    {
+        // Arrange
+        var rig = new Rig();
+        await rig.DeployAsync(LoopFlow("1", 2, 1, new StepCollection { ["a"] = Work(), ["b"] = Work(), ["c"] = Work("a", "b") }));
+        var runId = await rig.TriggerAsync();
+        await rig.RunAsync("each");
+        Assert.Equal(["each.0.a", "each.0.b"], rig.Keys);
+        if (isMissing)
+        {
+            rig.Queue.RemoveAll(step => step.Key == "each.0.b");
+            await rig.Store.ReleaseDispatchAsync(runId, "each.0.b");
+        }
+
+        // Act
+        await rig.RunAsync("each.0.a");
+        var afterTheFirst = rig.Keys;
+        foreach (var key in new[] { "each.0.b", "each.0.c", "each.1.a", "each.1.b", "each.1.c", "z" })
+        {
+            await rig.RunAsync(key);
+        }
+
+        // Assert
+        Assert.Equal(["each.0.b"], afterTheFirst);
+        Assert.Equal("Succeeded", await rig.Store.GetRunStatusAsync(runId));
+        Assert.Equal(rig.Executed.Count, rig.Executed.Distinct().Count());
+    }
+
     /// <summary>How the step of the iteration under way comes to run after the deploy.</summary>
     public enum How
     {
