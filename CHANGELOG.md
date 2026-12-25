@@ -129,6 +129,9 @@ When the attempt that an operator retries has failed half way through what follo
 retried. And when finishing failed because of the database, the worker counted on the next look at the step, which could have been over by then. This affected 2.1.0 and before, and was found by simulation, each once in
 100,000 runs or less in which calls fail.
 
+A retried `WaitForSignal` could also wait for up to 24 hours without accepting its signal, answered as "not found", when a late message of the failed attempt ran it at the same moment. It now looks again after 10 seconds
+and accepts the signal from then on.
+
 ### Fixed — a loop could stay Running after the retry of a step that polls
 
 A step that polls failed inside a `ForEach`, and the database failed as well before everything that follows from the failure had been sent. When an operator then retried the step, and the

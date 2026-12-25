@@ -330,6 +330,28 @@ public sealed class PendingPathClaimOrderingTests
         Assert.DoesNotContain("enqueue", _calls);
     }
 
+    /// <summary>
+    /// The message of the failed attempt has taken a step that an operator retries, and has found the waiter of that attempt. The retry removes it right after. Without a waiter no signal is
+    /// accepted; the next look registers a new one.
+    /// </summary>
+    [Fact]
+    public async Task A_step_whose_waiter_is_gone_looks_again_soon()
+    {
+        // Arrange
+        _signalStore.GetWaiterAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(new ValueTask<FlowSignalWaiter?>((FlowSignalWaiter?)null));
+        var delay = TimeSpan.Zero;
+        _dispatcher.When(d => d.ScheduleStepAsync(
+                Arg.Any<IExecutionContext>(), Arg.Any<IFlowDefinition>(), Arg.Any<IStepInstance>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>()))
+            .Do(call => delay = call.ArgAt<TimeSpan>(3));
+
+        // Act
+        await RunStepAsync(CreateEngine(withSignalStore: true));
+
+        // Assert
+        Assert.Equal(TimeSpan.FromSeconds(10), delay);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

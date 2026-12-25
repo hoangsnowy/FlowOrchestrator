@@ -1159,7 +1159,14 @@ internal sealed partial class FlowOrchestratorEngine
         try
         {
             var waiter = await _signalStore.GetWaiterAsync(ctx.RunId, step.Key).ConfigureAwait(false);
-            if (waiter is not { DeliveredAt: not null })
+            if (waiter is null)
+            {
+                // The handler has found one, or registered it. An operator's retry has removed it since, together with the deadline of the attempt before, and no signal is accepted
+                // without one. The next look registers it again.
+                return (step, delay < SignalRecheckDelay ? delay : SignalRecheckDelay);
+            }
+
+            if (waiter.DeliveredAt is null)
             {
                 return (step, delay);
             }
@@ -1196,7 +1203,7 @@ internal sealed partial class FlowOrchestratorEngine
         return (resume, null);
     }
 
-    /// <summary>When a step looks again whose signal may have come, but could not be read.</summary>
+    /// <summary>When a step looks again whose signal may have come but could not be read, or whose waiter is gone.</summary>
     private static readonly TimeSpan SignalRecheckDelay = TimeSpan.FromSeconds(10);
 
     /// <summary>
