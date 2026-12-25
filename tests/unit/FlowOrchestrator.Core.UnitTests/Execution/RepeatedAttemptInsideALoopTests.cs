@@ -313,6 +313,58 @@ public sealed partial class RepeatedAttemptInsideALoopTests
         Assert.Equal(["each.1.c", "each.2.c"], rig.Keys);
     }
 
+    /// <summary>As above, and the old iteration has a step to run as well. It is sent once, whichever worker does it, and takes the one slot there is.</summary>
+    /// <param name="othersGoOn">Whether the other worker has sent that step already, or failed before.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ChangedBody_AnotherWorkerSkipsInAnOldIterationThatGoesOn_ItsNextStepIsSentOnce(bool othersGoOn)
+    {
+        // Arrange
+        var rig = new Rig();
+        await rig.DeployAsync(LoopFlow("1", 3, 1, new StepCollection { ["a"] = Work(), ["x"] = Work() }));
+        var runId = await rig.TriggerAsync();
+        foreach (var key in new[] { "each", "each.0.a", "each.0.x", "each.1.a" })
+        {
+            await rig.RunAsync(key);
+        }
+
+        var c = Work("a");
+        c.RunAfter["a"] = new RunAfterCondition { Statuses = [StepStatus.Failed] };
+        await rig.DeployAsync(LoopFlow("2", 3, 1, new StepCollection { ["a"] = Work(), ["c"] = c, ["k"] = Work("a"), ["x"] = Work() }));
+        await rig.RunAsync("each.1.x");
+        Assert.Equal(["each.1.k"], rig.Keys);
+        var recorded = 0;
+        rig.BeforeCall = async (_, args) =>
+        {
+            if (args is [StepSkip { StepKey: "each.0.c" } skip])
+            {
+                rig.BeforeCall = null;
+                Assert.True(await rig.Store.TryRecordSkippedStepAsync(new StepSkip(runId, skip.StepKey, "Work", StepSkipReasons.PrerequisitesUnmet)));
+                recorded++;
+                if (othersGoOn)
+                {
+                    Assert.True(await rig.Store.TryRecordDispatchAsync(runId, "each.0.k"));
+                    rig.Queue.Add(new StepInstance("each.0.k", "Work") { RunId = runId });
+                }
+            }
+        };
+
+        // Act
+        await rig.RunAsync("each.1.k");
+        var afterTheSkip = rig.Keys;
+        for (var i = 0; i < 50 && rig.Queue.Count > 0; i++)
+        {
+            await rig.RunAsync(rig.Queue[0].Key);
+        }
+
+        // Assert
+        Assert.Equal(1, recorded);
+        Assert.Equal(["each.0.k"], afterTheSkip);
+        Assert.Equal("Succeeded", await rig.Store.GetRunStatusAsync(runId));
+        Assert.Equal(rig.Executed.Count, rig.Executed.Distinct().Count());
+    }
+
     /// <summary>As above, and the other worker is first every time: the whole run must not be read again for each of those iterations.</summary>
     [Fact]
     public async Task ChangedBody_TwoWorkersSkipInManyOldIterations_TheRunIsNotReadForEach()
