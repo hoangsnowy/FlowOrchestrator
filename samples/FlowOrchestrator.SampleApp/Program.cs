@@ -223,6 +223,9 @@ builder.Services.AddFlowOrchestrator(options =>
 
     if (storageBackend == "sqlserver")
         options.AddFlow<OrderFulfillmentFlow>();
+
+    // An approval can wait for days, and must not get other steps because of a deploy meanwhile. The other flows follow the latest manifest.
+    options.UseManifestPinning(pin => pin.Pin<ApprovalWorkflowFlow>());
 });
 
 // ── Step handlers ─────────────────────────────────────────────────────────────

@@ -264,6 +264,19 @@ curl -fsS -u admin:admin -X POST "http://localhost:$port/flows/api/runs/$runId/s
 
 Then poll-to-Succeeded as in 5.3.
 
+#### 5.12 Pinned run (ApprovalWorkflowFlow, all instances)
+
+The sample pins this flow (`UseManifestPinning`). While a run waits for its signal (trigger as in 5.7 and wait for a `Pending` step):
+
+- run detail has `pinned: true`, `flowVersion` and `manifestHash`, and no `blocked`;
+- `GET /flows/api/runs/$runId/manifest` answers `200` with `pinned: true`;
+- `GET /flows/api/flows/…0007/versions` has an entry with `activeRuns >= 1`;
+- `GET /flows/api/runs/blocked?all=true` has `totalCount: 0`;
+- `POST /flows/api/runs/$runId/unpin` with another hash answers `409`; with `{"expectedManifestHash":"<manifestHash>"}` it answers `200`, and run
+  detail no longer has `pinned`.
+
+Then send the signal: the unpinned run ends `Succeeded`. (5.7 covers a run that stays pinned.)
+
 #### 5.8 Hangfire dashboard (Hangfire instances only)
 
 ```bash
@@ -341,6 +354,7 @@ One block per instance, one row per check. Use ✓ ✗ ⊘ (skipped) ⏱ (timeou
   ✓ 5.9 SQL-only OrderFulfillmentFlow
   ✓ 5.10 polling Pending → Succeeded
   ✓ 5.11 servers view
+  ✓ 5.12 pinned run
 
 === flow-postgresql (5102) storage=postgresql runtime=hangfire ===
   ✓ 5.1 …
@@ -358,9 +372,9 @@ One block per instance, one row per check. Use ✓ ✗ ⊘ (skipped) ⏱ (timeou
   …
 ```
 
-End with a one-line verdict: `RESULT: 44/44 passed` or `RESULT: 42/44 passed — 2 failures listed above`.
-The denominator is 11 checks × 4 instances; ⊘ rows count toward it (3 of them: `5.9` on the
-three non-SQL instances), so a fully healthy run executes 41 checks and skips 3.
+End with a one-line verdict: `RESULT: 48/48 passed` or `RESULT: 46/48 passed — 2 failures listed above`.
+The denominator is 12 checks × 4 instances; ⊘ rows count toward it (3 of them: `5.9` on the
+three non-SQL instances), so a fully healthy run executes 45 checks and skips 3.
 
 If any instance failed Phase 4 readiness:
 ```
