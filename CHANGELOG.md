@@ -123,6 +123,12 @@ died. Both now come only when a step has really been taken over. This affected 2
 This needs a loop body with two or more steps without `RunAfter`. When the queue failed between two of them, the message that was to send the rest could be replaced by that of an operator's retry, and nobody sent the
 missing step: the loop stayed `Running`. The next step of the iteration that ends now sends it. This affected 2.1.0 and before, and was found by simulation, once in about 100,000 runs.
 
+### Fixed — a run could stay Running after the retry of a step that waits
+
+When the attempt that an operator retries has failed half way through what follows from it, the retry finishes that. Twice it did not. A `WaitForSignal` step that was woken by its signal did not know that it had been
+retried. And when finishing failed because of the database, the worker counted on the next look at the step, which could have been over by then. This affected 2.1.0 and before, and was found by simulation, each once in
+100,000 runs or less in which calls fail.
+
 ### Fixed — a loop could stay Running after the retry of a step that polls
 
 A step that polls failed inside a `ForEach`, and the database failed as well before everything that follows from the failure had been sent. When an operator then retried the step, and the

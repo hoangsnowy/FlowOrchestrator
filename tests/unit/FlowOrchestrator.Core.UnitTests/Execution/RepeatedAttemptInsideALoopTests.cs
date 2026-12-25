@@ -67,6 +67,37 @@ public sealed partial class RepeatedAttemptInsideALoopTests
         Assert.Equal(rig.Executed.Count, rig.Executed.Distinct().Count());
     }
 
+    /// <summary>
+    /// A retried step goes to sleep, and its worker finishes what the attempt before left undone. That fails, and the message of the next look has been and gone in the meantime.
+    /// </summary>
+    [Fact]
+    public async Task FinishingTheEarlierAttemptFails_WhenTheStepIsOverByThen_TheMessageComesBackForIt()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, attempt) => key != "each.0.a" ? StepStatus.Succeeded : attempt switch { 1 => StepStatus.Failed, 2 => StepStatus.Pending, _ => StepStatus.Succeeded } };
+        await rig.DeployAsync(LoopFlow("1", 2, 1, new StepCollection { ["a"] = Work(), ["b"] = Work("a") }));
+        var runId = await rig.TriggerAsync();
+        await rig.RunAsync("each");
+        await rig.RunAsync("each.0.a");
+        rig.Queue.Clear();
+        await rig.RetryAsync(runId, "each.0.a");
+        Before(
+            rig,
+            static (method, args) => method == nameof(IFlowRunRuntimeStore.GetStepStatusesAsync) && args is [_, IReadOnlyCollection<string> keys] && keys.SequenceEqual(["each"]),
+            async () =>
+            {
+                await rig.RunAsync("each.0.a");
+                await FailAsync();
+            });
+
+        // Act
+        await rig.RunAsync("each.0.a");
+
+        // Assert
+        Assert.Equal("Succeeded", (await rig.Store.GetStepAsync(runId, "each.0.a"))!.Status);
+        Assert.Contains("each.0.a", rig.Keys);
+    }
+
     /// <summary>How the step of the iteration under way comes to run after the deploy.</summary>
     public enum How
     {

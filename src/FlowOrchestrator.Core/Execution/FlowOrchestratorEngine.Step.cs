@@ -146,6 +146,12 @@ internal sealed partial class FlowOrchestratorEngine
                     activity?.SetTag("flow.step.lease_taken_over", true);
                     EngineLog.StepLeaseTakenOver(_logger, step.Key, lease.Fence);
                 }
+                else if (isRecheck && !isRetry && lease is { Fence: > 2 } && string.Equals(step.Type, WaitForSignalHandler.StepTypeName, StringComparison.OrdinalIgnoreCase))
+                {
+                    // The message of a signal is made from the manifest and has no mark of a retry. A step that was not retried has had one attempt when its signal comes. More than that, and
+                    // it may have been retried: whatever the attempt before left undone is finished with this one. Once too often does no harm.
+                    isRetry = true;
+                }
 
                 controlStatus = await ResolveTerminationStatusAsync(ctx.RunId).ConfigureAwait(false);
                 if (controlStatus is null && message.Admission == Admission.EndOnly)
@@ -524,8 +530,12 @@ internal sealed partial class FlowOrchestratorEngine
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        // Not worth another poll: the message just scheduled carries the mark, and does it when it arrives.
+                        // Not worth another poll: the message just scheduled carries the mark, and does it when it arrives. Unless it has been and gone, and left it to this one.
                         EngineLog.FinishEarlierAttemptFailed(_logger, ex, step.Key, ctx.RunId);
+                        if (await IsRecordedTerminalAsync(ctx.RunId, step.Key).ConfigureAwait(false))
+                        {
+                            throw;
+                        }
                     }
                 }
 

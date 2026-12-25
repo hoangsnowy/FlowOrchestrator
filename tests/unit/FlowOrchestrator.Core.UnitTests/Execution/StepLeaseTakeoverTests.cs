@@ -229,6 +229,36 @@ public sealed class StepLeaseTakeoverTests
             Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>());
     }
 
+    /// <summary>
+    /// The message of a signal does not know that its step was retried, and that the attempt before may have left work undone. The fence does: a step that was not retried has had one attempt.
+    /// </summary>
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, true)]
+    public async Task SignalThatWakesARetriedStep_CarriesTheMarkOfTheRetryOn(int attemptsBefore, bool isMarked)
+    {
+        // Arrange
+        for (var i = 0; i < attemptsBefore; i++)
+        {
+            var lease = await _store.TryAcquireStepLeaseAsync(_runId, "work", "earlier", LeaseDuration);
+            await _store.ReleaseStepLeaseAsync(lease!);
+        }
+
+        await _store.RecordStepStartAsync(_runId, "work", WaitForSignalHandler.StepTypeName, null, null);
+        await _store.RecordStepCompleteAsync(_runId, "work", nameof(StepStatus.Pending), null, null);
+        _executor.ReleaseFirst(new StepResult { Key = "work", Status = StepStatus.Pending, DelayNextStep = TimeSpan.FromMinutes(1) });
+        IStepInstance? next = null;
+        var dispatcher = Substitute.For<IStepDispatcher>();
+        await dispatcher.ScheduleStepAsync(Arg.Any<IExecutionContext>(), _flow, Arg.Do<IStepInstance>(step => next = step), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>());
+        var signal = new StepInstance("work", WaitForSignalHandler.StepTypeName) { RunId = _runId, Inputs = new Dictionary<string, object?> { [FlowOrchestratorEngine.RecheckInput] = true } };
+
+        // Act
+        await CreateEngine(NewKeeper(), dispatcher: dispatcher).RunStepAsync(new CoreExecutionContext { RunId = _runId }, _flow, signal);
+
+        // Assert
+        Assert.Equal(isMarked, next!.Inputs.ContainsKey(FlowOrchestratorEngine.RetryInput));
+    }
+
     /// <summary>Without the sweep, only startup recovery can send the step again, and it takes a step in the ledger for one that is on its way.</summary>
     [Theory]
     [InlineData(true)]
