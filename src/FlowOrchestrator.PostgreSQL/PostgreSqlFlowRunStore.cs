@@ -1748,6 +1748,24 @@ internal sealed partial class PostgreSqlFlowRunStore :
             });
     }
 
+    /// <inheritdoc/>
+    public async Task<IReadOnlyList<DueRun>?> GetRunsDueToEndAsync(DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        await using var conn = new NpgsqlConnection(_connectionString);
+
+        // O(active runs), without their payloads. Npgsql takes a timestamptz in UTC only.
+        var rows = await conn.QueryAsync<DueRun>(new CommandDefinition(
+            """
+            SELECT r.id AS "RunId", r.flow_id AS "FlowId"
+            FROM flow_runs r
+            JOIN flow_run_controls c ON c.run_id = r.id
+            WHERE r.status = 'Running' AND (c.cancel_requested OR c.timed_out_at_utc IS NOT NULL OR c.timeout_at_utc <= @Now)
+            """,
+            new { Now = now.ToUniversalTime() },
+            cancellationToken: cancellationToken)).ConfigureAwait(false);
+        return rows.AsList();
+    }
+
     public async Task<FlowRunControlRecord?> GetRunControlAsync(Guid runId)
     {
         await using var conn = new NpgsqlConnection(_connectionString);

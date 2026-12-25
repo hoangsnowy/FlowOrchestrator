@@ -1726,6 +1726,22 @@ internal sealed partial class InMemoryFlowRunStore :
         return Task.CompletedTask;
     }
 
+    /// <inheritdoc/>
+    public Task<IReadOnlyList<DueRun>?> GetRunsDueToEndAsync(DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        var due = new List<DueRun>();
+        foreach (var (runId, control) in _runControls)
+        {
+            if ((control.CancelRequested || control.TimedOutAtUtc is not null || control.TimeoutAtUtc <= now)
+                && _runs.TryGetValue(runId, out var run) && run.Status == "Running")
+            {
+                due.Add(new DueRun(runId, run.FlowId));
+            }
+        }
+
+        return Task.FromResult<IReadOnlyList<DueRun>?>(due);
+    }
+
     public Task<FlowRunControlRecord?> GetRunControlAsync(Guid runId)
     {
         _runControls.TryGetValue(runId, out var control);
