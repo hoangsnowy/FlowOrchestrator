@@ -63,3 +63,6 @@
 
 - name: "Completing a run and skipping a step conditionally (2026-12-24)"
   href: conditional-run-transitions-2026-12-24.md
+
+- name: "A store that comes and goes, and the timeout sweep (2026-12-25)"
+  href: store-that-comes-and-goes-2026-12-25.md
