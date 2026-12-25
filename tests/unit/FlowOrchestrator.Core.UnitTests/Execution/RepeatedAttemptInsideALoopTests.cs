@@ -70,8 +70,11 @@ public sealed partial class RepeatedAttemptInsideALoopTests
     /// <summary>
     /// A retried step goes to sleep, and its worker finishes what the attempt before left undone. That fails, and the message of the next look has been and gone in the meantime.
     /// </summary>
-    [Fact]
-    public async Task FinishingTheEarlierAttemptFails_WhenTheStepIsOverByThen_TheMessageComesBackForIt()
+    /// <param name="isOldCheck">Whether a check from before the retry runs it, whose message does not say that the step was retried.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FinishingTheEarlierAttemptFails_WhenTheStepIsOverByThen_AMessageComesBackForIt(bool isOldCheck)
     {
         // Arrange
         var rig = new Rig { Outcome = static (key, attempt) => key != "each.0.a" ? StepStatus.Succeeded : attempt switch { 1 => StepStatus.Failed, 2 => StepStatus.Pending, _ => StepStatus.Succeeded } };
@@ -79,8 +82,13 @@ public sealed partial class RepeatedAttemptInsideALoopTests
         var runId = await rig.TriggerAsync();
         await rig.RunAsync("each");
         await rig.RunAsync("each.0.a");
-        rig.Queue.Clear();
         await rig.RetryAsync(runId, "each.0.a");
+        if (isOldCheck)
+        {
+            rig.Queue.RemoveAll(step => step.Key == "each.0.a");
+            rig.Queue.Add(new StepInstance("each.0.a", "Work") { RunId = runId, Inputs = new Dictionary<string, object?> { [FlowOrchestratorEngine.RecheckInput] = true } });
+        }
+
         Before(
             rig,
             static (method, args) => method == nameof(IFlowRunRuntimeStore.GetStepStatusesAsync) && args is [_, IReadOnlyCollection<string> keys] && keys.SequenceEqual(["each"]),
@@ -95,7 +103,36 @@ public sealed partial class RepeatedAttemptInsideALoopTests
 
         // Assert
         Assert.Equal("Succeeded", (await rig.Store.GetStepAsync(runId, "each.0.a"))!.Status);
-        Assert.Contains("each.0.a", rig.Keys);
+        Assert.True(Assert.Single(rig.Queue, step => step.Key == "each.0.a").Inputs.ContainsKey(FlowOrchestratorEngine.RetryInput));
+        await SettleAsync(rig);
+        Assert.Equal("Succeeded", await rig.Store.GetRunStatusAsync(runId));
+        Assert.Equal(3, rig.Executed.Count(key => key == "each.0.a"));
+    }
+
+    /// <summary>The database is away when the step has gone to sleep. The next look is on its way; a message that came back as well would start a second chain of them.</summary>
+    [Fact]
+    public async Task FinishingTheEarlierAttemptFails_WhenNothingCanBeRead_TheStepIsCheckedByOneMessageOnly()
+    {
+        // Arrange
+        var rig = new Rig { Outcome = static (key, attempt) => key != "each.0.a" ? StepStatus.Succeeded : attempt switch { 1 => StepStatus.Failed, 2 => StepStatus.Pending, _ => StepStatus.Succeeded } };
+        await rig.DeployAsync(LoopFlow("1", 2, 1, new StepCollection { ["a"] = Work(), ["b"] = Work("a") }));
+        var runId = await rig.TriggerAsync();
+        await rig.RunAsync("each");
+        await rig.RunAsync("each.0.a");
+        await rig.RetryAsync(runId, "each.0.a");
+        var isAway = false;
+        rig.BeforeCall = (method, args) =>
+        {
+            isAway |= method == nameof(IFlowRunRuntimeStore.GetStepStatusesAsync) && args is [_, IReadOnlyCollection<string> keys] && keys.SequenceEqual(["each"]);
+            return isAway ? FailAsync() : Task.CompletedTask;
+        };
+
+        // Act
+        await rig.RunAsync("each.0.a");
+        rig.BeforeCall = null;
+
+        // Assert
+        Assert.Single(rig.Keys, "each.0.a");
     }
 
     /// <summary>How the step of the iteration under way comes to run after the deploy.</summary>

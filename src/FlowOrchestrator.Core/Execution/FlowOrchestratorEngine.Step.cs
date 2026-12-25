@@ -149,7 +149,8 @@ internal sealed partial class FlowOrchestratorEngine
                 else if (isRecheck && !isRetry && lease is { Fence: > 2 } && string.Equals(step.Type, WaitForSignalHandler.StepTypeName, StringComparison.OrdinalIgnoreCase))
                 {
                     // The message of a signal is made from the manifest and has no mark of a retry. A step that was not retried has had one attempt when its signal comes. More than that, and
-                    // it may have been retried: whatever the attempt before left undone is finished with this one. Once too often does no harm.
+                    // it may have been retried: whatever the attempt before left undone is finished with this one. Once too often does no harm. In a loop, that reads the rows of the
+                    // iterations started so far, O(n) for each such end: after a retry, and for a wait that was looked at before its signal came, which is once in IndefiniteParkInterval.
                     isRetry = true;
                 }
 
@@ -532,9 +533,16 @@ internal sealed partial class FlowOrchestratorEngine
                     {
                         // Not worth another poll: the message just scheduled carries the mark, and does it when it arrives. Unless it has been and gone, and left it to this one.
                         EngineLog.FinishEarlierAttemptFailed(_logger, ex, step.Key, ctx.RunId);
-                        if (await IsRecordedTerminalAsync(ctx.RunId, step.Key).ConfigureAwait(false))
+                        if (await HasEndedSinceAsync(ctx.RunId, step.Key).ConfigureAwait(false))
                         {
-                            throw;
+                            if (message is not { IsRecheck: true, IsRetry: false })
+                            {
+                                throw;
+                            }
+
+                            // A check from before the retry. It would come back as one, with nothing to finish: another message has to say so.
+                            await HandOverAsync(
+                                ctx, flow, new StepInstance(step.Key, step.Type) { RunId = ctx.RunId, Inputs = new Dictionary<string, object?> { [RetryInput] = true } }, delay: null).ConfigureAwait(false);
                         }
                     }
                 }
@@ -1393,6 +1401,23 @@ internal sealed partial class FlowOrchestratorEngine
                 Index = step.Index,
                 Inputs = new Dictionary<string, object?>(metadata.Inputs)
             };
+
+    /// <summary>
+    /// <see cref="IsRecordedTerminalAsync"/> after a failure that the next message of the step makes good as long as the step is not over. When the store does not answer either, that is taken
+    /// for granted: a message that came back to a step that waits would start a second chain of checks.
+    /// </summary>
+    private async Task<bool> HasEndedSinceAsync(Guid runId, string stepKey)
+    {
+        try
+        {
+            return await IsRecordedTerminalAsync(runId, stepKey).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not null)
+        {
+            // Any failure. The one before it has been logged.
+            return false;
+        }
+    }
 
     /// <summary>Whether the store has a terminal status for a step. One keyed read of one row, after a failed or refused write only.</summary>
     private async Task<bool> IsRecordedTerminalAsync(Guid runId, string stepKey)
