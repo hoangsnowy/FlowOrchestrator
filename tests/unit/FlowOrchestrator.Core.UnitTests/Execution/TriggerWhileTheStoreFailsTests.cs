@@ -234,6 +234,82 @@ public sealed class TriggerWhileTheStoreFailsTests
     }
 
     [Fact]
+    public async Task ARequestWhoseFirstTriggerFailedWhileItSentAStep_GetsANewRun()
+    {
+        // Arrange - the dispatch was recorded, but the answer was lost; the key could not be freed either. The row makes the first run look as if it had begun.
+        var sim = await StartAsync();
+        sim.ShouldFail = static (call, after) => call == nameof(IFlowRunStore.TryRecordDispatchAsync) ? after : call == nameof(IFlowRunControlStore.ReleaseIdempotencyKeyAsync) && !after;
+        var first = Guid.NewGuid();
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, first, Key));
+        sim.ShouldFail = null;
+        var isRecorded = await sim.Store.IsStepDispatchedAsync(first, "a");
+
+        // Act
+        var again = await sim.TriggerDirectlyAsync(0, Guid.NewGuid(), Key);
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.True(isRecorded);
+        Assert.False(again.Duplicate);
+        Assert.Equal(("Failed", "Succeeded"), (sim.RunStatus(first), sim.RunStatus(again.RunId!.Value)));
+        Assert.Single(sim.Executions);
+    }
+
+    [Fact]
+    public async Task ATriggerWithAFixedId_DeliveredAgain_LeavesItsRunAtWork()
+    {
+        // Arrange - the run has begun, and long ago; then the worker died before the runtime knew that the trigger was done
+        var sim = await StartAsync();
+        var runId = Guid.NewGuid();
+        await sim.TriggerDirectlyAsync(0, runId, Key);
+        sim.Advance(TimeSpan.FromHours(1));
+
+        // Act
+        var again = await sim.TriggerDirectlyAsync(0, runId, Key);
+        var status = sim.RunStatus(runId);
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.Equal(runId, again.RunId);
+        Assert.Equal("Running", status);
+        Assert.Equal("Succeeded", sim.RunStatus(runId));
+        Assert.Single(sim.Executions);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AKeyThatIsFreedWhileTheSecondRequestLooks_IsTheirs(bool isRecorded)
+    {
+        // Arrange - the first trigger fails just after the second one has read its key
+        var sim = await StartAsync();
+        var first = Guid.NewGuid();
+        await sim.Store.TryRegisterIdempotencyKeyAsync(FlowId, "manual", Key, first);
+        if (isRecorded)
+        {
+            await sim.Store.StartRunAsync(FlowId, "Flow", first, "manual", null, null);
+        }
+
+        sim.OnCall = call =>
+        {
+            if (call == nameof(IFlowRunStore.GetRunAsync))
+            {
+                sim.OnCall = null;
+                sim.Store.CompleteRunIfActiveAsync(first, "Failed").GetAwaiter().GetResult();
+                sim.Store.ReleaseIdempotencyKeyAsync(FlowId, "manual", Key, first).GetAwaiter().GetResult();
+            }
+        };
+
+        // Act
+        var second = await sim.TriggerDirectlyAsync(0, Guid.NewGuid(), Key);
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.False(second.Duplicate);
+        Assert.Equal("Succeeded", sim.RunStatus(second.RunId!.Value));
+    }
+
+    [Fact]
     public async Task AStoreThatFailsAltogether_ReportsWhatTheWriteSaid()
     {
         // Arrange

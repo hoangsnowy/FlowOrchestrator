@@ -263,14 +263,14 @@ options.RunControl.IdempotencyHeaderName = "Idempotency-Key";  // default
 
 Idempotency keys work for both manual triggers and webhook triggers, but they are scoped per (flow, trigger key): the same key delivered to a flow's manual trigger and to its webhook trigger creates two separate runs.
 
-A repeated request is answered with `duplicate: true` and the id of the first run once that run has started its first step. When the same request arrives twice at the same moment, the second one waits for that, up to two seconds.
+A repeated request is answered with `duplicate: true` and the id of the first run once the first step of that run has been sent. When the same request arrives twice at the same moment, the second one waits for that, up to two seconds.
 
 The key is registered just before the run is created, so a trigger that fails or whose process dies can leave a key behind that points at a run which never starts. A request with the same key then does not get that run's id (since 2.3; it did before, and the request was lost):
 
 - **If the run was closed,** because its trigger failed, the request starts a new run at once.
-- **Otherwise nobody can tell yet** whether the first trigger is still at work. The request fails with a `5xx`, until the registration is older than `options.RunControl.IdempotencyReservationTimeout` (30 s by default). After that it takes the key over and starts a new run. The dead run is cancelled and completed `Failed`, and its cancel reason names the run that replaced it. If many requests arrive at once, exactly one of them starts the new run, and the others get that run's id as duplicates.
+- **Otherwise nobody can tell yet** whether the first trigger is still at work. The request fails with a `503` and `Retry-After`, until the registration is older than `options.RunControl.IdempotencyReservationTimeout` (30 s by default). After that it takes the key over and starts a new run. The dead run is cancelled and completed `Failed`, and its cancel reason names the run that replaced it. If many requests arrive at once, exactly one of them starts the new run, and the others get that run's id as duplicates.
 
-In practice: a caller that gets a `5xx` should send the request again with the same key, with backoff and for longer than the reservation timeout.
+In practice: a caller that gets a `503`, or no answer, should send the request again with the same key, with backoff and for longer than the reservation timeout.
 
 ### Per-run timeout override
 

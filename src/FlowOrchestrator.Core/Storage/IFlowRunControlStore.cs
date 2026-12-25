@@ -125,7 +125,7 @@ public interface IFlowRunControlStore
     /// <param name="newRunId">The run of the trigger asking to take the key over.</param>
     /// <param name="reservationTimeout">
     /// Minimum age of the registration, measured on the clock that stamped it (the database clock on
-    /// SQL Server / PostgreSQL), for it to count as stale.
+    /// SQL Server / PostgreSQL), for it to count as stale. Zero for a run that was closed before it had begun.
     /// </param>
     /// <returns>
     /// <paramref name="newRunId"/> when this call took the key over; otherwise the run the key maps to now

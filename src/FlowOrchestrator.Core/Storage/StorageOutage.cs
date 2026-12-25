@@ -40,6 +40,21 @@ internal static class StorageOutage
 
     private const string SqlClientAssembly = "Microsoft.Data.SqlClient";
 
+    private const string RetryLaterKey = "FlowOrchestrator.RetryLater";
+
+    /// <summary>Marks an exception as one after which the same request can succeed later, so that the dashboard answers 503 and not 500.</summary>
+    /// <param name="exception">The exception.</param>
+    /// <returns>The same exception.</returns>
+    internal static Exception RetryLater(Exception exception)
+    {
+        exception.Data[RetryLaterKey] = true;
+        return exception;
+    }
+
+    /// <summary>Whether <see cref="RetryLater"/> has marked an exception.</summary>
+    /// <param name="exception">The exception.</param>
+    internal static bool IsRetryLater(Exception exception) => exception.Data[RetryLaterKey] is true;
+
     /// <summary>Returns whether <paramref name="exception"/> is a passing failure of the storage.</summary>
     /// <param name="exception">The exception a storage call ended with.</param>
     /// <returns><see langword="true"/> when a retry of the same call can be expected to succeed later.</returns>

@@ -13,6 +13,6 @@ internal static partial class DashboardStorageLog
     /// <param name="method">HTTP method of the request.</param>
     /// <param name="path">Request path.</param>
     /// <param name="exception">The storage exception; logged so the outage cause stays diagnosable.</param>
-    [LoggerMessage(EventId = 4200, Level = LogLevel.Warning, Message = "Flow dashboard answered {Method} {Path} with 503: the flow storage is temporarily unavailable.")]
+    [LoggerMessage(EventId = 4200, Level = LogLevel.Warning, Message = "Flow dashboard answered {Method} {Path} with 503: the flow storage is temporarily unavailable, or the first request with the same key has not started its run yet.")]
     public static partial void StorageUnavailable(ILogger logger, string method, string path, Exception exception);
 }

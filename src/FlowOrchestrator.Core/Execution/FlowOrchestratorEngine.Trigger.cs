@@ -63,6 +63,11 @@ internal sealed partial class FlowOrchestratorEngine
                 try
                 {
                     (registered, duplicateOf) = await ReserveIdempotencyKeyAsync(triggerContext, idempotencyKey).ConfigureAwait(false);
+                    if (duplicateOf is { } reservedFor)
+                    {
+                        duplicateOf = await FindStartedRunAsync(triggerContext, idempotencyKey, reservedFor).ConfigureAwait(false);
+                        registered = duplicateOf is null;
+                    }
                 }
                 catch (Exception)
                 {
@@ -71,16 +76,11 @@ internal sealed partial class FlowOrchestratorEngine
                     throw;
                 }
 
-                if (duplicateOf is { } reservedFor)
+                if (duplicateOf is { } existingRunId)
                 {
-                    if (await FindStartedRunAsync(triggerContext, idempotencyKey, reservedFor).ConfigureAwait(false) is { } existingRunId)
-                    {
-                        triggerContext.RunId = existingRunId;
-                        activity?.SetTag("duplicate", true);
-                        return new FlowTriggerResult(existingRunId, Duplicate: true);
-                    }
-
-                    registered = true;
+                    triggerContext.RunId = existingRunId;
+                    activity?.SetTag("duplicate", true);
+                    return new FlowTriggerResult(existingRunId, Duplicate: true);
                 }
 
                 registeredIdempotencyKey = registered;
@@ -208,6 +208,9 @@ internal sealed partial class FlowOrchestratorEngine
         }
     }
 
+    /// <summary>The cancel reason of a run whose trigger has failed. It has done nothing, whatever its rows say: a step can have been recorded as sent although it was not, or as skipped.</summary>
+    private const string AbandonedReason = "Trigger failed before any step was dispatched.";
+
     /// <summary>
     /// Finds the run that a trigger is a duplicate of, once that run has begun. Whoever hears "duplicate" takes the request as done, a caller as well as the runtime of a schedule, so that
     /// answer must not be given for a run that may never start: that of a trigger which has failed, and could not free its key.
@@ -215,49 +218,91 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="triggerContext">The trigger.</param>
     /// <param name="idempotencyKey">Its key.</param>
     /// <param name="runId">The run that the key is reserved for.</param>
-    /// <returns>The run; <see langword="null"/> when it was closed before it had begun, and the key is that of this trigger now.</returns>
+    /// <returns>The run; <see langword="null"/> when nobody will start it any more, and the key is that of this trigger now.</returns>
     /// <remarks>
-    /// One point read for a duplicate of a run that is over or has been running for a while. For a young one that has no step yet, as when the same request comes twice at once, it
+    /// One to three point reads for a duplicate of a run that has begun. For one that has no step yet, as when the same request comes twice at once, it
     /// waits up to two seconds. A reservation without a live trigger is taken over once it is old enough, before this is asked.
     /// </remarks>
     /// <exception cref="InvalidOperationException">The run has still not begun. The request has to be sent again: by then it has, or its reservation has expired.</exception>
     private async Task<Guid?> FindStartedRunAsync(ITriggerContext triggerContext, string idempotencyKey, Guid runId)
     {
+        var (flowId, triggerKey) = (triggerContext.Flow.Id, triggerContext.Trigger.Key);
         for (var look = 0; ; look++)
         {
             var run = await _runStore.GetRunAsync(runId).ConfigureAwait(false);
-            var isActive = run?.Status == nameof(StepStatus.Running);
-            if (run?.Status == nameof(StepStatus.Succeeded)
-                || (isActive && DateTimeOffset.UtcNow - run!.StartedAt > 2 * _runControlOptions.IdempotencyReservationTimeout)
-                || await HasStartedWorkAsync(runId).ConfigureAwait(false))
+            if (run?.Status == nameof(StepStatus.Succeeded))
             {
                 return runId;
             }
 
-            if (run is not null && !isActive)
+            var isAbandoned = (await _runControlStore.GetRunControlAsync(runId).ConfigureAwait(false))?.CancelReason == AbandonedReason;
+            if (!isAbandoned && await HasBegunAsync(triggerContext.Flow, runId).ConfigureAwait(false))
             {
-                // Closed, and without a step: nobody will start it any more. No need to wait until the reservation has expired; the store checks once more that there is no step.
-                var owner = await _runControlStore
-                    .TryTakeOverStaleIdempotencyKeyAsync(triggerContext.Flow.Id, triggerContext.Trigger.Key, idempotencyKey, runId, triggerContext.RunId, TimeSpan.Zero)
-                    .ConfigureAwait(false);
-                if (owner == triggerContext.RunId)
-                {
-                    EngineLog.IdempotencyReservationTakenOver(_logger, triggerContext.Flow.Id, triggerContext.Trigger.Key, runId, triggerContext.RunId);
-                    return null;
-                }
-
-                runId = owner ?? runId;
+                return runId;
             }
 
+            Guid? owner = runId;
+            if (isAbandoned)
+            {
+                // Its trigger has failed, and could not free the key. That is done here in its place; nothing happens when the key is another run's by now.
+                await _runControlStore.ReleaseIdempotencyKeyAsync(flowId, triggerKey, idempotencyKey, runId).ConfigureAwait(false);
+                owner = null;
+            }
+            else if (run is null)
+            {
+                // Not recorded yet, or its trigger has failed before that and freed the key.
+                owner = await _runControlStore.FindRunIdByIdempotencyKeyAsync(flowId, triggerKey, idempotencyKey).ConfigureAwait(false);
+            }
+            else if (run.Status != nameof(StepStatus.Running))
+            {
+                // Closed, and without a step. No need to wait until the reservation has expired; the store checks once more that there is no step.
+                owner = await _runControlStore
+                    .TryTakeOverStaleIdempotencyKeyAsync(flowId, triggerKey, idempotencyKey, runId, triggerContext.RunId, TimeSpan.Zero)
+                    .ConfigureAwait(false);
+            }
+
+            if (owner is null)
+            {
+                owner = await _runControlStore.TryRegisterIdempotencyKeyAsync(flowId, triggerKey, idempotencyKey, triggerContext.RunId).ConfigureAwait(false)
+                    ? triggerContext.RunId
+                    : await _runControlStore.FindRunIdByIdempotencyKeyAsync(flowId, triggerKey, idempotencyKey).ConfigureAwait(false);
+            }
+
+            if (owner == triggerContext.RunId)
+            {
+                EngineLog.IdempotencyReservationTakenOver(_logger, flowId, triggerKey, runId, triggerContext.RunId);
+                return null;
+            }
+
+            runId = owner ?? runId;
             if (look == StorageRetry.Pauses.Length)
             {
-                throw new InvalidOperationException(
+                throw StorageOutage.RetryLater(new InvalidOperationException(
                     $"This request is reserved for run {runId}, which has not started a step yet. It has to be sent again: "
-                    + "by then the run has started, or its reservation has expired and a new run takes its place.");
+                    + "by then the run has started, or its reservation has expired and a new run takes its place."));
             }
 
             await Pause(StorageRetry.Pauses[look]).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>Whether a run has begun. One point read when the first entry step has been sent, as in nearly every run; otherwise as <see cref="HasStartedWorkAsync"/>.</summary>
+    private async Task<bool> HasBegunAsync(IFlowDefinition flow, Guid runId)
+    {
+        foreach (var (key, step) in flow.Manifest.Steps)
+        {
+            if (step.RunAfter is null or { Count: 0 })
+            {
+                if (await _runStore.IsStepDispatchedAsync(runId, key).ConfigureAwait(false))
+                {
+                    return true;
+                }
+
+                break;
+            }
+        }
+
+        return await HasStartedWorkAsync(runId).ConfigureAwait(false);
     }
 
     /// <summary>The <see cref="ITrigger.Type"/> of a run started by a schedule.</summary>
@@ -266,7 +311,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// <summary>Whether a run has a step that was dispatched or recorded.</summary>
     /// <param name="runId">The run; it may not exist.</param>
     /// <returns><see langword="false"/> for a run that was reserved and never started, or is being started.</returns>
-    /// <remarks>Only for a schedule tick that is delivered again after its run was reserved. O(steps in the run).</remarks>
+    /// <remarks>Only where a trigger has failed, or finds a run that seems not to have begun. O(steps in the run).</remarks>
     private async Task<bool> HasStartedWorkAsync(Guid runId)
         => (await _runStore.GetDispatchedStepKeysAsync(runId).ConfigureAwait(false)).Count > 0
             || (await _runtimeStore.GetStepStatusesAsync(runId).ConfigureAwait(false)).Count > 0;
@@ -320,6 +365,12 @@ internal sealed partial class FlowOrchestratorEngine
                 .FindRunIdByIdempotencyKeyAsync(flowId, triggerKey, idempotencyKey)
                 .ConfigureAwait(false);
             return (false, winner);
+        }
+
+        if (staleCandidate == triggerContext.RunId)
+        {
+            // A runtime delivers a trigger with a fixed id again. The key is that of this run already, which can be at work: it is neither taken over nor given up when this delivery fails.
+            return (false, null);
         }
 
         var owner = await _runControlStore
@@ -378,8 +429,8 @@ internal sealed partial class FlowOrchestratorEngine
     /// Releasing the key (rather than letting a duplicate re-drive the existing run) is the safer choice
     /// under concurrency: a duplicate arriving while the first trigger is still between its key
     /// registration and its trigger-payload write cannot tell a live start from a dead one, and re-driving
-    /// would dispatch entry steps that read no payload. A duplicate that lands inside that window is still
-    /// answered with the first run's id, which is the normal "in progress" answer of an idempotent API.
+    /// would dispatch entry steps that read no payload. A duplicate that lands inside that window waits until
+    /// the first run has begun; see <see cref="FindStartedRunAsync"/>, which also frees the key when that fails here.
     /// </para>
     /// <para>
     /// Order matters. The cancel latch goes first, so an entry step whose dispatch threw ambiguously (the
@@ -397,7 +448,7 @@ internal sealed partial class FlowOrchestratorEngine
         {
             try
             {
-                await _runControlStore.RequestCancelAsync(runId, "Trigger failed before any step was dispatched.").ConfigureAwait(false);
+                await _runControlStore.RequestCancelAsync(runId, AbandonedReason).ConfigureAwait(false);
                 await _runStore.CompleteRunIfActiveAsync(runId, StepStatus.Failed.ToString()).ConfigureAwait(false);
                 break;
             }
@@ -597,7 +648,19 @@ internal sealed partial class FlowOrchestratorEngine
 
         if (result == PinnedRunStartResult.AlreadyStarted)
         {
-            await ThrowIfClosedBeforeItBeganAsync(await _runStore.GetRunAsync(run.RunId).ConfigureAwait(false)).ConfigureAwait(false);
+            FlowRunRecord? existing;
+            try
+            {
+                existing = await _runStore.GetRunAsync(run.RunId).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // Catch-and-rethrow: never swallowed.
+                await CloseRunThatMayHaveStartedAsync(run.RunId, run.FlowId, run.ManifestHash).ConfigureAwait(false);
+                throw;
+            }
+
+            await ThrowIfClosedBeforeItBeganAsync(existing).ConfigureAwait(false);
         }
 
         if (result == PinnedRunStartResult.RunIdInUse)
