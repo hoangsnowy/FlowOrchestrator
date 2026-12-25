@@ -82,7 +82,8 @@ public sealed class SqlMigratorConcurrentStartTests : IClassFixture<SqlServerFix
         var failures = new List<string>();
         var conflicts = 0;
 
-        for (var round = 0; round < (isUpgrade ? 10 : 3); round++)
+        // Whether two of them meet is a matter of luck, less likely on a machine with few cores: go on until it has happened.
+        for (var round = 0; round < (isUpgrade ? 10 : 3) || (conflicts == 0 && round < 60); round++)
         {
             if (isUpgrade)
             {
@@ -102,6 +103,11 @@ public sealed class SqlMigratorConcurrentStartTests : IClassFixture<SqlServerFix
                 cs = new SqlConnectionStringBuilder(_serverConnectionString) { InitialCatalog = name }.ConnectionString;
             }
 
+            // With a connection of its own in the pool, no host gets ahead of the others by connecting faster.
+            var connections = Enumerable.Range(0, Hosts).Select(_ => new SqlConnection(cs)).ToArray();
+            await Task.WhenAll(connections.Select(connection => connection.OpenAsync()));
+            await Task.WhenAll(connections.Select(connection => connection.DisposeAsync().AsTask()));
+
             // Act
             var logs = Enumerable.Range(0, Hosts).Select(_ => new CapturingLogger()).ToArray();
             var hosts = logs.Select(log => new FlowOrchestratorSqlMigrator(cs, log)).ToArray();
@@ -114,7 +120,9 @@ public sealed class SqlMigratorConcurrentStartTests : IClassFixture<SqlServerFix
             })).ToArray();
             gate.SetResult();
             failures.AddRange((await Task.WhenAll(starts.Select(OutcomeWithinBudgetAsync))).OfType<string>().Select(failure => $"round {round}: {failure}"));
-            conflicts += logs.Sum(log => log.Entries.Count(e => e.EventId == 7222));
+            var met = logs.Sum(log => log.Entries.Count(e => e.EventId == 7222));
+            conflicts += met;
+            TestContext.Current.TestOutputHelper?.WriteLine($"round {round}: {met} conflicts");
             foreach (var host in hosts)
             {
                 host.Dispose();
