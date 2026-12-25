@@ -61,7 +61,7 @@ public sealed class RetryAndFaultFuzzTests
 
     private static async Task<List<string>> RunAsync(int seed, string shape, int versionCount, double faultRate)
     {
-        var sim = new InterleavingSim(seed, faultRate: faultRate > 0 ? faultRate : 1e-9) { TraceSuffix = $".{shape}.{versionCount}.{faultRate:0.00}" };
+        var sim = new InterleavingSim(seed, faultRate: faultRate > 0 ? faultRate : 1e-9) { OutputsAreRemote = faultRate > 0 && seed % 4 == 0, TraceSuffix = $".{shape}.{versionCount}.{faultRate:0.00}" };
         var random = sim.Random;
         var bad = new List<string>();
         var flows = Versions(random, shape, versionCount);

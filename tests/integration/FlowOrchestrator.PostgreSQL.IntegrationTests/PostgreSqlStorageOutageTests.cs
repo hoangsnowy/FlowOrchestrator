@@ -18,7 +18,8 @@ public sealed class PostgreSqlStorageOutageTests(PostgreSqlFixture fixture) : IC
     [InlineData("SELECT pg_terminate_backend(pg_backend_pid());")]
     [InlineData("DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '57P03'; END $$;")]
     [InlineData("DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '40P01'; END $$;")]
-    public async Task AConnectionThatIsEnded_AServerThatStarts_AndADeadlock_AreOutages(string sql)
+    [InlineData("BEGIN READ ONLY; CREATE TABLE never (id int);")]
+    public async Task AConnectionThatIsEnded_AServerThatStarts_ADeadlock_AndAnOldPrimary_AreOutages(string sql)
     {
         // Arrange - in the statement
 

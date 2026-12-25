@@ -85,6 +85,66 @@ public sealed class TriggerWhileTheStoreFailsTests
     }
 
     [Fact]
+    public async Task ARunThatIsThereAlthoughTheTriggerFailed_IsClosed()
+    {
+        // Arrange - both writes go through and nobody hears of it. Startup recovery would start the run later, without its payload, beside that of the repeated request.
+        var sim = await StartAsync();
+        var reads = 0;
+        sim.ShouldFail = (call, after) => call == nameof(IFlowRunStore.StartRunAsync) ? after : call == nameof(IFlowRunStore.GetRunAsync) && !after && reads++ < 2;
+        var runId = Guid.NewGuid();
+
+        // Act
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, runId, Key));
+
+        // Assert
+        Assert.Equal("Failed", sim.RunStatus(runId));
+        Assert.Empty(sim.Executions);
+    }
+
+    [Fact]
+    public async Task AKeyThatCannotBeReleasedAtTheFirstTry_IsFreeAllTheSame()
+    {
+        // Arrange - otherwise the repeated request is answered with the run that never started
+        var sim = await StartAsync();
+        var releases = 0;
+        sim.ShouldFail = (call, after) => !after && (call == nameof(IFlowRunStore.StartRunAsync) || (call == nameof(IFlowRunControlStore.ReleaseIdempotencyKeyAsync) && releases++ == 0));
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, Guid.NewGuid(), Key));
+        sim.ShouldFail = null;
+
+        // Act
+        var again = await sim.TriggerDirectlyAsync(0, Guid.NewGuid(), Key);
+
+        // Assert
+        Assert.False(again.Duplicate);
+    }
+
+    [Theory]
+    [InlineData(nameof(IFlowRunControlStore.TryRegisterIdempotencyKeyAsync))]
+    [InlineData(nameof(IFlowRunControlStore.TryTakeOverStaleIdempotencyKeyAsync))]
+    public async Task AKeyThatWasTakenAlthoughTheAnswerWasLost_IsFreeForTheRepeatedRequest(string lost)
+    {
+        // Arrange - otherwise the repeated request is a "duplicate" of a run that never started
+        var sim = await StartAsync();
+        if (lost == nameof(IFlowRunControlStore.TryTakeOverStaleIdempotencyKeyAsync))
+        {
+            // Reserved long ago by a trigger whose process has died.
+            await sim.Store.TryRegisterIdempotencyKeyAsync(FlowId, "manual", Key, Guid.NewGuid());
+            sim.Advance(TimeSpan.FromHours(1));
+        }
+
+        sim.ShouldFail = (call, after) => after && call == lost;
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, Guid.NewGuid(), Key));
+        sim.ShouldFail = null;
+
+        // Act
+        var again = await sim.TriggerDirectlyAsync(0, Guid.NewGuid(), Key);
+
+        // Assert
+        Assert.False(again.Duplicate);
+        Assert.NotNull(await sim.Store.GetRunAsync(again.RunId!.Value));
+    }
+
+    [Fact]
     public async Task AStoreThatFailsAltogether_ReportsWhatTheWriteSaid()
     {
         // Arrange

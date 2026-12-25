@@ -11,27 +11,33 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 When the database failed just as a run was to be recorded, the engine only logged it and ran the steps all the same. The caller was told that the run had started, but there was none: it was not on the dashboard, nobody went on with
 it after a crash, and signals for it were answered with "not found". Now the engine looks whether the run is there after all, tries once more, and then **fails the trigger. No step has run by then.** Pinned runs have done so since 2.2.
 
-- **The dashboard and the webhook endpoint answer `503` with `Retry-After` then,** where they used to answer with the id of the missing run. Whoever calls them has to send the request again.
+- **The dashboard and the webhook endpoint answer `503` with `Retry-After` then,** where they used to answer with the id of the missing run. Whoever calls them has to send the request again. (A failure that would
+  come again, such as a missing table, is a `500`.)
+- The idempotency key of a trigger that fails is free again at once, also when the answer to its reservation was lost. The repeated request was answered with the id of a run that never started before, for up to 30 seconds.
 - Hangfire and Service Bus deliver a scheduled trigger again by themselves. The in-memory runtime does not: that tick is lost, and the next one comes on time.
-- A run id that belongs to a run of another flow fails the trigger as well.
+- A run id that belongs to a run of another flow fails the trigger as well, on SQL Server and PostgreSQL.
 
 ### Fixed — a step could fail because the database did
 
 When the database failed just before the handler of a step ran, or just after, while the input or the output of the step was read or saved, the step was recorded as `Failed`, and the steps after it were skipped. Its handler had done nothing wrong. This
 took a failure that was over a moment later, such as a connection that is cut during a failover.
 
-- **Before the handler,** the step now runs again: nothing has happened yet. The same goes for a `WaitForSignal` step that cannot read what it waits for.
-- **After the handler,** the output is saved once more at once. If that fails too, the step runs again when its lease has expired, as it already did when its end could not be recorded. **Its handler then runs a second time.** With leases turned off, it is still recorded as `Failed`.
-- An exception of your handler fails the step as before, also when it comes from a database of your own. So does a value that the database refuses.
+The engine now makes the call again, up to three times within two seconds. When the database is still away after that:
 
-The dashboard takes the same failures for an outage and answers `503`: new are a SQL Server that is short of memory, locks or workers, that is moving to another replica or throttles (Azure SQL), and a connection pool with no
-free connection. These were a `500` before.
+- **Before the handler,** the step goes back to `Pending` and runs with the next message: nothing has happened yet. The same goes for a `WaitForSignal` step that cannot read what it waits for.
+- **After the handler,** the step runs again when its lease has expired, as it already did when its end could not be recorded. **Its handler then runs a second time.** With leases turned off, the step is still recorded as `Failed`.
+
+An exception of your handler fails the step as before, also when it comes from a database of your own. So does a value that the database refuses, or that takes longer to save than the command timeout.
+
+The dashboard takes the same failures for an outage and answers `503`: new are a SQL Server that is short of memory, locks or workers, that is moving to another replica or throttles (Azure SQL), a database that is read-only
+after a failover, and a SQL Server connection pool with no free connection. These were a `500` before.
 
 ### Fixed — the timeout sweep read every active run
 
 Every 30 seconds, every host read all active runs with their trigger payloads, and then the control record of each one, to find those that are past their deadline or cancelled. It is one query now, which returns only these.
 
-- **If you wrote your own store,** override `IFlowRunControlStore.GetRunsDueToEndAsync`; the default does what the engine did before. **If you wrap a built-in store,** forward it.
+- **If you wrote your own store,** override `IFlowRunControlStore.GetRunsDueToEndAsync`; the default does what the engine did before. It is only used when one object is registered as both `IFlowRunStore` and
+  `IFlowRunControlStore`. **If you wrap a built-in store** in such an object, forward it.
 
 ## [2.2.0] - 2026-12-25
 

@@ -58,7 +58,19 @@ internal sealed partial class FlowOrchestratorEngine
             var registeredIdempotencyKey = false;
             if (!string.IsNullOrWhiteSpace(idempotencyKey))
             {
-                var (registered, duplicateOf) = await ReserveIdempotencyKeyAsync(triggerContext, idempotencyKey).ConfigureAwait(false);
+                bool registered;
+                Guid? duplicateOf;
+                try
+                {
+                    (registered, duplicateOf) = await ReserveIdempotencyKeyAsync(triggerContext, idempotencyKey).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // Catch-and-rethrow: never swallowed. The key may have been taken, and only the answer was lost.
+                    await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey, unlessStarted: true).ConfigureAwait(false);
+                    throw;
+                }
+
                 if (duplicateOf is { } existingRunId)
                 {
                     // A schedule has no caller that would send the request again. Its runtime takes "duplicate" as done and drops
@@ -349,18 +361,34 @@ internal sealed partial class FlowOrchestratorEngine
         await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey).ConfigureAwait(false);
     }
 
-    /// <summary>Frees the idempotency key of a trigger that is failing, so that the caller can send the same request again. Best-effort.</summary>
-    private async Task ReleaseIdempotencyKeyAsync(ITriggerContext triggerContext, string idempotencyKey)
+    /// <summary>Frees the idempotency key of a trigger that is failing, so that the caller can send the same request again. Best-effort, with a second try.</summary>
+    /// <remarks>Left in place, the key answers "duplicate" with the id of a run that will never start, until <c>FlowRunControlOptions.IdempotencyReservationTimeout</c> has passed.</remarks>
+    /// <param name="triggerContext">The failed trigger; only a key that points at its run is released.</param>
+    /// <param name="idempotencyKey">The key.</param>
+    /// <param name="unlessStarted">Whether to look first if the run has begun, which it can have when a runtime delivers the same trigger again: then the key stays.</param>
+    private async Task ReleaseIdempotencyKeyAsync(ITriggerContext triggerContext, string idempotencyKey, bool unlessStarted = false)
     {
-        try
+        for (var isLast = false; ; isLast = true)
         {
-            await _runControlStore
-                .ReleaseIdempotencyKeyAsync(triggerContext.Flow.Id, triggerContext.Trigger.Key, idempotencyKey, triggerContext.RunId)
-                .ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            EngineLog.IdempotencyKeyReleaseFailed(_logger, ex, triggerContext.RunId);
+            try
+            {
+                if (!unlessStarted || !await HasStartedWorkAsync(triggerContext.RunId).ConfigureAwait(false))
+                {
+                    await _runControlStore
+                        .ReleaseIdempotencyKeyAsync(triggerContext.Flow.Id, triggerContext.Trigger.Key, idempotencyKey, triggerContext.RunId)
+                        .ConfigureAwait(false);
+                }
+
+                return;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                EngineLog.IdempotencyKeyReleaseFailed(_logger, ex, triggerContext.RunId);
+                if (isLast)
+                {
+                    return;
+                }
+            }
         }
     }
 
@@ -419,6 +447,7 @@ internal sealed partial class FlowOrchestratorEngine
             // Rethrown unless the run is there.
             if (!await IsThereAsync().ConfigureAwait(false))
             {
+                await CloseRunThatMayHaveStartedAsync(triggerContext.RunId, triggerContext.Flow.Id).ConfigureAwait(false);
                 throw;
             }
         }
@@ -489,7 +518,7 @@ internal sealed partial class FlowOrchestratorEngine
             catch (Exception)
             {
                 // Catch-and-rethrow: never swallowed.
-                await CloseRunThatMayHaveStartedAsync(run).ConfigureAwait(false);
+                await CloseRunThatMayHaveStartedAsync(run.RunId, run.FlowId, run.ManifestHash).ConfigureAwait(false);
                 throw;
             }
         }
@@ -504,20 +533,23 @@ internal sealed partial class FlowOrchestratorEngine
     /// Fails a run whose creation was reported as failed twice, if it is there and has not begun. Otherwise startup recovery would start it later, without its
     /// trigger payload. Best-effort.
     /// </summary>
-    private async Task CloseRunThatMayHaveStartedAsync(PinnedRunStart run)
+    /// <param name="runId">The run.</param>
+    /// <param name="flowId">The flow it has to belong to.</param>
+    /// <param name="manifestHash">The version it has to be pinned to; <see langword="null"/> for a run that is not pinned.</param>
+    private async Task CloseRunThatMayHaveStartedAsync(Guid runId, Guid flowId, string? manifestHash = null)
     {
         try
         {
-            if ((await _pinStore!.GetRunPinAsync(run.RunId).ConfigureAwait(false)).ManifestHash == run.ManifestHash
-                && (await _runStore.GetRunAsync(run.RunId).ConfigureAwait(false))?.FlowId == run.FlowId
-                && !await HasStartedWorkAsync(run.RunId).ConfigureAwait(false))
+            if ((manifestHash is null || (await _pinStore!.GetRunPinAsync(runId).ConfigureAwait(false)).ManifestHash == manifestHash)
+                && (await _runStore.GetRunAsync(runId).ConfigureAwait(false))?.FlowId == flowId
+                && !await HasStartedWorkAsync(runId).ConfigureAwait(false))
             {
-                await _runStore.CompleteRunIfActiveAsync(run.RunId, StepStatus.Failed.ToString()).ConfigureAwait(false);
+                await _runStore.CompleteRunIfActiveAsync(runId, StepStatus.Failed.ToString()).ConfigureAwait(false);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            EngineLog.UnstartedRunNotClosed(_logger, ex, run.RunId);
+            EngineLog.UnstartedRunNotClosed(_logger, ex, runId);
         }
     }
 

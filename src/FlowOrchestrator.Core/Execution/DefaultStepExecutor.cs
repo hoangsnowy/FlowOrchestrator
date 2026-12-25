@@ -60,6 +60,9 @@ internal sealed class DefaultStepExecutor : IStepExecutor, IStepHandlerLookup
         _runStore = runStore;
     }
 
+    /// <summary>Waits before a storage call is repeated; a test does not wait.</summary>
+    internal Func<TimeSpan, Task> Pause { get; init; } = Task.Delay;
+
     /// <inheritdoc/>
     public bool HasHandler(string stepType) => _handlersByType.ContainsKey(stepType);
 
@@ -91,7 +94,12 @@ internal sealed class DefaultStepExecutor : IStepExecutor, IStepHandlerLookup
         }
         catch (Exception ex) when (StorageOutage.IsTransient(ex))
         {
-            throw new StepNotRunException(ex);
+            var away = await StorageRetry.RepeatAsync(
+                () => ResolveInputsAsync(context, flow, step, metadata), () => _runStore.GetStepAsync(context.RunId, step.Key), Pause).ConfigureAwait(false);
+            if (away is not null)
+            {
+                throw new StepNotRunException(away);
+            }
         }
 
         _handlersByType.TryGetValue(metadata.Type, out var handler);

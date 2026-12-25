@@ -411,9 +411,10 @@ internal sealed partial class FlowOrchestratorEngine
     /// <inheritdoc/>
     public async Task EnforceDueTimeoutsAsync(CancellationToken cancellationToken = default)
     {
-        // One query that returns only the runs which are to end, usually none. A store without it: O(active runs), each with its payload and one point read.
+        // One query that returns only the runs which are to end, usually none. A store without it: O(active runs), each with its payload and one point read. The query joins the runs with their
+        // control records, so it is no use when the two are in different stores.
         var now = DateTimeOffset.UtcNow;
-        var runs = await _runControlStore.GetRunsDueToEndAsync(now, cancellationToken).ConfigureAwait(false)
+        var runs = (ReferenceEquals(_runControlStore, _runStore) ? await _runControlStore.GetRunsDueToEndAsync(now, cancellationToken).ConfigureAwait(false) : null)
             ?? [.. (await _runStore.GetActiveRunsAsync().ConfigureAwait(false)).Select(static run => new DueRun(run.Id, run.FlowId))];
         foreach (var run in runs)
         {

@@ -88,7 +88,7 @@ internal sealed partial class FlowOrchestratorEngine
                 pin = await _pinStore!.GetRunPinAsync(ctx.RunId).ConfigureAwait(false);
                 if (!pin.RunExists && stamp is not null)
                 {
-                    // A stamped message had a run, so retention has removed it. An unpinned flow runs its steps also when its run could not be recorded.
+                    // A stamped message had a run, so retention has removed it. Up to 2.2 the steps of an unpinned flow ran also when their run could not be recorded.
                     EngineLog.PurgedRunDelivered(_logger, step.Key, ctx.RunId);
                     return null;
                 }

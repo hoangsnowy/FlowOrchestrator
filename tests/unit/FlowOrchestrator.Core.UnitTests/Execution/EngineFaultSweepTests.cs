@@ -200,7 +200,7 @@ public sealed class EngineFaultSweepTests
             _createEngine = hasEveryHandler => new FlowOrchestratorEngine(
                 dispatcher,
                 new FlowGraphPlanner(),
-                new DefaultStepExecutor(hasEveryHandler ? [new WorkHandler("Work", this), new WorkHandler("Extra", this), new LoopHandler()] : [new WorkHandler("Work", this), new LoopHandler()], Substitute.For<IServiceProvider>(), outputs, runStore),
+                new DefaultStepExecutor(hasEveryHandler ? [new WorkHandler("Work", this), new WorkHandler("Extra", this), new LoopHandler()] : [new WorkHandler("Work", this), new LoopHandler()], Substitute.For<IServiceProvider>(), outputs, runStore) { Pause = static _ => Task.CompletedTask },
                 _flowStore,
                 runStore,
                 outputs,
@@ -215,7 +215,7 @@ public sealed class EngineFaultSweepTests
                 NoopFlowEventNotifier.Instance,
                 leaseKeeper: keeper,
                 pinStore: pinStore,
-                manifests: manifests);
+                manifests: manifests) { Pause = static _ => Task.CompletedTask };
             _engine = _createEngine(!pinned);
             _services = new ServiceCollection()
                 .AddSingleton(runStore)

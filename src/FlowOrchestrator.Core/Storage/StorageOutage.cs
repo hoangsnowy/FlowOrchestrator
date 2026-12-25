@@ -35,6 +35,9 @@ internal static class StorageOutage
     /// <summary>Key under which SqlClient stores the number of the first error in <see cref="Exception.Data"/>.</summary>
     private const string SqlErrorNumberKey = "HelpLink.EvtID";
 
+    /// <summary>What PostgreSQL answers on the old primary after a failover. Npgsql does not call it transient.</summary>
+    private const string ReadOnlyTransaction = "25006";
+
     private const string SqlClientAssembly = "Microsoft.Data.SqlClient";
 
     /// <summary>Returns whether <paramref name="exception"/> is a passing failure of the storage.</summary>
@@ -46,7 +49,7 @@ internal static class StorageOutage
         for (var depth = 0; current is not null && depth < MaxDepth; depth++, current = current.InnerException)
         {
             if (current is DbException db
-                    ? db.IsTransient || HasTransportCause(db.InnerException) || IsPassingSqlServerError(db)
+                    ? db.IsTransient || db.SqlState == ReadOnlyTransaction || HasTransportCause(db.InnerException) || IsPassingSqlServerError(db)
                     : current is InvalidOperationException { Source: SqlClientAssembly })
             {
                 return true;
@@ -77,7 +80,7 @@ internal static class StorageOutage
                 // Short of memory, locks or workers; a deadlock or a lock timeout.
                 701 or 1204 or 1205 or 1222 or 8645 or 8651 or 10928 or 10929
                 // The server or the database is starting, stopping or moving to another replica.
-                or 596 or 921 or 922 or 976 or 983 or 4221 or 6005 or 18401
+                or 596 or 921 or 922 or 976 or 983 or 3906 or 4060 or 4221 or 6005 or 18401
                 // Azure SQL: reconfiguration, throttling.
                 or 40143 or 40197 or 40501 or 40540 or 40613 or 49918 or 49919 or 49920;
 }

@@ -74,7 +74,7 @@ public interface IFlowRunControlStore
     /// <param name="cancellationToken">Cancels the read.</param>
     /// <returns>The runs, in any order; <see langword="null"/> when the store has no such query.</returns>
     /// <remarks>
-    /// Called by every host each <c>FlowSchedulerOptions.TimeoutEnforcementInterval</c>. With the default implementation, which returns <see langword="null"/>, the engine reads
+    /// Called by every host each <c>FlowSchedulerOptions.TimeoutEnforcementInterval</c>, if the same instance is registered as the <see cref="IFlowRunStore"/>. Otherwise, and with the default implementation, which returns <see langword="null"/>, the engine reads
     /// every active run with its trigger payload (<see cref="IFlowRunStore.GetActiveRunsAsync"/>), and then the control record of each.
     /// </remarks>
     Task<IReadOnlyList<DueRun>?> GetRunsDueToEndAsync(DateTimeOffset now, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<DueRun>?>(null);

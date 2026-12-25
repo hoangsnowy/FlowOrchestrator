@@ -112,6 +112,7 @@ public sealed class StorageOutageTests
     [InlineData("40613", true)]
     [InlineData("1205", true)]
     [InlineData("921", true)]
+    [InlineData("3906", true)]
     [InlineData("2627", false)]
     [InlineData("8152", false)]
     [InlineData("not a number", false)]

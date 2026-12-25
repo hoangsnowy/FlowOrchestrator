@@ -68,7 +68,7 @@ public static class LogEvents
     /// <summary>A <c>When</c>-clause expression failed to evaluate.</summary>
     public static readonly EventId WhenEvaluationFailed = new(2005, nameof(WhenEvaluationFailed));
 
-    /// <summary>The storage failed before the handler of a step ran. The step has done nothing, and is sent again.</summary>
+    /// <summary>The storage failed before the handler of a step ran, or while its answer was "not yet". The step is sent again.</summary>
     public static readonly EventId StepStartTrackingFailed = new(2006, nameof(StepStartTrackingFailed));
 
     /// <summary>A step completion could not be tracked. Engine continues; log is informational.</summary>
