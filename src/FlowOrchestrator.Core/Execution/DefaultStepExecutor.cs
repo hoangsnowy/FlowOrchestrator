@@ -102,7 +102,7 @@ internal sealed class DefaultStepExecutor : IStepExecutor, IStepHandlerLookup
                     step.Inputs = inputs;
                     return ResolveInputsAsync(context, flow, step, metadata);
                 },
-                () => _outputsRepository.GetStepOutputAsync(context.RunId, step.Key),
+                () => _outputsRepository.GetStepOutputAsync(context.RunId, StorageRetry.ProbeKey),
                 Pause).ConfigureAwait(false);
             if (away is not null)
             {

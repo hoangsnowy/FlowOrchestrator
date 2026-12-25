@@ -270,7 +270,8 @@ internal sealed partial class FlowOrchestratorEngine
             {
                 // As when the start could not be recorded, a moment ago: the runtime delivers the message again, or else the sweep of unsent dispatches sends the step.
                 EngineLog.StepStartTrackingFailed(_logger, ex.Cause);
-                await PutBackAsync(ctx.RunId, step.Key, lease, staysRunning: isRetry && !isRecheck && (message.IsRetry || message.IsRecheck)).ConfigureAwait(false);
+                var isSignalWait = string.Equals(step.Type, WaitForSignalHandler.StepTypeName, StringComparison.OrdinalIgnoreCase);
+                await PutBackAsync(ctx.RunId, step.Key, lease, staysRunning: isRetry && !isRecheck && (message.IsRetry || message.IsRecheck || !isSignalWait)).ConfigureAwait(false);
                 ExceptionDispatchInfo.Throw(ex.Cause);
                 throw;
             }
@@ -1077,7 +1078,7 @@ internal sealed partial class FlowOrchestratorEngine
             EngineLog.StepCompletionTrackingFailed(_logger, ex);
         }
 
-        var away = await StorageRetry.RepeatAsync(SaveAsync, () => _outputsRepository.GetStepOutputAsync(ctx.RunId, step.Key), Pause).ConfigureAwait(false);
+        var away = await StorageRetry.RepeatAsync(SaveAsync, () => _outputsRepository.GetStepOutputAsync(ctx.RunId, StorageRetry.ProbeKey), Pause).ConfigureAwait(false);
         if (away is null)
         {
             return true;
@@ -1111,7 +1112,8 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="lease">The lease of this attempt; <see langword="null"/> without leases.</param>
     /// <param name="staysRunning">
     /// Whether the step has to stay <c>Running</c>, because its message finishes what a failed attempt left undone and could not tell so any more: that of an operator's retry, which the sweep sends
-    /// anew, or an old check that came in its place. For any other step a lease that is not its first says the same.
+    /// anew, an old check that came in its place, or one for a step whose worker has died. For the last of these a step that waits for a signal needs no such mark, as its lease says the same at each
+    /// message, and it would lose its wait.
     /// </param>
     /// <remarks>
     /// The step waits from now on, like one that polls. Left <c>Running</c> without a worker, it would look like a step that an operator has retried and nobody has sent, and the sweep would have it treated

@@ -13,7 +13,9 @@ it after a crash, and signals for it were answered with "not found". Now the eng
 
 - **The dashboard and the webhook endpoint answer `503` with `Retry-After` then,** where they used to answer with the id of the missing run. Whoever calls them has to send the request again. (A failure that would
   come again, such as a missing table, is a `500`.)
-- The idempotency key of a trigger that fails is free again at once, also when the answer to its reservation was lost. The repeated request was answered with the id of a run that never started before, for up to 30 seconds.
+- **A repeated request is only answered as a duplicate once the first one has started its run.** Up to 2.2 it could get the id of a run that never started, because the first trigger had failed and could not free the idempotency key: the caller then
+  took the request as done, and it was lost. Now the first run is replaced at once when it was closed, and otherwise waited for up to two seconds. If it has still not begun, the repeated request fails and has to be sent
+  once more; after `IdempotencyReservationTimeout` (30 seconds) it gets a new run.
 - Hangfire and Service Bus deliver a scheduled trigger again by themselves. The in-memory runtime does not: that tick is lost, and the next one comes on time.
 - A run id that belongs to a run of another flow fails the trigger as well, on SQL Server and PostgreSQL.
 

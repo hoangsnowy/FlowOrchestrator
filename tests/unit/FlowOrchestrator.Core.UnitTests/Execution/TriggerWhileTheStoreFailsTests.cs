@@ -184,6 +184,55 @@ public sealed class TriggerWhileTheStoreFailsTests
         Assert.NotNull(await sim.Store.GetRunAsync(again.RunId!.Value));
     }
 
+    [Theory]
+    [InlineData("Failed")]
+    [InlineData("Cancelled")]
+    public async Task ARequestWhoseFirstRunWasClosedBeforeItBegan_GetsANewRunAtOnce(string closedAs)
+    {
+        // Arrange - the first trigger failed and closed its run, but could not free the key any more
+        var sim = await StartAsync();
+        var closed = Guid.NewGuid();
+        await sim.Store.StartRunAsync(FlowId, "Flow", closed, "manual", null, null);
+        await sim.Store.TryRegisterIdempotencyKeyAsync(FlowId, "manual", Key, closed);
+        await sim.Store.CompleteRunAsync(closed, closedAs);
+
+        // Act
+        var again = await sim.TriggerDirectlyAsync(0, Guid.NewGuid(), Key);
+        sim.Drain(workers: 1);
+        var third = await sim.TriggerDirectlyAsync(0, Guid.NewGuid(), Key);
+
+        // Assert
+        Assert.False(again.Duplicate);
+        Assert.Equal("Succeeded", sim.RunStatus(again.RunId!.Value));
+        Assert.Equal((again.RunId, true), (third.RunId, third.Duplicate));
+        Assert.Single(sim.Executions);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ARequestWhoseFirstRunHasNotBegun_IsNoDuplicateYet(bool isRecorded)
+    {
+        // Arrange - the first trigger is at work, or its process has died: nobody can tell
+        var sim = await StartAsync();
+        var first = Guid.NewGuid();
+        await sim.Store.TryRegisterIdempotencyKeyAsync(FlowId, "manual", Key, first);
+        if (isRecorded)
+        {
+            await sim.Store.StartRunAsync(FlowId, "Flow", first, "manual", null, null);
+        }
+
+        // Act
+        var early = await Assert.ThrowsAsync<InvalidOperationException>(() => sim.TriggerDirectlyAsync(0, Guid.NewGuid(), Key));
+        await sim.Store.TryRecordDispatchAsync(first, "a");
+        var late = await sim.TriggerDirectlyAsync(0, Guid.NewGuid(), Key);
+
+        // Assert
+        Assert.Contains(first.ToString(), early.Message, StringComparison.Ordinal);
+        Assert.Equal((first, true), (late.RunId, late.Duplicate));
+        Assert.Empty(sim.Executions);
+    }
+
     [Fact]
     public async Task AStoreThatFailsAltogether_ReportsWhatTheWriteSaid()
     {

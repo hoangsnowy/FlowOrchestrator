@@ -8,7 +8,11 @@ namespace FlowOrchestrator.Core.Execution.Internal;
 /// </summary>
 internal static class StorageRetry
 {
-    private static readonly TimeSpan[] Pauses = [TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(400), TimeSpan.FromMilliseconds(1500)];
+    /// <summary>The key of a step output that never exists: reading it says whether the storage is there, however large the outputs are.</summary>
+    public const string ProbeKey = "__probe";
+
+    /// <summary>How long to wait before each new try, two seconds in all.</summary>
+    public static readonly TimeSpan[] Pauses = [TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(400), TimeSpan.FromMilliseconds(1500)];
 
     /// <summary>Makes the call again, up to three times, and a last time when the storage turns out to be there after that.</summary>
     /// <param name="call">The call that has just failed for the moment.</param>

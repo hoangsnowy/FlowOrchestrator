@@ -152,8 +152,12 @@ internal sealed class StoreOutageScenario : IScenario
         var signalled = (await runStore.GetRunsPageAsync(signalFlow.Id, null, 0, 10_000, null).ConfigureAwait(false)).Runs;
         var asleep = signalled.Count(r => r.Status == "Running");
         var runs = (await runStore.GetRunsPageAsync(flow.Id, null, 0, 10_000, null).ConfigureAwait(false)).Runs;
+
+        // Nothing in the flow can fail, so the run that a caller was told of has to end well: also when the caller sent the request again, and heard that it is a duplicate.
+        var endedWell = runs.Where(r => r.Status == "Succeeded").Select(r => r.Id).ToHashSet();
         var known = runs.Select(r => r.Id).ToHashSet();
         var ghosts = flapping.OfType<Guid>().Count(id => !known.Contains(id));
+        var lost = flapping.OfType<Guid>().Count(id => known.Contains(id) && !endedWell.Contains(id));
         var cronRuns = (await runStore.GetRunsPageAsync(cronFlow.Id, null, 0, 1_000, null).ConfigureAwait(false)).Runs;
         var statuses = runs.GroupBy(r => r.Status).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
         var stuck = new List<string>();
@@ -188,6 +192,7 @@ internal sealed class StoreOutageScenario : IScenario
         result.Metrics["runsClosedWithTheirTrigger"] = closed;
         result.Metrics["connectionCuts"] = cuts;
         result.Metrics["runsWithoutARecord"] = ghosts;
+        result.Metrics["runsThatDidNotEndWell"] = lost;
         result.Metrics["signalRunStatuses"] = signalled.GroupBy(r => r.Status).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
         result.Metrics["cronMinuteDuringOutage"] = outageMinute;
         result.Metrics["settledAfterSeconds"] = settledAfter.TotalSeconds;
@@ -225,7 +230,7 @@ internal sealed class StoreOutageScenario : IScenario
         result.Check("no run left Running", running == 0, Inv($"{running} of {runs.Count + signalled.Count} without progress for {Quiet.TotalSeconds:0} s"));
         result.Check("every signal is answered, and wakes its run", unanswered == 0 && asleep == 0 && signals.Count == Outages * signalsPerOutage, Inv($"{unanswered} unanswered, {asleep} runs asleep, {signals.Count} of {Outages * signalsPerOutage} sent"));
         result.Check("no step failed because the database did", failed.Count == 0, Inv($"{failed.Count} runs failed"));
-        result.Check("every trigger that was answered has its run", ghosts == 0 && flapping.Count > 0, Inv($"{ghosts} of {flapping.Count} runs do not exist"));
+        result.Check("every trigger that was answered has done its work", ghosts + lost == 0 && flapping.Count > 0, Inv($"of {flapping.Count} runs, {ghosts} do not exist and {lost} did nothing or failed"));
         result.Check("every triggered run exists", runs.Count >= triggered, Inv($"{runs.Count} of {triggered}"));
         result.Check("no cron run left Running", cronStuck == 0, Inv($"{cronStuck} of {cronRuns.Count}"));
         result.Check("the cron schedule fires for the minute of the outage and goes on afterwards", missedMinutes.Count == 0, Inv($"no run at {string.Join(", ", missedMinutes.Select(m => m.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture)))}"));

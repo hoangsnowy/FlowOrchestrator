@@ -71,21 +71,16 @@ internal sealed partial class FlowOrchestratorEngine
                     throw;
                 }
 
-                if (duplicateOf is { } existingRunId)
+                if (duplicateOf is { } reservedFor)
                 {
-                    // A schedule has no caller that would send the request again. Its runtime takes "duplicate" as done and drops
-                    // the tick, so the answer must not be given for a run that may never start: the reservation of an attempt
-                    // that failed half way is taken over only once it is old enough. The failure brings the tick back later.
-                    if (triggerContext.Trigger.Type == ScheduleTriggerType && !await HasStartedWorkAsync(existingRunId).ConfigureAwait(false))
+                    if (await FindStartedRunAsync(triggerContext, idempotencyKey, reservedFor).ConfigureAwait(false) is { } existingRunId)
                     {
-                        throw new InvalidOperationException(
-                            $"The run of this schedule tick is reserved as {existingRunId}, which has not started a step yet. The tick has to be delivered again: "
-                            + "by then the run has started, or its reservation has expired and a new run takes its place.");
+                        triggerContext.RunId = existingRunId;
+                        activity?.SetTag("duplicate", true);
+                        return new FlowTriggerResult(existingRunId, Duplicate: true);
                     }
 
-                    triggerContext.RunId = existingRunId;
-                    activity?.SetTag("duplicate", true);
-                    return new FlowTriggerResult(existingRunId, Duplicate: true);
+                    registered = true;
                 }
 
                 registeredIdempotencyKey = registered;
@@ -210,6 +205,58 @@ internal sealed partial class FlowOrchestratorEngine
         finally
         {
             _contextAccessor.CurrentContext = null;
+        }
+    }
+
+    /// <summary>
+    /// Finds the run that a trigger is a duplicate of, once that run has begun. Whoever hears "duplicate" takes the request as done, a caller as well as the runtime of a schedule, so that
+    /// answer must not be given for a run that may never start: that of a trigger which has failed, and could not free its key.
+    /// </summary>
+    /// <param name="triggerContext">The trigger.</param>
+    /// <param name="idempotencyKey">Its key.</param>
+    /// <param name="runId">The run that the key is reserved for.</param>
+    /// <returns>The run; <see langword="null"/> when it was closed before it had begun, and the key is that of this trigger now.</returns>
+    /// <remarks>
+    /// One point read for a duplicate of a run that is over or has been running for a while. For a young one that has no step yet, as when the same request comes twice at once, it
+    /// waits up to two seconds. A reservation without a live trigger is taken over once it is old enough, before this is asked.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">The run has still not begun. The request has to be sent again: by then it has, or its reservation has expired.</exception>
+    private async Task<Guid?> FindStartedRunAsync(ITriggerContext triggerContext, string idempotencyKey, Guid runId)
+    {
+        for (var look = 0; ; look++)
+        {
+            var run = await _runStore.GetRunAsync(runId).ConfigureAwait(false);
+            var isActive = run?.Status == nameof(StepStatus.Running);
+            if (run?.Status == nameof(StepStatus.Succeeded)
+                || (isActive && DateTimeOffset.UtcNow - run!.StartedAt > 2 * _runControlOptions.IdempotencyReservationTimeout)
+                || await HasStartedWorkAsync(runId).ConfigureAwait(false))
+            {
+                return runId;
+            }
+
+            if (run is not null && !isActive)
+            {
+                // Closed, and without a step: nobody will start it any more. No need to wait until the reservation has expired; the store checks once more that there is no step.
+                var owner = await _runControlStore
+                    .TryTakeOverStaleIdempotencyKeyAsync(triggerContext.Flow.Id, triggerContext.Trigger.Key, idempotencyKey, runId, triggerContext.RunId, TimeSpan.Zero)
+                    .ConfigureAwait(false);
+                if (owner == triggerContext.RunId)
+                {
+                    EngineLog.IdempotencyReservationTakenOver(_logger, triggerContext.Flow.Id, triggerContext.Trigger.Key, runId, triggerContext.RunId);
+                    return null;
+                }
+
+                runId = owner ?? runId;
+            }
+
+            if (look == StorageRetry.Pauses.Length)
+            {
+                throw new InvalidOperationException(
+                    $"This request is reserved for run {runId}, which has not started a step yet. It has to be sent again: "
+                    + "by then the run has started, or its reservation has expired and a new run takes its place.");
+            }
+
+            await Pause(StorageRetry.Pauses[look]).ConfigureAwait(false);
         }
     }
 
@@ -486,13 +533,25 @@ internal sealed partial class FlowOrchestratorEngine
                 throw new InvalidOperationException($"Run {run.Id} exists already, and belongs to another flow. Nothing was started.");
             }
 
-            if (run is not null && run.Status != nameof(StepStatus.Running) && !await HasStartedWorkAsync(run.Id).ConfigureAwait(false))
+            if (run is null)
             {
-                // A runtime delivers a trigger with a fixed id again, whose run was closed when it failed the first time. Nobody would look after the steps of a closed run.
-                throw new InvalidOperationException($"Run {run.Id} was closed as {run.Status} before it had begun. Nothing was started.");
+                return false;
             }
 
-            return run is not null;
+            await ThrowIfClosedBeforeItBeganAsync(run).ConfigureAwait(false);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Refuses a trigger with a fixed id that a runtime delivers again, and whose run was closed when it failed the first time: nobody would look after the steps of a closed run.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The run was closed before it had begun.</exception>
+    private async Task ThrowIfClosedBeforeItBeganAsync(FlowRunRecord? run)
+    {
+        if (run is not null && run.Status != nameof(StepStatus.Running) && !await HasStartedWorkAsync(run.Id).ConfigureAwait(false))
+        {
+            throw new InvalidOperationException($"Run {run.Id} was closed as {run.Status} before it had begun. Nothing was started.");
         }
     }
 
@@ -534,6 +593,11 @@ internal sealed partial class FlowOrchestratorEngine
                 await CloseRunThatMayHaveStartedAsync(run.RunId, run.FlowId, run.ManifestHash).ConfigureAwait(false);
                 throw;
             }
+        }
+
+        if (result == PinnedRunStartResult.AlreadyStarted)
+        {
+            await ThrowIfClosedBeforeItBeganAsync(await _runStore.GetRunAsync(run.RunId).ConfigureAwait(false)).ConfigureAwait(false);
         }
 
         if (result == PinnedRunStartResult.RunIdInUse)

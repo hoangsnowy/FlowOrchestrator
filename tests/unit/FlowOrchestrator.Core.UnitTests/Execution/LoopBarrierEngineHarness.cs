@@ -36,6 +36,7 @@ internal sealed class LoopBarrierEngineHarness
     private readonly IFlowDefinition _flow;
     private readonly List<IStepInstance> _pending = [];
     private readonly List<string> _enqueued = [];
+    private readonly TaskCompletionSource _firstDispatch = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Exception? _nextDispatchFault;
 
     private (string StepKey, Exception Fault)? _keyedDispatchFault;
@@ -104,6 +105,8 @@ internal sealed class LoopBarrierEngineHarness
                 _enqueued.Add(step.Key);
                 _pending.Add(step);
             }
+
+            _firstDispatch.TrySetResult();
             return new ValueTask<string?>("job-" + step.Key);
         }
 
@@ -140,8 +143,14 @@ internal sealed class LoopBarrierEngineHarness
             new FlowObservabilityOptions { EnableOpenTelemetry = false },
             Telemetry,
             Substitute.For<ILogger<FlowOrchestratorEngine>>(),
-            eventNotifier ?? NoopFlowEventNotifier.Instance);
+            eventNotifier ?? NoopFlowEventNotifier.Instance) { Pause = length => Pause(length) };
     }
+
+    /// <summary>What the engine does between two tries of a call or two looks at a run; it does not wait unless a test says so.</summary>
+    public Func<TimeSpan, Task> Pause { get; set; } = static _ => Task.CompletedTask;
+
+    /// <summary>Ends with the first step that is handed to the dispatcher.</summary>
+    public Task FirstDispatch => _firstDispatch.Task;
 
     /// <summary>Engine under test.</summary>
     public FlowOrchestratorEngine Engine { get; }
