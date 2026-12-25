@@ -355,40 +355,7 @@ internal sealed partial class FlowOrchestratorEngine
             return;
         }
 
-        var (runId, status) = completion;
-
-        if (_observabilityOptions.EnableOpenTelemetry)
-        {
-            _telemetry.RunCompletedCounter.Add(
-                1,
-                new KeyValuePair<string, object?>("status", status));
-        }
-
-        await PublishEventSafelyAsync(new RunCompletedEvent
-        {
-            RunId = runId,
-            Status = status
-        }, default).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Publishes <paramref name="evt"/> through <see cref="IFlowEventNotifier"/>, swallowing every
-    /// exception (including <see cref="OperationCanceledException"/>). Telemetry must NEVER abort
-    /// a flow — a misbehaving notifier (slow channel, disposed broadcaster, transient backplane
-    /// error, internally-cancelled task) is logged and ignored. The CodeQL <c>when</c> filter on
-    /// the catch is deliberately a tautology so the CWE-396 / cs/catch-of-all-exceptions analyzer
-    /// stays quiet without weakening the documented isolation contract.
-    /// </summary>
-    private async ValueTask PublishEventSafelyAsync(FlowLifecycleEvent evt, CancellationToken ct)
-    {
-        try
-        {
-            await _eventNotifier.PublishAsync(evt, ct).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not null)
-        {
-            EngineLog.EventNotifierFailed(_logger, ex, evt.Type);
-        }
+        await _announcer.RunCompletedAsync(completion.RunId, completion.Status).ConfigureAwait(false);
     }
 
     private async Task<string?> ResolveTerminationStatusAsync(Guid runId)

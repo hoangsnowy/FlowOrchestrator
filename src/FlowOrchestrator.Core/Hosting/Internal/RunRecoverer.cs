@@ -1,6 +1,7 @@
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Execution;
 using FlowOrchestrator.Core.Execution.Internal;
+using FlowOrchestrator.Core.Notifications;
 using FlowOrchestrator.Core.Observability;
 using FlowOrchestrator.Core.Storage;
 using Microsoft.Extensions.Logging;
@@ -32,6 +33,7 @@ internal sealed class RunRecoverer
     private readonly IStepDispatcher _dispatcher;
     private readonly IOutputsRepository _outputsRepository;
     private readonly WhenSkipGate _whenGate;
+    private readonly LifecycleAnnouncer _announcer;
     private readonly ILogger _logger;
     private readonly TimeSpan? _orphanedClaimTimeout;
     private readonly IFlowManifestPinStore? _pinStore;
@@ -46,6 +48,7 @@ internal sealed class RunRecoverer
     /// <param name="dispatcher">Runtime adapter recovered steps are handed to.</param>
     /// <param name="outputsRepository">Outputs repository (trigger data, loop iteration counts).</param>
     /// <param name="whenGate">Gate that applies a ready step's <c>When</c> clauses before it is dispatched.</param>
+    /// <param name="announcer">Told of the runs and loops that recovery ends.</param>
     /// <param name="logger">Logger of the host service.</param>
     /// <param name="orphanedClaimTimeout">
     /// Age past which a claim with no step status row is released before the run is evaluated;
@@ -59,6 +62,7 @@ internal sealed class RunRecoverer
         IStepDispatcher dispatcher,
         IOutputsRepository outputsRepository,
         WhenSkipGate whenGate,
+        LifecycleAnnouncer announcer,
         ILogger logger,
         TimeSpan? orphanedClaimTimeout = null,
         IFlowManifestPinStore? pinStore = null)
@@ -69,6 +73,7 @@ internal sealed class RunRecoverer
         _dispatcher = dispatcher;
         _outputsRepository = outputsRepository;
         _whenGate = whenGate;
+        _announcer = announcer;
         _logger = logger;
         _orphanedClaimTimeout = orphanedClaimTimeout is { } timeout && timeout > TimeSpan.Zero ? timeout : null;
         _pinStore = pinStore;
@@ -137,6 +142,11 @@ internal sealed class RunRecoverer
             {
                 wroteSinceDispatch = true;
                 HostingLog.RecoverySettledLoops(_logger, settledLoops.Count, run.Id, string.Join(", ", settledLoops));
+                foreach (var loopKey in settledLoops)
+                {
+                    await _announcer.LoopCompletedAsync(run.Id, loopKey, StepStatus.Succeeded).ConfigureAwait(false);
+                }
+
                 statuses = await _runtimeStore.GetStepStatusesAsync(run.Id).ConfigureAwait(false);
             }
 
@@ -312,6 +322,7 @@ internal sealed class RunRecoverer
             if (await _runStore.TryCompleteRunAsync(completion).ConfigureAwait(false))
             {
                 HostingLog.RecoveryClosedZombieRun(_logger, run.Id, terminalStatus);
+                await _announcer.RunCompletedAsync(run.Id, terminalStatus).ConfigureAwait(false);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -484,6 +495,7 @@ internal sealed class RunRecoverer
         if (won)
         {
             EngineLog.RemovedLoopSkipped(_logger, loopKey, runId);
+            await _announcer.LoopCompletedAsync(runId, loopKey, StepStatus.Skipped).ConfigureAwait(false);
         }
 
         return won;

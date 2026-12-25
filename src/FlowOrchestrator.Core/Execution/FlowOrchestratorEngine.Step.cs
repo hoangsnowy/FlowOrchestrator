@@ -368,7 +368,7 @@ internal sealed partial class FlowOrchestratorEngine
             // Pending / Running are non-terminal — only publish step.completed for terminal statuses.
             if (result.Status is not (StepStatus.Pending or StepStatus.Running))
             {
-                await PublishEventSafelyAsync(new StepCompletedEvent
+                await _announcer.PublishAsync(new StepCompletedEvent
                 {
                     RunId = ctx.RunId,
                     StepKey = step.Key,
@@ -714,7 +714,7 @@ internal sealed partial class FlowOrchestratorEngine
                 new KeyValuePair<string, object?>("step_key", MetricStepKey.For(stepKey)));
         }
 
-        await PublishEventSafelyAsync(new StepRetriedEvent
+        await _announcer.PublishAsync(new StepRetriedEvent
         {
             RunId = runId,
             StepKey = stepKey

@@ -1,8 +1,14 @@
+using System.Diagnostics.Metrics;
 using System.Net;
 using System.Text.Json;
 using FlowOrchestrator.Core.Abstractions;
+using FlowOrchestrator.Core.Configuration;
 using FlowOrchestrator.Core.Execution;
+using FlowOrchestrator.Core.Notifications;
+using FlowOrchestrator.Core.Observability;
 using FlowOrchestrator.Core.Storage;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace FlowOrchestrator.Dashboard.Tests;
 
@@ -381,6 +387,50 @@ public sealed class RunEndpointTests : IDisposable
         // Assert
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         await _server.RunControlStore.Received(1).RequestCancelAsync(runId, Arg.Any<string?>());
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task POST_runs_cancel_announces_the_run_when_it_completes_it(bool completes, bool listens)
+    {
+        // Arrange — nobody works on the run, so the endpoint completes it itself, unless a step has started since. The listener may fail as well.
+        var runId = Guid.NewGuid();
+        var events = new List<FlowLifecycleEvent>();
+        var listener = Substitute.For<IFlowEventNotifier>();
+        listener.PublishAsync(Arg.Do<FlowLifecycleEvent>(events.Add), Arg.Any<CancellationToken>())
+            .Returns(_ => listens ? ValueTask.CompletedTask : ValueTask.FromException(new InvalidOperationException("bus is down")));
+        using var telemetry = new FlowOrchestratorTelemetry();
+        var counted = new List<string?>();
+        using var meters = new MeterListener();
+        meters.InstrumentPublished = (instrument, l) =>
+        {
+            if (ReferenceEquals(instrument, telemetry.RunCompletedCounter))
+            {
+                l.EnableMeasurementEvents(instrument);
+            }
+        };
+        meters.SetMeasurementEventCallback<long>((_, _, tags, _) => counted.Add(tags[0].Value as string));
+        meters.Start();
+        using var server = DashboardTestServer.WithServices(services =>
+        {
+            services.AddFlowDashboard();
+            services.Replace(ServiceDescriptor.Singleton(listener));
+            services.AddSingleton(telemetry);
+            services.AddSingleton(new FlowObservabilityOptions());
+        });
+        server.FlowRunStore.GetRunDetailAsync(runId).Returns(new FlowRunRecord { Id = runId, FlowId = Guid.NewGuid(), Status = "Running" });
+        server.FlowRunStore.TryCompleteRunAsync(Arg.Is<RunCompletion>(c => c!.RunId == runId && c.Status == "Cancelled")).Returns(completes);
+        server.RuntimeStore.GetStepStatusesAsync(runId).Returns(new Dictionary<string, StepStatus>());
+
+        // Act
+        var response = await server.CreateClient().PostAsync($"/flows/api/runs/{runId}/cancel", null);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(completes ? [(runId, "Cancelled")] : [], events.OfType<RunCompletedEvent>().Select(e => (e.RunId, e.Status)));
+        Assert.Equal(completes ? ["Cancelled"] : Array.Empty<string>(), counted);
     }
 
     [Fact]

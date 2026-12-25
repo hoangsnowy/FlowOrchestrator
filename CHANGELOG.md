@@ -73,6 +73,11 @@ start of the step failed in the database. Each dispatch has a token of its own n
 - **If you wrote your own store,** it goes on working as before. To get the fix, override the overloads of `TryRecordDispatchAsync`, `AnnotateDispatchAsync` and `ReleaseDispatchAsync`
   that take a token, keep `StepRetry.DispatchToken`, and return the token of each row you lease in `UnsentDispatch.DispatchToken`. All or none of them. **If you wrap a built-in store,** forward them.
 
+### Fixed — the end of some runs was not announced
+
+`run.completed` and the counter `flow_runs_completed` were missing for runs that startup recovery completes, and for those that *Cancel* on the dashboard ends at once because nobody works on them. A custom
+`IFlowEventNotifier` that waits for the end of a run never heard of it. `step.completed` was missing for a loop that startup recovery ends. This affected 2.1.0 and before.
+
 ### Fixed — a loop could stay Running after the retry of a step that polls
 
 A step that polls failed inside a `ForEach`, and the database failed as well before everything that follows from the failure had been sent. When an operator then retried the step, and the

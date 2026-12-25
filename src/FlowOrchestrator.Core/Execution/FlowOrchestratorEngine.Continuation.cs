@@ -1163,12 +1163,7 @@ internal sealed partial class FlowOrchestratorEngine
 
         if (won)
         {
-            await PublishEventSafelyAsync(new StepCompletedEvent
-            {
-                RunId = runId,
-                StepKey = loopKey,
-                Status = StepStatus.Succeeded.ToString()
-            }, CancellationToken.None).ConfigureAwait(false);
+            await _announcer.LoopCompletedAsync(runId, loopKey, StepStatus.Succeeded).ConfigureAwait(false);
         }
 
         return true;
@@ -1205,12 +1200,7 @@ internal sealed partial class FlowOrchestratorEngine
         if (won)
         {
             EngineLog.RemovedLoopSkipped(_logger, loopKey, runId);
-            await PublishEventSafelyAsync(new StepCompletedEvent
-            {
-                RunId = runId,
-                StepKey = loopKey,
-                Status = StepStatus.Skipped.ToString()
-            }, CancellationToken.None).ConfigureAwait(false);
+            await _announcer.LoopCompletedAsync(runId, loopKey, StepStatus.Skipped).ConfigureAwait(false);
         }
 
         return won;
