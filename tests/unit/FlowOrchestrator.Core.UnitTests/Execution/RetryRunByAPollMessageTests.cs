@@ -1,4 +1,5 @@
 using FlowOrchestrator.Core.Abstractions;
+using FlowOrchestrator.Core.Execution;
 using FlowOrchestrator.Core.Storage;
 using static FlowOrchestrator.Core.Tests.Execution.ManifestDeployHarness;
 
@@ -59,5 +60,61 @@ public sealed class RetryRunByAPollMessageTests
         Assert.Contains("each.0.e", queued);
         Assert.Single(sim.Executions, x => x.Key == "each.0.e");
         Assert.Equal("Succeeded", sim.RunStatus(runId));
+    }
+
+    [Fact]
+    public async Task ACheckThatFindsItsStepRunning_DoesNotStartTheWaitForASignalAnew()
+    {
+        // Arrange - a waits, but the worker could not write that down
+        var wait = Work();
+        wait.Type = WaitForSignalHandler.StepTypeName;
+        var (sim, runId) = await StartWaitThatIsNotWrittenDownAsync(new StepCollection { ["a"] = wait });
+        var before = sim.Statuses(runId)["a"];
+        sim.SignalClock.Now += TimeSpan.FromSeconds(10);
+
+        // Act
+        sim.RunAlone(0, "a");
+
+        // Assert
+        Assert.Equal(StepStatus.Running, before);
+        Assert.Equal((StepStatus.Failed, "Failed"), (sim.Statuses(runId)["a"], sim.RunStatus(runId)));
+        Assert.Empty(sim.QueuedKeys);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACheckThatFindsItsStepRunning_GivesTheRunNoMoreTime(bool isDeclaredTimedOut)
+    {
+        // Arrange - the same with a poll, in a run whose time is up; b may have been skipped for that already
+        var (sim, runId) = await StartWaitThatIsNotWrittenDownAsync(new StepCollection { ["a"] = Work(), ["b"] = Work(), ["c"] = Work("a") });
+        await sim.Store.ExtendDeadlineAsync(runId, DateTimeOffset.UtcNow.AddMinutes(-5));
+        if (isDeclaredTimedOut)
+        {
+            sim.RunAlone(0, "b");
+        }
+
+        // Act
+        sim.RunAlone(0, "a");
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.Equal("TimedOut", sim.RunStatus(runId));
+        Assert.Equal(["a"], sim.Executions.Select(x => x.Key));
+    }
+
+    /// <summary>Starts a run whose step a waits after its first execution, which could not be recorded.</summary>
+    private static async Task<(InterleavingSim Sim, Guid RunId)> StartWaitThatIsNotWrittenDownAsync(StepCollection steps)
+    {
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false, faultRate: 1e-9)
+        {
+            Outcome = static (key, attempt) => key == "a" && attempt == 1 ? StepStatus.Pending : StepStatus.Succeeded
+        };
+        await sim.StartReplicaAsync(0, Flow(FlowId, "1", steps), recover: false);
+        var runId = sim.Trigger(0);
+        sim.ShouldFail = static (call, after) => call == nameof(IFlowRunRuntimeStore.TryRecordLeasedStepCompleteAsync) && !after;
+        sim.RunAlone(0, "a");
+        sim.ShouldFail = null;
+        return (sim, runId);
     }
 }

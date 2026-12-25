@@ -76,8 +76,20 @@ start of the step failed in the database. Each dispatch has a token of its own n
 ### Fixed — a loop could stay Running after the retry of a step that polls
 
 A step that polls failed inside a `ForEach`, and the database failed as well before everything that follows from the failure had been sent. When an operator then retried the step, and the
-message of its last check arrived before that of the retry, the steps that had not been sent never were. This affected 2.1.0 on every runtime and store, and was found by simulation, once in about 90,000 runs. Each
-scheduled check of a step that waits reads one row more now.
+message of its last check arrived before that of the retry, the steps that had not been sent never were. This affected 2.1.0 on every runtime and store, and was found by simulation, once in about 90,000 runs.
+
+### Fixed — a step that polls inside a ForEach could be checked twice as often
+
+Before a step that waits was scheduled again, its entry in the dispatch ledger was deleted and written anew. A loop that was still starting its iterations could look for the entry in between, find
+none, and send the step as well. From then on two messages checked it in turn until it ended. No call had to fail for that. The entry is replaced in one write now. This affected 2.0 and 2.1 on every
+runtime and store, and was found by simulation. A scheduled check now reads one row more than in 2.1 and writes once less.
+
+- **If you wrote your own store,** override `IFlowRunStore.RenewDispatchAsync` with one atomic write; the default implementation has the gap. **If you wrap a built-in store,** forward it.
+
+### Fixed — a host that starts could complete a run that was still at work
+
+A host that starts completes runs that nobody goes on with. It took a run for one of those when all its steps were over except one that no longer had a reason to run, because an operator's
+retry had succeeded, but that another worker had already taken from the queue. That step then ran in a completed run, and the steps after it did not. This affected 2.1 and before on every runtime and store, and was found by simulation.
 
 ### Fixed — the in-memory runtime on a database lost steps when the database was away or the process died
 

@@ -155,6 +155,7 @@ FlowOrchestrator.Core.Storage.IFlowManifestPinStore.TryUnpinRunAsync(System.Guid
 FlowOrchestrator.Core.Storage.IFlowManifestPinStore.WakeParksAsync(System.Guid runId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 FlowOrchestrator.Core.Storage.IFlowRunStore.AnnotateDispatchAsync(System.Guid runId, string! stepKey, System.Guid token, string! jobId, System.Threading.CancellationToken ct) -> System.Threading.Tasks.Task!
 FlowOrchestrator.Core.Storage.IFlowRunStore.ReleaseDispatchAsync(System.Guid runId, string! stepKey, System.Guid token, System.Threading.CancellationToken ct) -> System.Threading.Tasks.Task!
+FlowOrchestrator.Core.Storage.IFlowRunStore.RenewDispatchAsync(System.Guid runId, string! stepKey, System.Guid token, System.Threading.CancellationToken ct) -> System.Threading.Tasks.Task<bool>!
 FlowOrchestrator.Core.Storage.IFlowRunStore.TryRecordDispatchAsync(System.Guid runId, string! stepKey, System.Guid token, System.Threading.CancellationToken ct) -> System.Threading.Tasks.Task<bool>!
 FlowOrchestrator.Core.Storage.IFlowRunStore.TryRecordLeasedStepStartAsync(FlowOrchestrator.Core.Storage.StepLease! lease, string! stepType, string? inputJson, string? jobId, string? serverId) -> System.Threading.Tasks.Task<bool>!
 FlowOrchestrator.Core.Storage.ParkSchedule

@@ -902,6 +902,33 @@ internal sealed partial class SqlFlowRunStore :
         }
     }
 
+    /// <inheritdoc/>
+    /// <remarks>
+    /// One round trip. The row is there as a rule, and only the first statement writes. Its locks keep a concurrent <see cref="TryRecordDispatchAsync(Guid, string, CancellationToken)"/>
+    /// waiting until the transaction is over, also when there is no row yet.
+    /// </remarks>
+    public Task<bool> RenewDispatchAsync(Guid runId, string stepKey, Guid token, CancellationToken ct)
+        => SqlDeadlockRetry.RunAsync(async () =>
+        {
+            await using var conn = new SqlConnection(_connectionString);
+            await conn.ExecuteAsync(
+                """
+                SET XACT_ABORT ON;
+                BEGIN TRANSACTION;
+
+                UPDATE FlowStepDispatches WITH (UPDLOCK, HOLDLOCK)
+                SET DispatchedAt = SYSDATETIMEOFFSET(), DispatchJobId = NULL, DispatchToken = @Token
+                WHERE RunId = @RunId AND StepKey = @StepKey;
+
+                IF @@ROWCOUNT = 0
+                    INSERT INTO FlowStepDispatches (RunId, StepKey, DispatchToken) VALUES (@RunId, @StepKey, @Token);
+
+                COMMIT TRANSACTION;
+                """,
+                new { RunId = runId, StepKey = stepKey, Token = TokenOrNull(token) }).ConfigureAwait(false);
+            return true;
+        });
+
     public async Task AnnotateDispatchAsync(Guid runId, string stepKey, string jobId, CancellationToken ct = default)
     {
         await using var conn = new SqlConnection(_connectionString);

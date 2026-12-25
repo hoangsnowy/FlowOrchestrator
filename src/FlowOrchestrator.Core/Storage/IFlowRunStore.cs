@@ -584,6 +584,28 @@ public interface IFlowRunStore
         => TryRecordDispatchAsync(runId, stepKey, ct);
 
     /// <summary>
+    /// Records the next dispatch of a step in place of the one before, as not sent yet. For a step that goes on waiting and is to be looked at again, by the worker
+    /// that has its claim.
+    /// </summary>
+    /// <param name="runId">The run the step belongs to.</param>
+    /// <param name="stepKey">The runtime key of the step.</param>
+    /// <param name="token">New for each dispatch, as in <see cref="TryRecordDispatchAsync(Guid, string, Guid, CancellationToken)"/>.</param>
+    /// <param name="ct">Honoured before the record is written; never after.</param>
+    /// <returns>
+    /// <see langword="true"/> when the record is that of this dispatch. An atomic implementation always returns that; <see langword="false"/> means that somebody else
+    /// recorded the step in between.
+    /// </returns>
+    /// <remarks>
+    /// To be one atomic write: at no moment may the step be without a record. A worker that finds none, a loop that is still starting its iterations for example, sends the
+    /// step as well, and two messages check it in turn from then on. The default implementation deletes the record and writes a new one, and has that gap.
+    /// </remarks>
+    async Task<bool> RenewDispatchAsync(Guid runId, string stepKey, Guid token, CancellationToken ct)
+    {
+        await ReleaseDispatchAsync(runId, stepKey, ct).ConfigureAwait(false);
+        return await TryRecordDispatchAsync(runId, stepKey, token, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// Stores the runtime job or message ID returned by the dispatcher alongside the dispatch record.
     /// Best-effort — implementations should not throw; failures are silently ignored by the engine.
     /// </summary>

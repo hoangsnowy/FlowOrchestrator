@@ -127,20 +127,20 @@ internal sealed partial class FlowOrchestratorEngine
             string? controlStatus;
             try
             {
-                if (isRecheck && lease is { Fence: > 1 } && message.Admission == Admission.Execute
-                    && await IsRunningAsync(ctx.RunId, step.Key).ConfigureAwait(false))
-                {
-                    // Not a check of a step that waits: an operator has retried it, or the worker of a check died. This message does what that of the retry
-                    // would, which may come too late or, when the queue refused it, not at all.
-                    (isRecheck, isRetry) = (false, true);
-                }
-
                 if (isRetry && !isRecheck && message.Admission == Admission.Execute
                     && !await PrepareRetriedAttemptAsync(ctx, step.Key).ConfigureAwait(false))
                 {
                     // The claim stays, as it does on every step that is over.
                     await ContinueAfterRedeliveryAsync(ctx, flow, step, isRecheck, isRetry).ConfigureAwait(false);
                     return null;
+                }
+
+                if (isRecheck && message.Admission == Admission.Execute && await IsRunningAsync(ctx.RunId, step.Key).ConfigureAwait(false))
+                {
+                    // Not waiting, as far as its row says. An operator may have retried it; then this message also finishes what the attempt before left undone, as
+                    // that of the retry would, which comes too late or, when the queue refused it, not at all. But the step may as well be waiting still, when
+                    // the worker of the last check died or could not write that down. So the attempt is not prepared like that of a retry, with a new deadline and wait.
+                    (isRecheck, isRetry) = (false, true);
                 }
 
                 controlStatus = await ResolveTerminationStatusAsync(ctx.RunId).ConfigureAwait(false);
@@ -435,18 +435,18 @@ internal sealed partial class FlowOrchestratorEngine
 
                 // Hand the step from "claimed by this invocation" to "queued for the next attempt"
                 // with the dispatch ledger continuously covering it. Order matters (#190, race 2):
-                //   1. ReleaseDispatchAsync  — clear this attempt's FlowStepDispatches row
-                //   2. TryRecordDispatchAsync — reserve the row for the next attempt, claim still held
-                //   3. ReleaseStepClaimAsync — the next attempt (safety net or signal resume) may claim
-                //   4. dispatch               — hand the next attempt to the runtime
+                //   1. RenewDispatchAsync    — this attempt's FlowStepDispatches row becomes that of the next one, claim still held
+                //   2. ReleaseStepClaimAsync — the next attempt (safety net or signal resume) may claim
+                //   3. dispatch              — hand the next attempt to the runtime
                 // Pre-1.22 only the dispatch was released; the claim leaked across attempts and a
                 // Pending poll silently no-op'd (the v2-runtime-claim-leak known issue). Up to v1.32
                 // the claim was released BEFORE the ledger row was re-recorded, so for a moment the
-                // step was neither claimed nor reserved. Reserving first means it never is.
+                // step was neither claimed nor reserved. Reserving first means it never is. Up to 2.1 the row was
+                // deleted and written anew: a loop that was still starting its iterations sent the step once more in between.
                 // Releasing the claim last of all is NOT safe — a fast dispatcher can fire the scheduled
                 // attempt before the release, and then it is that attempt that loses the claim.
                 //
-                // Steps 1–2 now run while the claim is held, so a storage fault in either must not leave
+                // Step 1 runs while the claim is held, so a storage fault in it must not leave
                 // it held: the runtime's retry of this job would lose TryClaimStepAsync and exit, recovery
                 // skips a Pending step as in-flight, a signal nudge would lose the claim too — the step
                 // would never run again. On failure, release the claim, re-assert the ledger, rethrow.
@@ -461,8 +461,7 @@ internal sealed partial class FlowOrchestratorEngine
                         await _pinStore!.ClearParkAsync(ctx.RunId, step.Key, lease).ConfigureAwait(false);
                     }
 
-                    await _runStore.ReleaseDispatchAsync(ctx.RunId, step.Key).ConfigureAwait(false);
-                    reserved = await _runStore.TryRecordDispatchAsync(ctx.RunId, step.Key, dispatchToken, CancellationToken.None).ConfigureAwait(false);
+                    reserved = await _runStore.RenewDispatchAsync(ctx.RunId, step.Key, dispatchToken, CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (Exception)
                 {
@@ -474,7 +473,7 @@ internal sealed partial class FlowOrchestratorEngine
 
                 if (!reserved)
                 {
-                    // Another party (recovery, a retry) recorded the row inside the release/record gap.
+                    // Only with a store that renews the row in two calls: another party (recovery, a loop) recorded it in between.
                     // Its job may already have run and lost the claim this invocation still holds, so
                     // skipping the reschedule here could leave the step unclaimed with nothing queued —
                     // and recovery skips keys that already carry a dispatch row. Dispatch anyway: a
@@ -501,7 +500,8 @@ internal sealed partial class FlowOrchestratorEngine
                         step.Inputs[RetryInput] = true;
                     }
 
-                    await DispatchReservedStepAsync(ctx, flow, step, retryDelay, reserved ? dispatchToken : null).ConfigureAwait(false);
+                    // Refused, the step keeps its row for the sweep, which may be sending it already when the queue took minutes over it.
+                    await DispatchReservedStepAsync(ctx, flow, step, retryDelay, reserved ? dispatchToken : null, keepsReservation: true).ConfigureAwait(false);
                 }
                 catch (Exception)
                 {
@@ -1057,8 +1057,7 @@ internal sealed partial class FlowOrchestratorEngine
 
             if (isToBeSentAgain && lease is not null)
             {
-                await _runStore.ReleaseDispatchAsync(runId, stepKey, CancellationToken.None).ConfigureAwait(false);
-                await _runStore.TryRecordDispatchAsync(runId, stepKey, CancellationToken.None).ConfigureAwait(false);
+                _ = await _runStore.RenewDispatchAsync(runId, stepKey, Guid.NewGuid(), CancellationToken.None).ConfigureAwait(false);
                 await ReleaseClaimAsync(runId, stepKey, lease).ConfigureAwait(false);
                 return;
             }
@@ -1066,8 +1065,7 @@ internal sealed partial class FlowOrchestratorEngine
             await ReleaseClaimAsync(runId, stepKey, lease).ConfigureAwait(false);
             if (isToBeSentAgain)
             {
-                await _runStore.ReleaseDispatchAsync(runId, stepKey, CancellationToken.None).ConfigureAwait(false);
-                await _runStore.TryRecordDispatchAsync(runId, stepKey, CancellationToken.None).ConfigureAwait(false);
+                _ = await _runStore.RenewDispatchAsync(runId, stepKey, Guid.NewGuid(), CancellationToken.None).ConfigureAwait(false);
                 return;
             }
 

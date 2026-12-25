@@ -932,7 +932,7 @@ internal sealed partial class InMemoryFlowRunStore :
     /// <inheritdoc/>
     public Task<bool> TryRecordDispatchAsync(Guid runId, string stepKey, Guid token, CancellationToken ct)
     {
-        // The run gate, here and in the two releases: the entry and the per-run index change together.
+        // The run gate, here, in the renewal and in the two releases: the entry and the per-run index change together.
         lock (RunGate(runId))
         {
             var added = _stepDispatches.TryAdd((runId, stepKey), new DispatchEntry(null, Clock.GetUtcNow(), token));
@@ -942,6 +942,17 @@ internal sealed partial class InMemoryFlowRunStore :
             }
 
             return Task.FromResult(added);
+        }
+    }
+
+    /// <inheritdoc/>
+    public Task<bool> RenewDispatchAsync(Guid runId, string stepKey, Guid token, CancellationToken ct)
+    {
+        lock (RunGate(runId))
+        {
+            _stepDispatches[(runId, stepKey)] = new DispatchEntry(null, Clock.GetUtcNow(), token);
+            _dispatchesByRun.GetOrAdd(runId, _newRunStringSet).TryAdd(stepKey, 0);
+            return TrueTask;
         }
     }
 

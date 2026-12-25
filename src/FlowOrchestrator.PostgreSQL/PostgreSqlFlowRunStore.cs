@@ -784,6 +784,23 @@ internal sealed partial class PostgreSqlFlowRunStore :
         ON CONFLICT (run_id, step_key) DO NOTHING
         """;
 
+    /// <inheritdoc/>
+    /// <remarks>One statement, and it holds the run gate as <see cref="TryRecordDispatchSql"/> does.</remarks>
+    public async Task<bool> RenewDispatchAsync(Guid runId, string stepKey, Guid token, CancellationToken ct)
+    {
+        await using var conn = new NpgsqlConnection(_connectionString);
+        await conn.ExecuteAsync(RenewDispatchSql, new { RunId = runId, StepKey = stepKey, Token = TokenOrNull(token) }).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>The upsert of <see cref="RenewDispatchAsync"/>.</summary>
+    internal const string RenewDispatchSql = $"""
+        INSERT INTO flow_step_dispatches (run_id, step_key, dispatch_token)
+        SELECT @RunId, @StepKey, @Token::uuid
+        FROM {RunGateSharedFrom}
+        ON CONFLICT (run_id, step_key) DO UPDATE SET dispatched_at = NOW(), dispatch_job_id = NULL, dispatch_token = EXCLUDED.dispatch_token
+        """;
+
     public async Task AnnotateDispatchAsync(Guid runId, string stepKey, string jobId, CancellationToken ct = default)
     {
         await using var conn = new NpgsqlConnection(_connectionString);

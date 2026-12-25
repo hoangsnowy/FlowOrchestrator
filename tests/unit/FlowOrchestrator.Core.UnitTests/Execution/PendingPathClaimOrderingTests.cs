@@ -58,6 +58,12 @@ public sealed class PendingPathClaimOrderingTests
         // Of this very dispatch, when the queue refuses it.
         _runStore.ReleaseDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .Returns(call => _runStore.ReleaseDispatchAsync(call.ArgAt<Guid>(0), call.ArgAt<string>(1), CancellationToken.None));
+        _runStore.RenewDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                _calls.Add("renew-dispatch");
+                return Task.FromResult(true);
+            });
         _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .Returns(_ =>
             {
@@ -121,8 +127,9 @@ public sealed class PendingPathClaimOrderingTests
 
         // Assert — the step is never both unclaimed and unreserved, and the runtime only sees the next
         // attempt once the claim is gone (a fast dispatcher firing before the release would lose it).
-        var pendingTail = _calls.SkipWhile(c => c != "release-dispatch").ToList();
-        Assert.Equal(["release-dispatch", "record-dispatch", "release-claim", "schedule"], pendingTail);
+        var pendingTail = _calls.SkipWhile(c => c != "renew-dispatch").ToList();
+        Assert.Equal(["renew-dispatch", "release-claim", "schedule"], pendingTail);
+        Assert.DoesNotContain("release-dispatch", _calls);
     }
 
     [Fact]
@@ -162,13 +169,13 @@ public sealed class PendingPathClaimOrderingTests
     [Fact]
     public async Task Pending_still_dispatches_when_another_party_recorded_the_ledger_row_first()
     {
-        // Arrange — recovery or a retry recorded the row inside the release/record gap and its job
-        // already ran and lost the claim this invocation holds. Skipping the reschedule would leave
+        // Arrange — a store that renews the row in two calls, and recovery or a loop recorded it in between. Its job may
+        // already have run and lost the claim this invocation holds. Skipping the reschedule would leave
         // the step unclaimed with nothing queued, and recovery skips keys that carry a dispatch row.
-        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
+        _runStore.RenewDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .Returns(_ =>
             {
-                _calls.Add("record-dispatch");
+                _calls.Add("renew-dispatch");
                 return Task.FromResult(false);
             });
         var engine = CreateEngine();
@@ -176,9 +183,12 @@ public sealed class PendingPathClaimOrderingTests
         // Act
         await RunStepAsync(engine);
 
-        // Assert — a duplicate is absorbed by the claim; a missing attempt strands the step.
-        var pendingTail = _calls.SkipWhile(c => c != "release-dispatch").ToList();
-        Assert.Equal(["release-dispatch", "record-dispatch", "release-claim", "schedule"], pendingTail);
+        // Assert — a duplicate is absorbed by the claim; a missing attempt strands the step. The row has somebody else's token,
+        // and is noted as sent all the same: the sweep would send the step once more.
+        var pendingTail = _calls.SkipWhile(c => c != "renew-dispatch").ToList();
+        Assert.Equal(["renew-dispatch", "release-claim", "schedule"], pendingTail);
+        await _runStore.Received(1).AnnotateDispatchAsync(Arg.Any<Guid>(), StepKey, Arg.Any<string>(), Arg.Any<CancellationToken>());
+        await _runStore.DidNotReceiveWithAnyArgs().AnnotateDispatchAsync(default, default!, default(Guid), default!, default);
         Assert.Contains(_logger.ReceivedCalls(), c =>
             c.GetMethodInfo().Name == nameof(ILogger.Log)
             && c.GetArguments()[1] is EventId { Id: 3007 });
@@ -205,10 +215,10 @@ public sealed class PendingPathClaimOrderingTests
     }
 
     [Fact]
-    public async Task Dispatcher_failure_releases_the_ledger_row_it_reserved_before_propagating()
+    public async Task Dispatcher_failure_leaves_the_ledger_row_for_the_sweep()
     {
-        // Arrange — a dispatch that never reached the runtime must not leave a ledger row claiming an
-        // attempt is queued: recovery skips ledgered keys, so the step would never run again.
+        // Arrange — the queue may have taken minutes to refuse the check. The sweep of unsent dispatches is sending it by then, and
+        // has to find the row when it notes that it did.
         _dispatcher.ScheduleStepAsync(
                 Arg.Any<IExecutionContext>(), Arg.Any<IFlowDefinition>(), Arg.Any<IStepInstance>(),
                 Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
@@ -218,34 +228,33 @@ public sealed class PendingPathClaimOrderingTests
         // Act
         var ex = await Record.ExceptionAsync(() => RunStepAsync(engine));
 
-        // Assert — the shared dispatch helper releases its reservation, then the Pending path re-asserts
-        // it so the runtime's job retry can re-claim (ordering pinned by the test above).
+        // Assert — asserting the row changes nothing when it is there.
         Assert.IsType<InvalidOperationException>(ex);
-        var pendingTail = _calls.SkipWhile(c => c != "release-dispatch").ToList();
-        Assert.Equal(["release-dispatch", "record-dispatch", "release-claim", "release-dispatch", "record-dispatch"], pendingTail);
+        var pendingTail = _calls.SkipWhile(c => c != "renew-dispatch").ToList();
+        Assert.Equal(["renew-dispatch", "release-claim", "record-dispatch"], pendingTail);
+        await _runStore.DidNotReceiveWithAnyArgs().AnnotateDispatchAsync(default, default!, default(Guid), default!, default);
     }
 
     [Fact]
-    public async Task Dispatcher_failure_surfaces_the_dispatch_error_when_the_ledger_release_also_fails()
+    public async Task Dispatcher_failure_surfaces_the_dispatch_error_when_the_ledger_cannot_be_asserted_either()
     {
         // Arrange
         _dispatcher.ScheduleStepAsync(
                 Arg.Any<IExecutionContext>(), Arg.Any<IFlowDefinition>(), Arg.Any<IStepInstance>(),
                 Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>())
             .Returns<ValueTask<string?>>(_ => throw new InvalidOperationException("broker down"));
-        var releases = 0;
-        _runStore.ReleaseDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
-            .Returns(_ => ++releases == 1 ? Task.CompletedTask : Task.FromException(new TimeoutException("db down")));
+        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(_ => Task.FromException<bool>(new TimeoutException("db down")));
         var engine = CreateEngine();
 
         // Act
         var ex = await Record.ExceptionAsync(() => RunStepAsync(engine));
 
-        // Assert — the original dispatch failure wins; the release failure is logged as EventId 3011.
+        // Assert — the original dispatch failure wins; that of the ledger is logged.
         Assert.Equal("broker down", Assert.IsType<InvalidOperationException>(ex).Message);
         Assert.Contains(_logger.ReceivedCalls(), c =>
             c.GetMethodInfo().Name == nameof(ILogger.Log)
-            && c.GetArguments()[1] is EventId { Id: 3011 });
+            && c.GetArguments()[1] is EventId { Id: 3004 });
     }
 
     // ── Race 1: post-release signal-waiter re-check ─────────────────────────────
@@ -382,37 +391,15 @@ public sealed class PendingPathClaimOrderingTests
 
     // ── Failure during the hand-off (QA finding B1) ─────────────────────────────
 
-    [Theory]
-    [InlineData("release")]
-    [InlineData("record")]
-    public async Task A_storage_fault_during_the_hand_off_releases_the_claim_and_rethrows(string failingCall)
+    [Fact]
+    public async Task A_storage_fault_during_the_hand_off_releases_the_claim_and_rethrows()
     {
-        // Arrange — steps 1–2 of the hand-off run while the claim is held. If either throws and the
+        // Arrange — the row is renewed while the claim is held. If that throws and the
         // claim stays held, the runtime's retry of this job loses TryClaimStepAsync and the step never
         // runs again.
         var fault = new InvalidOperationException("transient: deadlock victim");
-        if (failingCall == "release")
-        {
-            _runStore.ReleaseDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
-                .Returns<Task>(_ => throw fault);
-        }
-        else
-        {
-            var first = true;
-            _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
-                .Returns(_ =>
-                {
-                    _calls.Add("record-dispatch");
-                    if (first)
-                    {
-                        first = false;
-                        throw fault;
-                    }
-
-                    return Task.FromResult(true);
-                });
-        }
-
+        _runStore.RenewDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
+            .Returns<Task<bool>>(_ => throw fault);
         var engine = CreateEngine();
 
         // Act
@@ -429,10 +416,10 @@ public sealed class PendingPathClaimOrderingTests
     [Fact]
     public async Task After_a_hand_off_fault_the_runtime_retry_can_claim_and_run_the_step()
     {
-        // Arrange — the QA repro, with a real claim store: TryRecordDispatchAsync throws once.
+        // Arrange — the QA repro, with a real claim store: RenewDispatchAsync throws once.
         var claims = new FlowOrchestrator.InMemory.InMemoryFlowRunStore();
         var throwOnce = true;
-        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
+        _runStore.RenewDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .Returns(_ =>
             {
                 if (throwOnce)

@@ -1,4 +1,5 @@
 using FlowOrchestrator.Core.Abstractions;
+using FlowOrchestrator.Core.Execution;
 using FlowOrchestrator.Core.Hosting.Internal;
 using FlowOrchestrator.Core.Storage;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -187,26 +188,62 @@ public sealed class LateDispatchNoteTests
     }
 
     [Fact]
-    public async Task ACheckWhoseRowSomebodyElseRecorded_IsNotedAsSent()
+    public async Task ACheckTheQueueRefuses_WhileTheSweepIsSendingIt_IsNotSentAThirdTime()
     {
-        // Arrange - between the two calls that renew the row, a worker that failed to send an earlier check asserts it again
-        var (sim, flow, runId) = await StartWaitingStepAsync();
+        // Arrange - the queue hangs on the next check of a. The sweep has taken the row and is waiting for the queue as well when the first sender is refused.
+        var (sim, flow, _) = await StartWaitingStepAsync();
+        var queueAnswers = new TaskCompletionSource();
+        var sweep = Task.FromResult(0);
         sim.OnCall = name =>
         {
-            if (name == nameof(IFlowRunStore.TryRecordDispatchAsync))
+            if (name == "Enqueue")
             {
                 sim.OnCall = null;
-                Assert.True(sim.Store.TryRecordDispatchAsync(runId, "a").GetAwaiter().GetResult());
+                sim.Advance(TimeSpan.FromMinutes(2));
+                sweep = SweepAsync(sim, flow, new SlowQueue(sim.Dispatcher, queueAnswers.Task));
+                sim.ShouldFail = static (call, after) => call == "Enqueue" && !after;
             }
         };
 
         // Act
         sim.RunAlone(0, "a");
+        sim.ShouldFail = null;
+        queueAnswers.SetResult();
+        var sent = await sweep;
         sim.Advance(TimeSpan.FromMinutes(2));
         var sentOnceMore = await SweepAsync(sim, flow);
 
+        // Assert - the message of the sweep, and the one that is delivered again
+        Assert.Equal((1, 0), (sent, sentOnceMore));
+        Assert.Equal(["a", "a"], sim.QueuedKeys);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AMessageThatIsPutBack_IsNotedAsSent_WhenItsSenderCouldNot(bool waits)
+    {
+        // Arrange - the note about a is lost, for its first dispatch or for its next check, and the message comes to a host that does not know a
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false, faultRate: 1e-9) { Outcome = static (key, _) => key == "a" ? StepStatus.Pending : StepStatus.Succeeded };
+        var latest = Flow(FlowId, "2", new StepCollection { ["s"] = Work(), ["a"] = Work("s") });
+        await sim.StartReplicaAsync(0, Flow(FlowId, "1", new StepCollection { ["s"] = Work() }), recover: false);
+        await sim.StartReplicaAsync(1, latest, recover: false);
+        _ = sim.Trigger(1);
+        if (waits)
+        {
+            sim.RunAlone(1, "s");
+        }
+
+        sim.ShouldFail = static (call, after) => call == nameof(IFlowRunStore.AnnotateDispatchAsync) && !after;
+        sim.RunAlone(1, waits ? "a" : "s");
+        sim.ShouldFail = null;
+
+        // Act
+        sim.RunAlone(0, "a");
+        sim.Advance(TimeSpan.FromMinutes(2));
+        var sentOnceMore = await SweepAsync(sim, latest);
+
         // Assert
-        Assert.Null(sim.OnCall);
         Assert.Equal(0, sentOnceMore);
         Assert.Equal(["a"], sim.QueuedKeys);
     }
@@ -232,7 +269,20 @@ public sealed class LateDispatchNoteTests
 
     /// <summary>One pass of the sweep of unsent dispatches.</summary>
     /// <returns>How many it sent.</returns>
-    private static Task<int> SweepAsync(InterleavingSim sim, IFlowDefinition flow)
-        => new UnsentDispatchRecoverer(sim.Store, new FlowRegistry([flow]), sim.Dispatcher, sim.Outputs, NullLogger.Instance)
+    private static Task<int> SweepAsync(InterleavingSim sim, IFlowDefinition flow, IStepDispatcher? queue = null)
+        => new UnsentDispatchRecoverer(sim.Store, new FlowRegistry([flow]), queue ?? sim.Dispatcher, sim.Outputs, NullLogger.Instance)
             .RecoverAsync(TimeSpan.FromMinutes(1), CancellationToken.None);
+
+    /// <summary>A queue that takes nothing before <paramref name="answers"/> has ended.</summary>
+    private sealed class SlowQueue(IStepDispatcher inner, Task answers) : IStepDispatcher
+    {
+        public async ValueTask<string?> EnqueueStepAsync(IExecutionContext context, IFlowDefinition flow, IStepInstance step, CancellationToken ct = default)
+        {
+            await answers;
+            return await inner.EnqueueStepAsync(context, flow, step, ct);
+        }
+
+        public ValueTask<string?> ScheduleStepAsync(IExecutionContext context, IFlowDefinition flow, IStepInstance step, TimeSpan delay, CancellationToken ct = default)
+            => throw new NotSupportedException();
+    }
 }

@@ -13,6 +13,7 @@
     <Compile Include="..\..\shared\StoreEngineRig.cs" Link="Shared\StoreEngineRig.cs" />
     <Compile Include="..\..\unit\FlowOrchestrator.Core.UnitTests\Execution\ManifestDeployHarness.cs" Link="Shared\ManifestDeployHarness.cs" />
     <Compile Include="..\..\unit\FlowOrchestrator.Core.UnitTests\Execution\InterleavingSim.cs" Link="Shared\InterleavingSim.cs" />
+    <Compile Include="..\..\unit\FlowOrchestrator.Core.UnitTests\Execution\TypedSignalStep.cs" Link="Shared\TypedSignalStep.cs" />
     <Compile Include="..\..\unit\FlowOrchestrator.Core.UnitTests\Execution\EngineInterleavingTests.cs" Link="Execution\EngineInterleavingTests.cs" />
     <Compile Include="..\..\unit\FlowOrchestrator.Core.UnitTests\Execution\DuplicateDeliveryInterleavingTests.cs" Link="Execution\DuplicateDeliveryInterleavingTests.cs" />
     <Compile Include="..\..\unit\FlowOrchestrator.Core.UnitTests\Execution\RetryAndFaultFuzzTests.cs" Link="Execution\RetryAndFaultFuzzTests.cs" />

@@ -106,6 +106,9 @@ internal sealed class FaultInjectingRunStore(IFlowRunStore inner) : IFlowRunStor
     public Task<bool> TryRecordDispatchAsync(Guid runId, string stepKey, Guid token, CancellationToken ct)
         => inner.TryRecordDispatchAsync(runId, stepKey, token, ct);
 
+    public Task<bool> RenewDispatchAsync(Guid runId, string stepKey, Guid token, CancellationToken ct)
+        => inner.RenewDispatchAsync(runId, stepKey, token, ct);
+
     public Task AnnotateDispatchAsync(Guid runId, string stepKey, Guid token, string jobId, CancellationToken ct)
         => inner.AnnotateDispatchAsync(runId, stepKey, token, jobId, ct);
 

@@ -25,6 +25,8 @@ What the engine relies on, whatever the database:
   `StepRetry.DispatchToken` with the record, and let `AnnotateDispatchAsync` and `ReleaseDispatchAsync` with a token do nothing when it differs. The release also leaves a record
   alone that says the step was sent. `LeaseUnsentDispatchesAsync` returns the token of each record (`UnsentDispatch.DispatchToken`), and gives a new one only to a record without one.
   Otherwise a worker that is late can mark a retry as sent that the queue refused. Implement all of these or none.
+- **A step that waits always has a record** (`RenewDispatchAsync`, since 2.2): one write puts the record of its next check in the place of the last one. Whoever finds no
+  record sends the step as well.
 - **Step leases (`TryAcquireStepLeaseAsync`) and claims (`TryClaimStepAsync`) are exclusive.** At most one
   worker executes a step at a time; a lease that is not renewed expires, so another worker can take a step
   whose worker died. This is what makes "execute once" hold.

@@ -228,6 +228,14 @@ internal sealed class CountingFlowRunStore(IFlowRunStore inner, StoreCallCounter
     }
 
     /// <inheritdoc/>
+    public async Task<bool> RenewDispatchAsync(Guid runId, string stepKey, Guid token, CancellationToken ct)
+    {
+        var t = StoreCallCounter.Begin();
+        try { return await inner.RenewDispatchAsync(runId, stepKey, token, ct).ConfigureAwait(false); }
+        finally { c.End(P + nameof(RenewDispatchAsync), t); }
+    }
+
+    /// <inheritdoc/>
     public async Task AnnotateDispatchAsync(Guid runId, string stepKey, Guid token, string jobId, CancellationToken ct)
     {
         var t = StoreCallCounter.Begin();

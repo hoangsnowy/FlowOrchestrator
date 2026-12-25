@@ -146,22 +146,24 @@ internal sealed partial class FlowOrchestratorEngine
     }
 
     /// <summary>
-    /// Puts a message back on the queue that this host cannot handle. Its ledger row is there already, and stays as it is.
+    /// Puts a message back on the queue that this host cannot handle. Its ledger row is there already.
     /// </summary>
     /// <param name="ctx">Execution context of the run.</param>
     /// <param name="flow">The flow of the step.</param>
     /// <param name="step">The step, with the marks of its message.</param>
     /// <param name="delay">When to deliver it.</param>
     /// <remarks>
-    /// Whoever recorded the row notes that the step was sent. This host must not do so too: when it is held up, another one can have run the step from this very message,
-    /// it can have failed and been retried, and the row is that of a retry which the queue may have refused. When the one who recorded the row died before
-    /// noting it, the unsent-dispatch sweep sends the step once more, as it does for any row like that.
+    /// This host does not know which dispatch the row is about. When it is held up, another one can have run the step from this very message, it can have failed and
+    /// been retried, and the row is that of a retry which the queue may have refused. So it looks at the step first, and notes that the step was sent only while that
+    /// has not begun or waits: whoever recorded the row may have died before it could, and the unsent-dispatch sweep would send the step once more. One keyed read
+    /// and one keyed write per message that goes back.
     /// </remarks>
     private async Task PutBackAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, TimeSpan delay)
     {
+        string? jobId;
         try
         {
-            _ = await HandOverAsync(ctx, flow, step, delay).ConfigureAwait(false);
+            jobId = await HandOverAsync(ctx, flow, step, delay).ConfigureAwait(false);
         }
         catch (Exception)
         {
@@ -178,20 +180,33 @@ internal sealed partial class FlowOrchestratorEngine
 
             throw;
         }
+
+        try
+        {
+            var statuses = await _runtimeStore.GetStepStatusesAsync(ctx.RunId, [step.Key]).ConfigureAwait(false);
+            if (!statuses.TryGetValue(step.Key, out var status) || status == StepStatus.Pending)
+            {
+                await _runStore.AnnotateDispatchAsync(ctx.RunId, step.Key, DispatchLedgerMarker.For(jobId)).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            EngineLog.DispatchAnnotateFailed(_logger, ex, step.Key);
+        }
     }
 
     /// <summary>Gives a step to the runtime adapter.</summary>
     /// <returns>The id the runtime gave the message, if it gives any.</returns>
-    private async Task<string?> HandOverAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, TimeSpan? delay)
+    private ValueTask<string?> HandOverAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, TimeSpan? delay)
     {
         ReservedInputs.Stamp(flow, step);
         if (delay is not { } wait)
         {
-            return await _dispatcher.EnqueueStepAsync(ctx, flow, step, CancellationToken.None).ConfigureAwait(false);
+            return _dispatcher.EnqueueStepAsync(ctx, flow, step, CancellationToken.None);
         }
 
         step.ScheduledTime = DateTimeOffset.UtcNow + wait;
-        return await _dispatcher.ScheduleStepAsync(ctx, flow, step, wait, CancellationToken.None).ConfigureAwait(false);
+        return _dispatcher.ScheduleStepAsync(ctx, flow, step, wait, CancellationToken.None);
     }
 
     /// <summary>

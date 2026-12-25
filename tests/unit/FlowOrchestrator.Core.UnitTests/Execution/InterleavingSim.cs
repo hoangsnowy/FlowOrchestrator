@@ -86,6 +86,12 @@ internal sealed class InterleavingSim
     /// <summary>The undecorated run, runtime and control store.</summary>
     public InMemoryFlowRunStore Store { get; } = new();
 
+    /// <summary>The signals that steps of the type <c>WaitForSignal</c> wait for: each for <c>go</c>, and five seconds.</summary>
+    public InMemoryFlowSignalStore Signals { get; } = new();
+
+    /// <summary>The clock of those waits.</summary>
+    public ManualClock SignalClock { get; } = new();
+
     /// <summary>Flow store the replicas sync their manifest to.</summary>
     public InMemoryFlowStore FlowStore { get; } = new();
 
@@ -545,14 +551,14 @@ internal sealed class InterleavingSim
     private FlowOrchestratorEngine CreateEngine(int replica, FlowRegistry registry)
     {
         var missing = MissingTypes.GetValueOrDefault(replica, []);
-        IStepHandlerMetadata[] handlers = [.. new[] { "Work", "Gate", "Extra" }.Except(missing).Select(type => new WorkHandler(type, this, replica)), new LoopHandler()];
+        IStepHandlerMetadata[] handlers = [.. new[] { "Work", "Gate", "Extra" }.Except(missing).Select(type => new WorkHandler(type, this, replica)), new LoopHandler(), new SignalHandler(this, replica)];
         var manifests = _manifests[replica] = new PinnedManifests(PinningOf.GetValueOrDefault(replica, Pinning), NullLogger<PinnedManifests>.Instance);
         var executor = new DefaultStepExecutor(handlers, Substitute.For<IServiceProvider>(), _outputs, _runStore);
         return new FlowOrchestratorEngine(
             _dispatcher, new FlowGraphPlanner(), executor, FlowStore, _runStore, _outputs, Substitute.For<IExecutionContextAccessor>(), registry,
             [_runtimeStore], [_controlStore], new FlowRunControlOptions(), new FlowObservabilityOptions { EnableOpenTelemetry = EmitsMetrics },
             Telemetry, NullLogger<FlowOrchestratorEngine>.Instance, NoopFlowEventNotifier.Instance,
-            leaseKeeper: _keeper, pinStore: _pinStore, manifests: manifests);
+            signalStore: Signals, leaseKeeper: _keeper, pinStore: _pinStore, manifests: manifests);
     }
 
     private sealed class LoopHandler : IStepHandlerMetadata
@@ -561,6 +567,18 @@ internal sealed class InterleavingSim
 
         public async ValueTask<IStepResult> ExecuteAsync(IServiceProvider sp, IExecutionContext ctx, IFlowDefinition flow, IStepInstance step)
             => (IStepResult)(await new ForEachStepHandler().ExecuteAsync(ctx, flow, step))!;
+    }
+
+    private sealed class SignalHandler(InterleavingSim owner, int replica) : IStepHandlerMetadata
+    {
+        public string Type => WaitForSignalHandler.StepTypeName;
+
+        public async ValueTask<IStepResult> ExecuteAsync(IServiceProvider sp, IExecutionContext ctx, IFlowDefinition flow, IStepInstance step)
+        {
+            owner.Executions.Add((replica, step.Key));
+            var typed = new TypedSignalStep(step, new WaitForSignalInput { SignalName = "go", TimeoutSeconds = 5 });
+            return (IStepResult)(await new WaitForSignalHandler(owner.Signals, owner.SignalClock).ExecuteAsync(ctx, flow, typed))!;
+        }
     }
 
     private sealed class WorkHandler(string type, InterleavingSim owner, int replica) : IStepHandlerMetadata
