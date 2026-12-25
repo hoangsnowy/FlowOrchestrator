@@ -70,7 +70,7 @@ public sealed class SqlStorageOutageTests(SqlServerFixture fixture) : IClassFixt
     public async Task AServerThatIsNotThere_IsAnOutage()
     {
         // Arrange
-        await using var conn = new SqlConnection("Server=127.0.0.1,1;Database=x;User Id=x;Password=x;Connect Timeout=1;ConnectRetryCount=0;Encrypt=False");
+        await using var conn = new SqlConnection("Server=127.0.0.1,1;Database=x;User Id=x;Password=x;Connect Timeout=1;ConnectRetryCount=0;Encrypt=True");
 
         // Act
         var failure = await Assert.ThrowsAnyAsync<SqlException>(() => conn.OpenAsync());
