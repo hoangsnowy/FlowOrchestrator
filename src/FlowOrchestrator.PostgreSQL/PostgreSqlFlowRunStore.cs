@@ -728,9 +728,9 @@ internal sealed partial class PostgreSqlFlowRunStore :
                 WHERE d.run_id = @RunId AND d.step_key = skips_cleared.step_key
             ),
             dispatch_recorded AS (
-                INSERT INTO flow_step_dispatches (run_id, step_key)
-                SELECT @RunId, step_key FROM won
-                ON CONFLICT (run_id, step_key) DO UPDATE SET dispatched_at = NOW(), dispatch_job_id = NULL
+                INSERT INTO flow_step_dispatches (run_id, step_key, dispatch_token)
+                SELECT @RunId, step_key, @DispatchToken FROM won
+                ON CONFLICT (run_id, step_key) DO UPDATE SET dispatched_at = NOW(), dispatch_job_id = NULL, dispatch_token = EXCLUDED.dispatch_token
             ),
             -- ForEach low-water marks (#302): committed atomically with the reopened row (one statement).
             loops_invalidated AS (
@@ -749,27 +749,35 @@ internal sealed partial class PostgreSqlFlowRunStore :
                 retry.RunId,
                 retry.StepKey,
                 Dependents = retry.Dependents.ToArray(),
-                Reason = StepSkipReasons.PrerequisitesUnmet
+                Reason = StepSkipReasons.PrerequisitesUnmet,
+                retry.DispatchToken
             }).ConfigureAwait(false);
 
         _ = await results.ReadAsync<string>().ConfigureAwait(false);
         return await results.ReadSingleAsync<long>().ConfigureAwait(false) > 0 ? StepRetryReset.ResetAndRecorded : StepRetryReset.NotFailed;
     }
 
-    public async Task<bool> TryRecordDispatchAsync(Guid runId, string stepKey, CancellationToken ct = default)
+    public Task<bool> TryRecordDispatchAsync(Guid runId, string stepKey, CancellationToken ct = default)
+        => RecordDispatchAsync(runId, stepKey, token: null);
+
+    /// <inheritdoc/>
+    public Task<bool> TryRecordDispatchAsync(Guid runId, string stepKey, Guid token, CancellationToken ct)
+        => RecordDispatchAsync(runId, stepKey, token);
+
+    private async Task<bool> RecordDispatchAsync(Guid runId, string stepKey, Guid? token)
     {
         await using var conn = new NpgsqlConnection(_connectionString);
         // The run gate (shared) is held until this statement commits, so a stale-reservation takeover of the
         // run either sees this row or has latched the run's cancel before it is written. Per dispatch: one
         // shared advisory lock inside the same statement, no extra round trip; shared never waits on shared.
-        var rows = await conn.ExecuteAsync(TryRecordDispatchSql, new { RunId = runId, StepKey = stepKey });
+        var rows = await conn.ExecuteAsync(TryRecordDispatchSql, new { RunId = runId, StepKey = stepKey, Token = token });
         return rows > 0;
     }
 
-    /// <summary>The ledger insert of <see cref="TryRecordDispatchAsync"/>, holding the run gate shared.</summary>
+    /// <summary>The ledger insert of <see cref="TryRecordDispatchAsync(Guid, string, CancellationToken)"/>, holding the run gate shared.</summary>
     internal const string TryRecordDispatchSql = $"""
-        INSERT INTO flow_step_dispatches (run_id, step_key)
-        SELECT @RunId, @StepKey
+        INSERT INTO flow_step_dispatches (run_id, step_key, dispatch_token)
+        SELECT @RunId, @StepKey, @Token::uuid
         FROM {RunGateSharedFrom}
         ON CONFLICT (run_id, step_key) DO NOTHING
         """;
@@ -780,6 +788,24 @@ internal sealed partial class PostgreSqlFlowRunStore :
         await conn.ExecuteAsync(
             "UPDATE flow_step_dispatches SET dispatch_job_id = @JobId WHERE run_id = @RunId AND step_key = @StepKey",
             new { RunId = runId, StepKey = stepKey, JobId = jobId });
+    }
+
+    /// <inheritdoc/>
+    public async Task AnnotateDispatchAsync(Guid runId, string stepKey, Guid token, string jobId, CancellationToken ct)
+    {
+        await using var conn = new NpgsqlConnection(_connectionString);
+        await conn.ExecuteAsync(
+            "UPDATE flow_step_dispatches SET dispatch_job_id = @JobId WHERE run_id = @RunId AND step_key = @StepKey AND dispatch_token = @Token",
+            new { RunId = runId, StepKey = stepKey, Token = token, JobId = jobId }).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc/>
+    public async Task ReleaseDispatchAsync(Guid runId, string stepKey, Guid token, CancellationToken ct)
+    {
+        await using var conn = new NpgsqlConnection(_connectionString);
+        await conn.ExecuteAsync(
+            "DELETE FROM flow_step_dispatches WHERE run_id = @RunId AND step_key = @StepKey AND dispatch_token = @Token",
+            new { RunId = runId, StepKey = stepKey, Token = token }).ConfigureAwait(false);
     }
 
     public async Task ReleaseDispatchAsync(Guid runId, string stepKey, CancellationToken ct = default)
@@ -831,6 +857,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
 
         ct.ThrowIfCancellationRequested();
         await using var conn = new NpgsqlConnection(_connectionString);
+        var token = Guid.NewGuid();
         var rows = await conn.QueryAsync<(Guid RunId, Guid FlowId, string StepKey)>(
             """
             WITH due AS (
@@ -852,17 +879,17 @@ internal sealed partial class PostgreSqlFlowRunStore :
                 FOR UPDATE OF d SKIP LOCKED
             )
             UPDATE flow_step_dispatches AS d
-            SET dispatched_at = NOW()
+            SET dispatched_at = NOW(), dispatch_token = @Token
             FROM due
             WHERE d.run_id = due.run_id AND d.step_key = due.step_key
             RETURNING d.run_id, due.flow_id, d.step_key
             """,
-            new { MaxCount = maxCount, AgeSeconds = Math.Max(0d, minimumAge.TotalSeconds) }).ConfigureAwait(false);
+            new { MaxCount = maxCount, AgeSeconds = Math.Max(0d, minimumAge.TotalSeconds), Token = token }).ConfigureAwait(false);
 
         var leased = new List<UnsentDispatch>();
         foreach (var (runId, flowId, stepKey) in rows)
         {
-            leased.Add(new UnsentDispatch(runId, flowId, stepKey));
+            leased.Add(new UnsentDispatch(runId, flowId, stepKey) { DispatchToken = token });
         }
 
         return leased;
@@ -1835,7 +1862,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
     /// snapshot and run that step before the latch commits. The transaction therefore first takes the stale
     /// run's <b>run gate</b> (<see cref="RunGateExclusiveSql"/>) exclusively. Every writer of a
     /// <c>flow_step_dispatches</c> or <c>flow_steps</c> row holds the same gate <i>shared</i> until it commits
-    /// (<see cref="TryRecordDispatchAsync"/>, <see cref="RecordStepStartAsync(Guid, string, string, string?, string?, string?)"/>,
+    /// (<see cref="TryRecordDispatchAsync(Guid, string, CancellationToken)"/>, <see cref="RecordStepStartAsync(Guid, string, string, string?, string?, string?)"/>,
     /// <see cref="RecordSkippedStepAsync(Guid, string, string, string?, string?)"/>). A writer already holding
     /// it makes the takeover wait until its row is committed, and the check-and-swap then runs as a separate
     /// statement whose snapshot sees it. A writer arriving later waits until the latch is committed. The gate

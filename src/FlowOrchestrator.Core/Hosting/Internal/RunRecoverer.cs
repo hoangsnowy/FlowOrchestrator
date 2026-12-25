@@ -611,7 +611,9 @@ internal sealed class RunRecoverer
 
             try
             {
-                if (!ledger.Contains(stepKey) && !await _runStore.TryRecordDispatchAsync(run.Id, stepKey, CancellationToken.None).ConfigureAwait(false))
+                // A row that is there was recorded by the process before, under a token that ended with it.
+                Guid? token = ledger.Contains(stepKey) ? null : Guid.NewGuid();
+                if (token is { } own && !await _runStore.TryRecordDispatchAsync(run.Id, stepKey, own, CancellationToken.None).ConfigureAwait(false))
                 {
                     continue; // a worker has just scheduled it
                 }
@@ -624,7 +626,7 @@ internal sealed class RunRecoverer
 
                 // Annotate the re-delivery: an unannotated row reads as a hand-off that never returned, and the
                 // unsent-dispatch sweep would deliver the step yet again.
-                await AnnotateBestEffortAsync(ctx.RunId, stepKey, jobId).ConfigureAwait(false);
+                await AnnotateBestEffortAsync(ctx.RunId, stepKey, token, jobId).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -679,7 +681,8 @@ internal sealed class RunRecoverer
         CancellationToken ct)
     {
         // Idempotent guard — only one replica wins this INSERT.
-        if (!await _runStore.TryRecordDispatchAsync(ctx.RunId, step.Key, ct).ConfigureAwait(false))
+        var token = Guid.NewGuid();
+        if (!await _runStore.TryRecordDispatchAsync(ctx.RunId, step.Key, token, ct).ConfigureAwait(false))
         {
             return false;
         }
@@ -706,7 +709,7 @@ internal sealed class RunRecoverer
             // DispatchReservedStepAsync.
             try
             {
-                await _runStore.ReleaseDispatchAsync(ctx.RunId, step.Key, CancellationToken.None).ConfigureAwait(false);
+                await _runStore.ReleaseDispatchAsync(ctx.RunId, step.Key, token, CancellationToken.None).ConfigureAwait(false);
             }
             catch (Exception releaseFailure) when (releaseFailure is not OperationCanceledException)
             {
@@ -716,7 +719,7 @@ internal sealed class RunRecoverer
             throw;
         }
 
-        await AnnotateBestEffortAsync(ctx.RunId, step.Key, jobId).ConfigureAwait(false);
+        await AnnotateBestEffortAsync(ctx.RunId, step.Key, token, jobId).ConfigureAwait(false);
         return true;
     }
 
@@ -724,11 +727,13 @@ internal sealed class RunRecoverer
     /// Records the runtime job id — or <see cref="DispatchLedgerMarker.AcceptedWithoutJobId"/> when the runtime
     /// gave none — on the step's ledger row; a failure is logged, never thrown.
     /// </summary>
-    private async Task AnnotateBestEffortAsync(Guid runId, string stepKey, string? jobId)
+    private async Task AnnotateBestEffortAsync(Guid runId, string stepKey, Guid? token, string? jobId)
     {
         try
         {
-            await _runStore.AnnotateDispatchAsync(runId, stepKey, DispatchLedgerMarker.For(jobId), CancellationToken.None).ConfigureAwait(false);
+            await (token is { } own
+                ? _runStore.AnnotateDispatchAsync(runId, stepKey, own, DispatchLedgerMarker.For(jobId), CancellationToken.None)
+                : _runStore.AnnotateDispatchAsync(runId, stepKey, DispatchLedgerMarker.For(jobId), CancellationToken.None)).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

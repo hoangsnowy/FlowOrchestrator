@@ -28,7 +28,7 @@ public class HangfireFlowOrchestratorTests
     {
         _runStore = Substitute.For<IFlowRunStore>();
         // Phase 5: TryRecordDispatchAsync must return true by default so dispatch proceeds in all tests.
-        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .ReturnsForAnyArgs(Task.FromResult(true));
     }
 

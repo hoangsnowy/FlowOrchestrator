@@ -10,6 +10,12 @@ public sealed record StepRetry(Guid RunId, string StepKey)
     /// (<see cref="StepSkipReasons.PrerequisitesUnmet"/>) lose their status row, so that they are decided anew.
     /// </summary>
     public IReadOnlyCollection<string> Dependents { get; init; } = [];
+
+    /// <summary>
+    /// The token to record the dispatch with, new for each retry; see <see cref="IFlowRunStore.TryRecordDispatchAsync(Guid, string, Guid, CancellationToken)"/>.
+    /// <see cref="Guid.Empty"/> when the caller has none.
+    /// </summary>
+    public Guid DispatchToken { get; init; }
 }
 
 /// <summary>What <see cref="IFlowRunStore.TryRetryStepAsync"/> did.</summary>

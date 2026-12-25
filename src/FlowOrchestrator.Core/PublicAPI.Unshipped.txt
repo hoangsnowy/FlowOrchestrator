@@ -153,6 +153,9 @@ FlowOrchestrator.Core.Storage.IFlowManifestPinStore.StartPinnedRunAsync(FlowOrch
 FlowOrchestrator.Core.Storage.IFlowManifestPinStore.TryClaimParkedStepAsync(System.Guid runId, string! stepKey, System.Guid parkId, string! ownerId, System.TimeSpan? leaseDuration, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<FlowOrchestrator.Core.Storage.ParkedStepClaim>!
 FlowOrchestrator.Core.Storage.IFlowManifestPinStore.TryUnpinRunAsync(System.Guid runId, string! expectedHash, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<FlowOrchestrator.Core.Storage.UnpinRunResult>!
 FlowOrchestrator.Core.Storage.IFlowManifestPinStore.WakeParksAsync(System.Guid runId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+FlowOrchestrator.Core.Storage.IFlowRunStore.AnnotateDispatchAsync(System.Guid runId, string! stepKey, System.Guid token, string! jobId, System.Threading.CancellationToken ct) -> System.Threading.Tasks.Task!
+FlowOrchestrator.Core.Storage.IFlowRunStore.ReleaseDispatchAsync(System.Guid runId, string! stepKey, System.Guid token, System.Threading.CancellationToken ct) -> System.Threading.Tasks.Task!
+FlowOrchestrator.Core.Storage.IFlowRunStore.TryRecordDispatchAsync(System.Guid runId, string! stepKey, System.Guid token, System.Threading.CancellationToken ct) -> System.Threading.Tasks.Task<bool>!
 FlowOrchestrator.Core.Storage.IFlowRunStore.TryRecordLeasedStepStartAsync(FlowOrchestrator.Core.Storage.StepLease! lease, string! stepType, string? inputJson, string? jobId, string? serverId) -> System.Threading.Tasks.Task<bool>!
 FlowOrchestrator.Core.Storage.ParkSchedule
 FlowOrchestrator.Core.Storage.ParkSchedule.<Clone>$() -> FlowOrchestrator.Core.Storage.ParkSchedule!
@@ -252,12 +255,16 @@ FlowOrchestrator.Core.Storage.StepPark.StepKey.init -> void
 FlowOrchestrator.Core.Storage.StepPark.StepPark() -> void
 FlowOrchestrator.Core.Storage.StepPark.StepType.get -> string!
 FlowOrchestrator.Core.Storage.StepPark.StepType.init -> void
+FlowOrchestrator.Core.Storage.StepRetry.DispatchToken.get -> System.Guid
+FlowOrchestrator.Core.Storage.StepRetry.DispatchToken.init -> void
 FlowOrchestrator.Core.Storage.UnpinRunResult
 FlowOrchestrator.Core.Storage.UnpinRunResult.AlreadyUnpinned = 1 -> FlowOrchestrator.Core.Storage.UnpinRunResult
 FlowOrchestrator.Core.Storage.UnpinRunResult.Conflict = 2 -> FlowOrchestrator.Core.Storage.UnpinRunResult
 FlowOrchestrator.Core.Storage.UnpinRunResult.NotFound = 4 -> FlowOrchestrator.Core.Storage.UnpinRunResult
 FlowOrchestrator.Core.Storage.UnpinRunResult.NotRunning = 3 -> FlowOrchestrator.Core.Storage.UnpinRunResult
 FlowOrchestrator.Core.Storage.UnpinRunResult.Unpinned = 0 -> FlowOrchestrator.Core.Storage.UnpinRunResult
+FlowOrchestrator.Core.Storage.UnsentDispatch.DispatchToken.get -> System.Guid
+FlowOrchestrator.Core.Storage.UnsentDispatch.DispatchToken.init -> void
 override FlowOrchestrator.Core.Execution.RunManifest.Equals(object? obj) -> bool
 override FlowOrchestrator.Core.Execution.RunManifest.GetHashCode() -> int
 override FlowOrchestrator.Core.Execution.RunManifest.ToString() -> string!

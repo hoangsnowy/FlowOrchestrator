@@ -67,7 +67,7 @@ public sealed class FlowRunRecoveryLoopBarrierTests
             JsonSerializer.SerializeToElement(new { iterations }, new JsonSerializerOptions(JsonSerializerDefaults.Web))));
         _runStore.GetDispatchedStepKeysAsync(runId)
             .Returns(Task.FromResult<IReadOnlySet<string>>(new HashSet<string>(StringComparer.Ordinal)));
-        _runStore.TryRecordDispatchAsync(runId, Arg.Any<string>(), Arg.Any<CancellationToken>())
+        _runStore.TryRecordDispatchAsync(runId, Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(true));
     }
 
@@ -203,7 +203,7 @@ public sealed class FlowRunRecoveryLoopBarrierTests
             .Returns(Task.FromResult<IReadOnlySet<string>>(new HashSet<string>(StringComparer.Ordinal)));
         _runStore.TryCompleteRunningStepAsync(runId, "loop", Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<string?>())
             .Returns(Task.FromResult(true));
-        _runStore.TryRecordDispatchAsync(runId, "after", Arg.Any<CancellationToken>())
+        _runStore.TryRecordDispatchAsync(runId, "after", Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(true));
 
         // Act

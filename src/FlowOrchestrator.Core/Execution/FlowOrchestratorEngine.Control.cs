@@ -51,12 +51,13 @@ internal sealed partial class FlowOrchestratorEngine
         //   - Schedule = "an execution attempt is queued" (idempotent ledger)
         //   - Execute  = "this worker is running it" (atomic claim at top of RunStepAsync)
         // The two responsibilities used to be conflated; splitting them makes broadcast delivery correct.
-        if (!await _runStore.TryRecordDispatchAsync(ctx.RunId, step.Key).ConfigureAwait(false))
+        var token = Guid.NewGuid();
+        if (!await _runStore.TryRecordDispatchAsync(ctx.RunId, step.Key, token, CancellationToken.None).ConfigureAwait(false))
         {
             return false;
         }
 
-        await DispatchReservedStepAsync(ctx, flow, step, delay).ConfigureAwait(false);
+        await DispatchReservedStepAsync(ctx, flow, step, delay, token).ConfigureAwait(false);
         return true;
     }
 
@@ -69,6 +70,11 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="flow">The flow being executed.</param>
     /// <param name="step">The step to send.</param>
     /// <param name="delay">When to deliver it, or <see langword="null"/> for at once.</param>
+    /// <param name="token">
+    /// The token the row was recorded with: the step can have run, failed and been retried before this is over, and the row is that of the retry then.
+    /// <see langword="null"/> for a message that goes back to the queue, whose row somebody else has recorded. That message is still to come, so
+    /// it does no harm that its row may have changed hands: it runs the step whoever sent it.
+    /// </param>
     /// <param name="keepsReservation">
     /// Whether the ledger row stays when the hand-off fails, for the unsent-dispatch sweep to send the step; not when the caller
     /// or a repeated continuation dispatches it again.
@@ -88,7 +94,8 @@ internal sealed partial class FlowOrchestratorEngine
     /// <see cref="Hosting.FlowUnsentDispatchRecoveryHostedService"/>.
     /// </para>
     /// </remarks>
-    private async Task DispatchReservedStepAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, TimeSpan? delay, bool keepsReservation = false)
+    private async Task DispatchReservedStepAsync(
+        IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, TimeSpan? delay, Guid? token, bool keepsReservation = false)
     {
         // O(1) per dispatch: one extra store call, and only on the failure path.
         ReservedInputs.Stamp(flow, step);
@@ -119,7 +126,9 @@ internal sealed partial class FlowOrchestratorEngine
             // excluded it and the row stayed, unannotated, for ever.
             try
             {
-                await _runStore.ReleaseDispatchAsync(ctx.RunId, step.Key, CancellationToken.None).ConfigureAwait(false);
+                await (token is { } ownToRelease
+                    ? _runStore.ReleaseDispatchAsync(ctx.RunId, step.Key, ownToRelease, CancellationToken.None)
+                    : _runStore.ReleaseDispatchAsync(ctx.RunId, step.Key, CancellationToken.None)).ConfigureAwait(false);
             }
             catch (Exception releaseFailure) when (releaseFailure is not OperationCanceledException)
             {
@@ -135,7 +144,9 @@ internal sealed partial class FlowOrchestratorEngine
         // marker, so the row does not read as unsent.
         try
         {
-            await _runStore.AnnotateDispatchAsync(ctx.RunId, step.Key, DispatchLedgerMarker.For(jobId)).ConfigureAwait(false);
+            await (token is { } own
+                ? _runStore.AnnotateDispatchAsync(ctx.RunId, step.Key, own, DispatchLedgerMarker.For(jobId), CancellationToken.None)
+                : _runStore.AnnotateDispatchAsync(ctx.RunId, step.Key, DispatchLedgerMarker.For(jobId))).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

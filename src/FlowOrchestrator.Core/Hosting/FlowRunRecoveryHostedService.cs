@@ -29,7 +29,7 @@ namespace FlowOrchestrator.Core.Hosting;
 /// <para>
 /// Two layers of safety prevent duplicate execution even when multiple replicas start simultaneously:
 /// <list type="number">
-///   <item><see cref="IFlowRunStore.TryRecordDispatchAsync"/> — atomic INSERT that only one replica wins.</item>
+///   <item><see cref="IFlowRunStore.TryRecordDispatchAsync(Guid, string, CancellationToken)"/> — atomic INSERT that only one replica wins.</item>
 ///   <item><see cref="IFlowRunRuntimeStore.TryClaimStepAsync"/> — atomic claim that only one worker executes.</item>
 /// </list>
 /// </para>

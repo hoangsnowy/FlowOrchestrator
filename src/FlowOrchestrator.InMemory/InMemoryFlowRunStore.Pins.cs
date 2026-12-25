@@ -179,7 +179,7 @@ internal sealed partial class InMemoryFlowRunStore : IFlowManifestPinStore
                     parks[park.StepKey] = new ParkState { Id = Guid.NewGuid(), Park = park, FirstParkedAt = now, NextAttemptAt = now + park.FirstDelay };
                 }
 
-                if (_stepDispatches.TryAdd(key, new DispatchEntry(ParkedLedgerMarker, now)))
+                if (_stepDispatches.TryAdd(key, new DispatchEntry(ParkedLedgerMarker, now, Token: Guid.Empty)))
                 {
                     _dispatchesByRun.GetOrAdd(park.RunId, _newRunStringSet).TryAdd(park.StepKey, 0);
                 }

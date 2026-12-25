@@ -63,7 +63,7 @@ public sealed class FlowUnsentDispatchRecoveryHostedServiceTests
             _flow,
             Arg.Is<IStepInstance>(s => s.Key == "a" && s.Type == "Work" && Equals(s.Inputs["x"], 1) && s.RunId == runId),
             CancellationToken.None);
-        await _store.Received(1).AnnotateDispatchAsync(runId, "a", "job-a", CancellationToken.None);
+        await _store.Received(1).AnnotateDispatchAsync(runId, "a", Arg.Any<Guid>(), "job-a", CancellationToken.None);
         await _store.Received(1).LeaseUnsentDispatchesAsync(Timeout, UnsentDispatchRecoverer.BatchSize, Arg.Any<CancellationToken>());
     }
 
@@ -118,8 +118,8 @@ public sealed class FlowUnsentDispatchRecoveryHostedServiceTests
 
         // Assert
         Assert.Equal(1, count);
-        await _store.DidNotReceive().AnnotateDispatchAsync(first.RunId, Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
-        await _store.Received(1).AnnotateDispatchAsync(second.RunId, "b", "job-b", CancellationToken.None);
+        await _store.DidNotReceive().AnnotateDispatchAsync(first.RunId, Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        await _store.Received(1).AnnotateDispatchAsync(second.RunId, "b", Arg.Any<Guid>(), "job-b", CancellationToken.None);
         Assert.Contains(5041, LoggedEventIds());
     }
 
@@ -129,7 +129,7 @@ public sealed class FlowUnsentDispatchRecoveryHostedServiceTests
         // Arrange
         var row = new UnsentDispatch(Guid.NewGuid(), _flow.Id, "a");
         Lease([row]);
-        _store.AnnotateDispatchAsync(row.RunId, "a", Arg.Any<string>(), Arg.Any<CancellationToken>())
+        _store.AnnotateDispatchAsync(row.RunId, "a", Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
             .ThrowsAsync(new InvalidOperationException("db blip"));
 
         // Act

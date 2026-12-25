@@ -522,7 +522,7 @@ public interface IFlowRunStore
 
         try
         {
-            await TryRecordDispatchAsync(retry.RunId, retry.StepKey).ConfigureAwait(false);
+            await TryRecordDispatchAsync(retry.RunId, retry.StepKey, retry.DispatchToken, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception)
         {
@@ -566,16 +566,60 @@ public interface IFlowRunStore
     Task<bool> TryRecordDispatchAsync(Guid runId, string stepKey, CancellationToken ct = default);
 
     /// <summary>
+    /// <see cref="TryRecordDispatchAsync(Guid, string, CancellationToken)"/> with a token that tells this dispatch from every other one of the step.
+    /// </summary>
+    /// <param name="runId">The run the step belongs to.</param>
+    /// <param name="stepKey">The runtime key of the step.</param>
+    /// <param name="token">New for each dispatch. It is kept with the record.</param>
+    /// <param name="ct">Honoured before the record is written; never after.</param>
+    /// <returns>Whether this is the first dispatch of the step, as above. The token is only kept when it is.</returns>
+    /// <remarks>
+    /// The caller goes on to hand the step to the runtime, and then says how that went:
+    /// <see cref="AnnotateDispatchAsync(Guid, string, Guid, string, CancellationToken)"/> or
+    /// <see cref="ReleaseDispatchAsync(Guid, string, Guid, CancellationToken)"/>. By then the step can have run, failed and been retried, and the
+    /// record is that of the retry. The token keeps the late caller from marking it as sent, or deleting it. The default implementation ignores the
+    /// token.
+    /// </remarks>
+    Task<bool> TryRecordDispatchAsync(Guid runId, string stepKey, Guid token, CancellationToken ct)
+        => TryRecordDispatchAsync(runId, stepKey, ct);
+
+    /// <summary>
     /// Stores the runtime job or message ID returned by the dispatcher alongside the dispatch record.
     /// Best-effort — implementations should not throw; failures are silently ignored by the engine.
     /// </summary>
     Task AnnotateDispatchAsync(Guid runId, string stepKey, string jobId, CancellationToken ct = default);
 
     /// <summary>
+    /// <see cref="AnnotateDispatchAsync(Guid, string, string, CancellationToken)"/> for one dispatch: does nothing when the record is that of another one.
+    /// </summary>
+    /// <param name="runId">The run the step belongs to.</param>
+    /// <param name="stepKey">The runtime key of the step.</param>
+    /// <param name="token">
+    /// The token the dispatch was recorded with (<see cref="TryRecordDispatchAsync(Guid, string, Guid, CancellationToken)"/>,
+    /// <see cref="StepRetry.DispatchToken"/>, <see cref="UnsentDispatch.DispatchToken"/>).
+    /// </param>
+    /// <param name="jobId">The id the runtime gave the message.</param>
+    /// <param name="ct">Honoured before the record is changed; never after.</param>
+    /// <remarks>The default implementation ignores the token.</remarks>
+    Task AnnotateDispatchAsync(Guid runId, string stepKey, Guid token, string jobId, CancellationToken ct)
+        => AnnotateDispatchAsync(runId, stepKey, jobId, ct);
+
+    /// <summary>
     /// Removes the dispatch record for a step, allowing it to be re-dispatched.
     /// Called by the engine before rescheduling a <see cref="StepStatus.Pending"/> (polling) step.
     /// </summary>
     Task ReleaseDispatchAsync(Guid runId, string stepKey, CancellationToken ct = default);
+
+    /// <summary>
+    /// <see cref="ReleaseDispatchAsync(Guid, string, CancellationToken)"/> for one dispatch: does nothing when the record is that of another one.
+    /// </summary>
+    /// <param name="runId">The run the step belongs to.</param>
+    /// <param name="stepKey">The runtime key of the step.</param>
+    /// <param name="token">The token the dispatch was recorded with.</param>
+    /// <param name="ct">Honoured before the record is removed; never after.</param>
+    /// <remarks>The default implementation ignores the token.</remarks>
+    Task ReleaseDispatchAsync(Guid runId, string stepKey, Guid token, CancellationToken ct)
+        => ReleaseDispatchAsync(runId, stepKey, ct);
 
     /// <summary>
     /// Returns the set of step keys that have been dispatched (and not yet released) for a run.
@@ -617,7 +661,7 @@ public interface IFlowRunStore
     /// <remarks>
     /// <para>
     /// The engine writes a ledger row <em>before</em> it hands the step to the runtime and annotates it
-    /// with the runtime's job/message id (<see cref="AnnotateDispatchAsync"/>) once the hand-off returns.
+    /// with the runtime's job/message id (<see cref="AnnotateDispatchAsync(Guid, string, string, CancellationToken)"/>) once the hand-off returns.
     /// A row that still has no id long after it was written means the hand-off never returned: the process
     /// died mid-send, or the send is hung. Startup recovery skips every ledgered key, so without this lease
     /// such a step is never dispatched again and its run stays <c>Running</c> for ever.
@@ -627,7 +671,8 @@ public interface IFlowRunStore
     /// <paramref name="minimumAge"/>; its run is <c>Running</c>; no worker claims the step; and the step has
     /// no status row, a <see cref="StepStatus.Pending"/> one (a poll whose re-attempt was never
     /// handed over), or, since 2.1, a <see cref="StepStatus.Running"/> one (a retry that was never handed over; see
-    /// <see cref="TryRetryStepAsync"/>). Leasing re-stamps the row's dispatch time to now, in the same atomic statement that
+    /// <see cref="TryRetryStepAsync"/>). Leasing re-stamps the row's dispatch time to now, and gives it a new token
+    /// (<see cref="UnsentDispatch.DispatchToken"/>), in the same atomic statement that
     /// selects it, so concurrent callers (one per replica) never lease the same row twice inside one
     /// <paramref name="minimumAge"/> window, and a re-delivery that fails again is retried a window later.
     /// </para>

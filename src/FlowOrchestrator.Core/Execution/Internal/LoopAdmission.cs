@@ -27,7 +27,7 @@ internal readonly record struct LoopAdmissionRequest(int Index, string RuntimeSt
 /// its entry children has a status row or a live dispatch-ledger row, and as <b>settled</b> when
 /// every child of the iteration reached a terminal status. Admitting is therefore idempotent — two
 /// workers evaluating the gate concurrently produce the same candidate set, and the dispatch ledger
-/// (<see cref="Storage.IFlowRunStore.TryRecordDispatchAsync"/>) makes the duplicate dispatch a no-op.
+/// (<see cref="Storage.IFlowRunStore.TryRecordDispatchAsync(Guid, string, CancellationToken)"/>) makes the duplicate dispatch a no-op.
 /// Both signals are needed: the ledger covers an iteration dispatched but not yet picked up by a
 /// worker, and the status map covers a step whose ledger row was released for a
 /// <see cref="StepStatus.Pending"/> re-poll.

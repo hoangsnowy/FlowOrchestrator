@@ -14,7 +14,7 @@ namespace FlowOrchestrator.Core.Tests.Execution;
 /// <summary>
 /// Tests for the core execution invariants of <see cref="FlowOrchestratorEngine"/>,
 /// validating the "Dispatch many, Execute once" contract enforced by the two-layer
-/// guard: dispatch ledger (<see cref="IFlowRunStore.TryRecordDispatchAsync"/>) and
+/// guard: dispatch ledger (<see cref="IFlowRunStore.TryRecordDispatchAsync(Guid, string, CancellationToken)"/>) and
 /// runtime claim (<see cref="IFlowRunRuntimeStore.TryClaimStepAsync"/>).
 /// </summary>
 public sealed class FlowOrchestratorEngineInvariantTests
@@ -35,7 +35,7 @@ public sealed class FlowOrchestratorEngineInvariantTests
     public FlowOrchestratorEngineInvariantTests()
     {
         _runStore.TryRecordDispatchAsync(
-                Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+                Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .ReturnsForAnyArgs(Task.FromResult(true));
     }
 
@@ -125,7 +125,7 @@ public sealed class FlowOrchestratorEngineInvariantTests
     {
         // Arrange
         _runStore.TryRecordDispatchAsync(
-                Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+                Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .ReturnsForAnyArgs(Task.FromResult(false));
         var ctx = MakeTriggerCtx(MakeFlow("step1"));
 

@@ -447,6 +447,7 @@ internal sealed partial class FlowOrchestratorEngine
                 // skips a Pending step as in-flight, a signal nudge would lose the claim too — the step
                 // would never run again. On failure, release the claim, re-assert the ledger, rethrow.
                 bool reserved;
+                var dispatchToken = Guid.NewGuid();
                 try
                 {
                     if (message.MayBeParked)
@@ -457,7 +458,7 @@ internal sealed partial class FlowOrchestratorEngine
                     }
 
                     await _runStore.ReleaseDispatchAsync(ctx.RunId, step.Key).ConfigureAwait(false);
-                    reserved = await _runStore.TryRecordDispatchAsync(ctx.RunId, step.Key).ConfigureAwait(false);
+                    reserved = await _runStore.TryRecordDispatchAsync(ctx.RunId, step.Key, dispatchToken, CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (Exception)
                 {
@@ -496,7 +497,7 @@ internal sealed partial class FlowOrchestratorEngine
                         step.Inputs[RetryInput] = true;
                     }
 
-                    await DispatchReservedStepAsync(ctx, flow, step, retryDelay).ConfigureAwait(false);
+                    await DispatchReservedStepAsync(ctx, flow, step, retryDelay, dispatchToken).ConfigureAwait(false);
                 }
                 catch (Exception)
                 {
@@ -677,10 +678,11 @@ internal sealed partial class FlowOrchestratorEngine
         // they would keep the planner from evaluating those steps again after the retry succeeds, and a worker that
         // saw the step reset but not them would complete the run without them.
         StepRetryReset reset;
+        var dispatchToken = Guid.NewGuid();
         try
         {
             reset = await _runStore.TryRetryStepAsync(
-                new StepRetry(runId, stepKey) { Dependents = ComputeTransitiveDescendants(flow, stepKey) }).ConfigureAwait(false);
+                new StepRetry(runId, stepKey) { Dependents = ComputeTransitiveDescendants(flow, stepKey), DispatchToken = dispatchToken }).ConfigureAwait(false);
         }
         catch (Exception)
         {
@@ -731,7 +733,7 @@ internal sealed partial class FlowOrchestratorEngine
         try
         {
             await DisarmUndeliveredSignalWaiterAsync(runId, stepKey).ConfigureAwait(false);
-            await DispatchReservedStepAsync(ctx, flow, step, delay: null, keepsReservation: isSweptUp).ConfigureAwait(false);
+            await DispatchReservedStepAsync(ctx, flow, step, delay: null, dispatchToken, keepsReservation: isSweptUp).ConfigureAwait(false);
         }
         catch (Exception ex) when (isSweptUp)
         {
@@ -951,7 +953,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="runId">The run owning the step.</param>
     /// <param name="stepKey">The step whose reschedule failed.</param>
     /// <remarks>
-    /// Idempotent: <see cref="IFlowRunStore.TryRecordDispatchAsync"/> is a no-op when the row
+    /// Idempotent: <see cref="IFlowRunStore.TryRecordDispatchAsync(Guid, string, CancellationToken)"/> is a no-op when the row
     /// already exists (the failure happened inside the dispatcher after the ledger was
     /// re-recorded), and re-inserts it when the failure happened before (the ledger was still
     /// released). Swallows its own exceptions — it runs on the failure path and must never
@@ -1306,7 +1308,7 @@ internal sealed partial class FlowOrchestratorEngine
 
         // The ledger row is held; DispatchReservedStepAsync releases it if the runtime rejects the message,
         // and the throw makes the runtime retry this delivery.
-        await DispatchReservedStepAsync(ctx, flow, step, UnknownStepRedeliveryDelay).ConfigureAwait(false);
+        await DispatchReservedStepAsync(ctx, flow, step, UnknownStepRedeliveryDelay, token: null).ConfigureAwait(false);
         return true;
     }
 

@@ -55,12 +55,18 @@ public sealed class PendingPathClaimOrderingTests
                 _calls.Add("release-dispatch");
                 return Task.CompletedTask;
             });
-        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+        // Of this very dispatch, when the queue refuses it.
+        _runStore.ReleaseDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
+            .Returns(call => _runStore.ReleaseDispatchAsync(call.ArgAt<Guid>(0), call.ArgAt<string>(1), CancellationToken.None));
+        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .Returns(_ =>
             {
                 _calls.Add("record-dispatch");
                 return Task.FromResult(true);
             });
+        // A row that is only put back carries no token.
+        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(call => _runStore.TryRecordDispatchAsync(call.ArgAt<Guid>(0), call.ArgAt<string>(1), Guid.Empty, CancellationToken.None));
 
         _dispatcher.ScheduleStepAsync(
                 Arg.Any<IExecutionContext>(), Arg.Any<IFlowDefinition>(), Arg.Any<IStepInstance>(),
@@ -159,7 +165,7 @@ public sealed class PendingPathClaimOrderingTests
         // Arrange — recovery or a retry recorded the row inside the release/record gap and its job
         // already ran and lost the claim this invocation holds. Skipping the reschedule would leave
         // the step unclaimed with nothing queued, and recovery skips keys that carry a dispatch row.
-        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .Returns(_ =>
             {
                 _calls.Add("record-dispatch");
@@ -393,7 +399,7 @@ public sealed class PendingPathClaimOrderingTests
         else
         {
             var first = true;
-            _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
                 .Returns(_ =>
                 {
                     _calls.Add("record-dispatch");
@@ -426,7 +432,7 @@ public sealed class PendingPathClaimOrderingTests
         // Arrange — the QA repro, with a real claim store: TryRecordDispatchAsync throws once.
         var claims = new FlowOrchestrator.InMemory.InMemoryFlowRunStore();
         var throwOnce = true;
-        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+        _runStore.TryRecordDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
             .Returns(_ =>
             {
                 if (throwOnce)

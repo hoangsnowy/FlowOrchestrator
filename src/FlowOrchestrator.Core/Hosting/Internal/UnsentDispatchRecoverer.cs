@@ -149,7 +149,7 @@ internal sealed class UnsentDispatchRecoverer
 
         try
         {
-            await _runStore.AnnotateDispatchAsync(row.RunId, row.StepKey, DispatchLedgerMarker.For(jobId), CancellationToken.None).ConfigureAwait(false);
+            await _runStore.AnnotateDispatchAsync(row.RunId, row.StepKey, row.DispatchToken, DispatchLedgerMarker.For(jobId), CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

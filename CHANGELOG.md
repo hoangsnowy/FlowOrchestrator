@@ -29,8 +29,8 @@ options.UseManifestPinning(pin => pin.Pin<OrderFlow>());   // or pin.PinAll(), a
 
 See [Pinning Runs to Their Manifest](docs/articles/manifest-pinning.md).
 
-**Schema:** two new tables (`FlowManifestVersions`, `FlowStepParks`) and three nullable columns (`FlowRuns.ManifestHash`, `FlowRuns.FlowVersion`,
-`FlowServers.HonoursPins`), created at startup whether you pin or not. Hosts of 2.1 can run next to those of 2.2. If you own the DDL yourself, [add
+**Schema:** two new tables (`FlowManifestVersions`, `FlowStepParks`) and four nullable columns (`FlowRuns.ManifestHash`, `FlowRuns.FlowVersion`,
+`FlowServers.HonoursPins`, `FlowStepDispatches.DispatchToken`), created at startup whether you pin or not. Hosts of 2.1 can run next to those of 2.2. If you own the DDL yourself, [add
 them](docs/articles/manifest-pinning.md#storage) before you deploy.
 
 **If you wrote your own store,** it goes on working. To pin runs it has to implement `IFlowManifestPinStore`; a host that asks for pinning without it does not start.
@@ -61,6 +61,17 @@ while the worker still holds the step, as its outcome already was. This affected
 
 When a retried `ForEach` was settled by a late message of one of its children before the retry's own message arrived, that message started the loop once more, in a
 run that was over. The loop stayed `Running` for ever.
+
+### Fixed — a retried step could stay Running when the queue refused it
+
+The worker that hands a step to the queue notes in the database afterwards that it did. When the step had run, failed and been retried before that, the note landed on the
+record of the retry. If the queue refused the retry at that moment, nobody sent it again: the step was marked as sent, and the run stayed `Running` until the host
+started again or somebody cancelled it. The same happened when the first hand-off reached the queue but was reported as failed. Each dispatch has a token of its own now, and what is said about it only counts for its
+own record. This affected 2.1.0 on every runtime and store. It was found by simulation, once in about 160,000 runs, not by a report.
+
+- While hosts of 2.1 and 2.2 run side by side, a host of 2.1 can still do this.
+- **If you wrote your own store,** it goes on working as before. To get the fix, override the overloads of `TryRecordDispatchAsync`, `AnnotateDispatchAsync` and `ReleaseDispatchAsync`
+  that take a token, keep `StepRetry.DispatchToken`, and return a new `UnsentDispatch.DispatchToken` for each row you lease. All or none of them. **If you wrap a built-in store,** forward them.
 
 ### Fixed — the in-memory runtime on a database lost steps when the database was away or the process died
 

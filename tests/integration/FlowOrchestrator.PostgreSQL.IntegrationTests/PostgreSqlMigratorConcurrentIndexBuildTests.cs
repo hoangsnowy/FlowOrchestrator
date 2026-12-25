@@ -120,6 +120,7 @@ public sealed class PostgreSqlMigratorConcurrentIndexBuildTests : IClassFixture<
                     DROP TABLE flow_manifest_versions, flow_step_parks;
                     ALTER TABLE flow_runs DROP COLUMN manifest_hash, DROP COLUMN flow_version;
                     ALTER TABLE flow_servers DROP COLUMN honours_pins;
+                    ALTER TABLE flow_step_dispatches DROP COLUMN dispatch_token;
                     """);
             }
             else
@@ -179,6 +180,7 @@ public sealed class PostgreSqlMigratorConcurrentIndexBuildTests : IClassFixture<
             DROP TABLE flow_manifest_versions, flow_step_parks;
             ALTER TABLE flow_runs DROP COLUMN manifest_hash, DROP COLUMN flow_version;
             ALTER TABLE flow_servers DROP COLUMN honours_pins;
+            ALTER TABLE flow_step_dispatches DROP COLUMN dispatch_token;
             """);
         await InsertRunAsOf21Async(holder, oldRun);
         await using var open = await holder.BeginTransactionAsync();
