@@ -88,6 +88,7 @@ internal sealed class DefaultStepExecutor : IStepExecutor, IStepHandlerLookup
             };
         }
 
+        var inputs = step.Inputs;
         try
         {
             await ResolveInputsAsync(context, flow, step, metadata).ConfigureAwait(false);
@@ -95,7 +96,14 @@ internal sealed class DefaultStepExecutor : IStepExecutor, IStepHandlerLookup
         catch (Exception ex) when (StorageOutage.IsTransient(ex))
         {
             var away = await StorageRetry.RepeatAsync(
-                () => ResolveInputsAsync(context, flow, step, metadata), () => _runStore.GetStepAsync(context.RunId, step.Key), Pause).ConfigureAwait(false);
+                () =>
+                {
+                    // From the start: a value that has been resolved is data, and must not be read as an expression.
+                    step.Inputs = inputs;
+                    return ResolveInputsAsync(context, flow, step, metadata);
+                },
+                () => _outputsRepository.GetStepOutputAsync(context.RunId, step.Key),
+                Pause).ConfigureAwait(false);
             if (away is not null)
             {
                 throw new StepNotRunException(away);

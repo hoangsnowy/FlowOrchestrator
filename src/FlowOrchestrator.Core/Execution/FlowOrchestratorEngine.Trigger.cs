@@ -346,16 +346,23 @@ internal sealed partial class FlowOrchestratorEngine
     private async Task AbandonUnstartedRunAsync(ITriggerContext triggerContext, string idempotencyKey)
     {
         var runId = triggerContext.RunId;
-        try
+        for (var isLast = false; ; isLast = true)
         {
-            await _runControlStore.RequestCancelAsync(runId, "Trigger failed before any step was dispatched.").ConfigureAwait(false);
-            await _runStore.CompleteRunIfActiveAsync(runId, StepStatus.Failed.ToString()).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            // Best-effort compensation on a path that is already failing: logged, never masks the original.
-            EngineLog.IdempotencyKeyReleaseFailed(_logger, ex, runId);
-            return;
+            try
+            {
+                await _runControlStore.RequestCancelAsync(runId, "Trigger failed before any step was dispatched.").ConfigureAwait(false);
+                await _runStore.CompleteRunIfActiveAsync(runId, StepStatus.Failed.ToString()).ConfigureAwait(false);
+                break;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Best-effort compensation on a path that is already failing: logged, never masks the original. Twice, as a connection may just have been cut.
+                EngineLog.IdempotencyKeyReleaseFailed(_logger, ex, runId);
+                if (isLast)
+                {
+                    return;
+                }
+            }
         }
 
         await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey).ConfigureAwait(false);
@@ -477,6 +484,12 @@ internal sealed partial class FlowOrchestratorEngine
             if (run is not null && run.FlowId != triggerContext.Flow.Id)
             {
                 throw new InvalidOperationException($"Run {run.Id} exists already, and belongs to another flow. Nothing was started.");
+            }
+
+            if (run is not null && run.Status != nameof(StepStatus.Running) && !await HasStartedWorkAsync(run.Id).ConfigureAwait(false))
+            {
+                // A runtime delivers a trigger with a fixed id again, whose run was closed when it failed the first time. Nobody would look after the steps of a closed run.
+                throw new InvalidOperationException($"Run {run.Id} was closed as {run.Status} before it had begun. Nothing was started.");
             }
 
             return run is not null;

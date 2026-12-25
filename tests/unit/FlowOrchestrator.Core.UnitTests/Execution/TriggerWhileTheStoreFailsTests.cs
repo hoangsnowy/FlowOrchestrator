@@ -102,6 +102,46 @@ public sealed class TriggerWhileTheStoreFailsTests
     }
 
     [Fact]
+    public async Task ATriggerWithAFixedId_WhoseRunWasClosed_DoesNotStartStepsInIt()
+    {
+        // Arrange - a job of Hangfire keeps the id it was made with. A database refuses the id the second time; the in-memory store does not, so the refusal is simulated.
+        var sim = await StartAsync();
+        var runId = Guid.NewGuid();
+        await sim.Store.StartRunAsync(FlowId, "Flow", runId, "manual", null, null);
+        await sim.Store.CompleteRunAsync(runId, "Failed");
+        sim.ShouldFail = static (call, after) => call == nameof(IFlowRunStore.StartRunAsync) && !after;
+
+        // Act
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sim.TriggerDirectlyAsync(0, runId));
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.Empty(sim.Executions);
+        Assert.Equal("Failed", sim.RunStatus(runId));
+    }
+
+    [Theory]
+    [InlineData(nameof(IFlowRunControlStore.RequestCancelAsync))]
+    [InlineData(nameof(IFlowRunStore.CompleteRunIfActiveAsync))]
+    public async Task ARunThatWasRecorded_AndCannotBeClosedAtTheFirstTry_StillFreesItsKey(string failing)
+    {
+        // Arrange
+        var sim = await StartAsync();
+        var tries = 0;
+        sim.ShouldFail = (call, after) => !after && (call == nameof(IFlowRunControlStore.ConfigureRunAsync) || (call == failing && tries++ == 0));
+        var runId = Guid.NewGuid();
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, runId, Key));
+        sim.ShouldFail = null;
+
+        // Act
+        var again = await sim.TriggerDirectlyAsync(0, Guid.NewGuid(), Key);
+
+        // Assert
+        Assert.Equal("Failed", sim.RunStatus(runId));
+        Assert.False(again.Duplicate);
+    }
+
+    [Fact]
     public async Task AKeyThatCannotBeReleasedAtTheFirstTry_IsFreeAllTheSame()
     {
         // Arrange - otherwise the repeated request is answered with the run that never started

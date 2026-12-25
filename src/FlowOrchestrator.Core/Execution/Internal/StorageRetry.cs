@@ -10,39 +10,39 @@ internal static class StorageRetry
 {
     private static readonly TimeSpan[] Pauses = [TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(400), TimeSpan.FromMilliseconds(1500)];
 
-    /// <summary>Makes the call again, up to three times.</summary>
+    /// <summary>Makes the call again, up to three times, and a last time when the storage turns out to be there after that.</summary>
     /// <param name="call">The call that has just failed for the moment.</param>
-    /// <param name="probe">A small read, which succeeds when the storage is there.</param>
+    /// <param name="probe">A small read from the same storage, which succeeds when that is there.</param>
     /// <param name="pause">Waits between two tries.</param>
     /// <returns><see langword="null"/> once the call has succeeded; the last failure when the storage is away.</returns>
-    /// <remarks>Throws what the call throws when that is no passing failure, or when it is one and the probe succeeds.</remarks>
-    public static async ValueTask<Exception?> RepeatAsync(Func<ValueTask> call, Func<Task> probe, Func<TimeSpan, Task> pause)
+    /// <remarks>Throws what the call throws when that is no passing failure, or when it fails the last time as well.</remarks>
+    public static async ValueTask<Exception?> RepeatAsync(Func<ValueTask> call, Func<ValueTask<object?>> probe, Func<TimeSpan, Task> pause)
     {
-        for (var tries = 0; ; tries++)
+        Exception? last = null;
+        foreach (var length in Pauses)
         {
-            await pause(Pauses[tries]).ConfigureAwait(false);
+            await pause(length).ConfigureAwait(false);
             try
             {
                 await call().ConfigureAwait(false);
                 return null;
             }
-            catch (Exception ex) when (StorageOutage.IsTransient(ex) && tries < Pauses.Length - 1)
-            {
-                // Once more.
-            }
             catch (Exception ex) when (StorageOutage.IsTransient(ex))
             {
-                try
-                {
-                    await probe().ConfigureAwait(false);
-                }
-                catch (Exception away) when (StorageOutage.IsTransient(away))
-                {
-                    return ex;
-                }
-
-                throw;
+                last = ex;
             }
         }
+
+        try
+        {
+            _ = await probe().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (StorageOutage.IsTransient(ex))
+        {
+            return last;
+        }
+
+        await call().ConfigureAwait(false);
+        return null;
     }
 }

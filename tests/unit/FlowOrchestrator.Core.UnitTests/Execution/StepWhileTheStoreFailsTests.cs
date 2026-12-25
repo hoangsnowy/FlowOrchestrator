@@ -25,7 +25,7 @@ public sealed class StepWhileTheStoreFailsTests
     private sealed class RefusedValue(string call) : DbException($"{call}: invalid text.");
 
     /// <summary>The store is away: the call fails each time, and so does the small read that asks whether it is there.</summary>
-    private static Func<string, bool, bool> Away(string during) => (call, after) => !after && (call == during || call == nameof(IFlowRunStore.GetStepAsync));
+    private static Func<string, bool, bool> Away(string during) => (call, after) => !after && (call == during || call == nameof(IOutputsRepository.GetStepOutputAsync));
 
     /// <param name="hasLeases">Whether steps run under leases, and a message whose handling failed is delivered again.</param>
     private static async Task<(InterleavingSim Sim, Guid RunId)> StartAsync(bool hasLeases = true)
@@ -142,6 +142,70 @@ public sealed class StepWhileTheStoreFailsTests
         Assert.Equal(StepStatus.Pending, Assert.Single(during).Value);
         Assert.Equal("TimedOut", sim.RunStatus(runId));
         Assert.Empty(sim.Executions);
+    }
+
+    [Fact]
+    public async Task ASaveThatSucceedsOnceTheStoreAnswers_EndsTheStep()
+    {
+        // Arrange - connections are cut again and again: four saves fail, the small read succeeds, and so does the fifth save
+        var (sim, runId) = await StartAsync();
+        var saves = 0;
+        sim.ShouldFail = (call, after) => call == nameof(IOutputsRepository.SaveStepOutputAsync) && !after && ++saves <= 4;
+
+        // Act
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.Equal("Succeeded", sim.RunStatus(runId));
+        Assert.Equal(["a", "b"], sim.Executions.Select(e => e.Key));
+    }
+
+    [Fact]
+    public async Task ASignalWaitThatCannotBeReadAgainAndAgain_KeepsItsWait_WhenTheSweepSendsIt()
+    {
+        // Arrange - its first look registered the wait; from its third lease on, a message counts as one that finishes earlier work, and the store is still away then
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false, faultRate: 1e-9) { SignalsAreRemote = true, SignalTimeoutSeconds = 3600 };
+        await sim.StartReplicaAsync(0, Flow(FlowId, "1", new StepCollection { ["s"] = new StepMetadata { Type = WaitForSignalHandler.StepTypeName } }), recover: false);
+        var runId = Guid.NewGuid();
+        await sim.TriggerDirectlyAsync(0, runId);
+        sim.Drain(workers: 1, budget: 2);
+        var before = await sim.Signals.GetWaiterAsync(runId, "s");
+        sim.ShouldFail = static (call, after) => call == nameof(IFlowSignalStore.GetWaiterAsync) && !after;
+        sim.Drain(workers: 1, budget: 12);
+        var status = sim.Statuses(runId)["s"];
+        sim.Violations.Clear();
+        sim.ShouldFail = null;
+
+        // Act - the runtime has given its message up
+        sim.DropMessages();
+        await sim.SweepUnsentAsync(0);
+        sim.Drain(workers: 1, budget: 2);
+
+        // Assert
+        Assert.NotNull(before);
+        Assert.Equal(StepStatus.Pending, status);
+        Assert.Equal(before!.ExpiresAt, (await sim.Signals.GetWaiterAsync(runId, "s"))!.ExpiresAt);
+    }
+
+    [Fact]
+    public async Task ALoopWhoseOutputWasSavedWithoutAnAnswer_IsNotTakenForOneThatADeployHasChanged()
+    {
+        // Arrange - a changed loop reads all of its iterations at the end of each
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false, faultRate: 1e-9) { OutputsAreRemote = true };
+        await sim.StartReplicaAsync(0, Flow(FlowId, "1", new StepCollection { ["each"] = Loop(1, new StepCollection { ["x"] = Work() }) }), recover: false);
+        var runId = Guid.NewGuid();
+        await sim.TriggerDirectlyAsync(0, runId);
+        var saves = 0;
+        sim.ShouldFail = (call, after) => call == nameof(IOutputsRepository.SaveStepOutputAsync) && after && saves++ == 0;
+
+        // Act
+        sim.Drain(workers: 1, budget: 1);
+        var output = System.Text.Json.JsonSerializer.Serialize(await sim.Outputs.GetStepOutputAsync(runId, "each"));
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.DoesNotContain("mixed", output, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("Succeeded", sim.RunStatus(runId));
     }
 
     [Fact]

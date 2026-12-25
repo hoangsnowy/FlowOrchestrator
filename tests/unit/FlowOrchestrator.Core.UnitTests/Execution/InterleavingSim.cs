@@ -471,6 +471,17 @@ internal sealed class InterleavingSim
         Drain(workers);
     }
 
+    /// <summary>The runtime gives up every message it holds.</summary>
+    public void DropMessages() => _queue.Clear();
+
+    /// <summary>One pass of the sweep for unsent steps, an hour from now.</summary>
+    /// <param name="replica">The host whose sweep it is.</param>
+    public Task SweepUnsentAsync(int replica)
+    {
+        _clock.Now += TimeSpan.FromHours(1);
+        return new UnsentDispatchRecoverer(Store, new FlowRegistry([_replicas[replica].Flow]), _dispatcher, _outputs, NullLogger.Instance).RecoverAsync(TimeSpan.FromMinutes(1), CancellationToken.None);
+    }
+
     /// <summary>Fails the current call when the seed says so.</summary>
     /// <param name="call">The method called.</param>
     /// <param name="afterEffect">Whether the call has taken effect.</param>
