@@ -142,6 +142,7 @@ red without any extra configuration.
 | `flow_step_poll_attempts` | counter | attempts | `flow_id`, `step_key` |
 | `flow_step_dispatch_duration_ms` | histogram | ms | `runtime` (`hangfire` / `in_memory` / `service_bus`), `mode` (`enqueue` / `schedule`), `outcome` (`ok` / `error`) — how long the runtime adapter took to accept a dispatch. Compare p50 with p95 per runtime to see whether a trigger-latency tail sits on the broker / job store (#192). The InMemory runtime only times `enqueue`; its `schedule` returns before doing any work. |
 | `flow_step_claim_lost` | counter | attempts | `flow_id`, `step_key` |
+| `flow_step_parked` | counter | steps | `flow_id`, `reason` (`MissingHandler` / `VersionMissing` / `IntegrityMismatch`) — a step of a [pinned run](manifest-pinning.md) that the current deployment cannot run (2.2) |
 | `flow_signal_wait_ms` | histogram | ms | `flow_id`, `step_key`, `signal_name` — recorded by `FlowSignalDispatcher` on delivery |
 | `flow_cron_lag_ms` | histogram | ms | `flow_id`, `trigger_key`, `runtime` (`hangfire` / `in_memory`) — gap between scheduled fire and actual dispatch. The Service Bus runtime does not currently emit cron-lag samples. |
 | `webhook_received_total` | counter | webhooks | `flow`, `result` (`accepted` / `rejected` / `off`), `scheme` — emitted on every webhook receive (v1.25) |
@@ -203,6 +204,7 @@ LogEvents.DispatchEnqueued           = 3000
 LogEvents.PendingRescheduleLedgerTaken       = 3007   // Pending reschedule found its ledger row taken; dispatched anyway (v1.33+)
 LogEvents.ResumedSignalDeliveredWhileClaimed = 3008   // signal found by the post-release re-check; resume enqueued (v1.33+)
 LogEvents.SignalRecheckFailed                = 3009   // post-release waiter re-check failed; step falls back to its safety net (v1.33+)
+// 3130 / 3132 = in-memory runtime: a step could not be handled and was given up until the next start (error) / is delivered again (warning, 2.2).
 LogEvents.StepLeaseTakenOver                 = 3030   // a delivery took over a step whose worker stopped renewing its lease (2.0) — warning
 LogEvents.StepLeaseLost                      = 3031   // an attempt found its lease taken over; its outcome was discarded (2.0) — warning
 LogEvents.StepLeasePinFailed                 = 3032   // a loop step parked on its barrier could not make its lease permanent (2.0) — warning
@@ -215,6 +217,18 @@ LogEvents.StepLeasePinFailed                 = 3032   // a loop step parked on i
 // 7216–7220 = background build of the open-step index (IX_FlowSteps_RunId_Open / ix_flow_steps_run_id_open, 2.0):
 //        building, built, failed (the completion gate stays correct, only slower), left to another host, and
 //        7220 (SQL Server, warning) a large FlowSteps table on an edition without online builds — build it by hand.
+LogEvents.OtherHostsIgnorePins               = 1021   // this host pins runs, another live host does not honour pins (2.2) — warning
+LogEvents.HostIgnoresPins                    = 1022   // pinned runs are in flight, and this host ignores pins (2.2) — error
+LogEvents.PinnedRunsOfUnknownFlows           = 1024   // pinned runs whose flow this host does not register (2.2) — warning
+LogEvents.StepParked                         = 3041   // a step of a pinned run cannot run in this deployment; it is tried again (2.2) — warning
+LogEvents.ManifestIntegrityMismatch          = 3042   // the stored text of a manifest version does not match its hash (2.2) — error
+LogEvents.RunBlocked                         = 3043   // a step has been parked for ParkReportAfter (2.2) — error, once per park
+LogEvents.RunUnpinned                        = 3044   // an operator released a run from its version (2.2)
+LogEvents.ParkTimedOut                       = 3049   // a run is ended because a step was parked for ParkTimeout (2.2) — warning
+// 1020, 1023, 1025–1027, 3040, 3045–3048, 5070–5075 = further pinning events: a flow is pinned, two manifests under one version name, handlers
+//        or versions missing at startup, a pin that could not be read, the sweep of parked steps. The messages say what to do.
+// 7221 = SQL Server / PostgreSQL migration: adding the columns for pinned runs waits for a transaction that uses the table; tried again (2.2).
+// 7222 = SQL Server / PostgreSQL migration: another host is creating the schema at the same time; tried again (2.2).
 // 7210 = SQL Server migration pass chosen as a deadlock victim (another host migrating or building an index
 //        online); the idempotent pass is retried, up to 5 times (2.0.1) — warning.
 //        These are emitted by internal source-generated loggers; filter on EventId.Id.
@@ -237,6 +251,7 @@ ConflictingKeyFields          = 4011   // both webhookHmacKey and webhookSecret 
 SignatureSchemeUnknown        = 4012   // webhookSignatureScheme names a scheme nothing can verify — error
 
 // Dashboard API storage events (4200–4299 reserved, 2.0.1+), emitted by the internal DashboardStorageLog.
+ParksNotWoken                 = 4210   // a cancelled run's parked steps could not be made due at once; it ends a little later (2.2) — warning
 StorageUnavailable            = 4200   // a request answered 503 + Retry-After: the storage failed transiently — warning
 ```
 
@@ -423,7 +438,7 @@ When enabled, `FlowRetentionHostedService` runs on the configured interval and c
 
 **Nothing cascades.** The per-run tables carry no foreign key to `FlowRuns`, so `CleanupAsync` deletes each one explicitly, inside one transaction, for every run whose `CompletedAt` is older than the cutoff:
 
-`FlowStepClaims` · `FlowStepLeases` · `FlowStepDispatches` · `FlowSignalWaiters` · `FlowRunControls` · `FlowIdempotencyKeys` · `FlowOutputs` · `FlowStepAttempts` · `FlowSteps` · `FlowRuns`
+`FlowStepClaims` · `FlowStepLeases` · `FlowStepDispatches` · `FlowStepParks` · `FlowLoopProgress` · `FlowSignalWaiters` · `FlowRunControls` · `FlowIdempotencyKeys` · `FlowOutputs` · `FlowStepAttempts` · `FlowSteps` · `FlowRuns`
 (PostgreSQL: the `flow_*` snake_case equivalents.) A `FlowEvents` table left over from 1.x is not touched; see [Migrating to 2.0](migrating-to-2.0.md#step-8--database).
 
 > [!WARNING]

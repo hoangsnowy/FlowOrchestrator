@@ -31,4 +31,7 @@ internal sealed record InMemoryStepEnvelope(
     /// when no activity was current at dispatch time.
     /// </summary>
     public ActivityContext? ParentTraceContext { get; init; }
+
+    /// <summary>How often the message has been delivered already, without success.</summary>
+    public int Deliveries { get; init; }
 }

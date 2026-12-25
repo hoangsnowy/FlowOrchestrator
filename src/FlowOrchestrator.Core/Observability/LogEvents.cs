@@ -158,4 +158,28 @@ public static class LogEvents
 
     /// <summary>The lease of a loop step parked on its barrier could not be made permanent.</summary>
     public static readonly EventId StepLeasePinFailed = new(3032, nameof(StepLeasePinFailed));
+
+    /// <summary>This host pins runs, and another live host executes steps of pinned runs from its own manifest.</summary>
+    public static readonly EventId OtherHostsIgnorePins = new(1021, nameof(OtherHostsIgnorePins));
+
+    /// <summary>This host does not honour pinned runs, and pinned runs of its flows are in flight.</summary>
+    public static readonly EventId HostIgnoresPins = new(1022, nameof(HostIgnoresPins));
+
+    /// <summary>Pinned runs are in flight whose flow this host does not register.</summary>
+    public static readonly EventId PinnedRunsOfUnknownFlows = new(1024, nameof(PinnedRunsOfUnknownFlows));
+
+    /// <summary>A step of a pinned run was parked: this deployment has no handler for it, or not the run's manifest version.</summary>
+    public static readonly EventId StepParked = new(3041, nameof(StepParked));
+
+    /// <summary>The stored text of a manifest version does not match its hash. Its runs are blocked rather than executed.</summary>
+    public static readonly EventId ManifestIntegrityMismatch = new(3042, nameof(ManifestIntegrityMismatch));
+
+    /// <summary>A step has been parked for longer than <see cref="Configuration.ManifestPinningOptions.ParkReportAfter"/>. Logged once for each park.</summary>
+    public static readonly EventId RunBlocked = new(3043, nameof(RunBlocked));
+
+    /// <summary>An operator released a run from the manifest version it was pinned to.</summary>
+    public static readonly EventId RunUnpinned = new(3044, nameof(RunUnpinned));
+
+    /// <summary>A run is ended as timed out because a step was parked for <see cref="Configuration.ManifestPinningOptions.ParkTimeout"/>.</summary>
+    public static readonly EventId ParkTimedOut = new(3049, nameof(ParkTimedOut));
 }

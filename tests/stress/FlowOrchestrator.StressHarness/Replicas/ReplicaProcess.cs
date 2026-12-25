@@ -34,6 +34,10 @@ internal static class WorkerHost
                 services.AddStepHandler<PollTwiceStepHandler>(PollTwiceStepHandler.TypeName);
                 services.AddStepHandler<FlakyStepHandler>(FlakyStepHandler.TypeName);
                 services.AddStepHandler<PauseStepHandler>(PauseStepHandler.TypeName);
+                if (options.ManifestVersion != WorkerFlows.VersionWithoutRetiredHandler)
+                {
+                    services.AddStepHandler<WorkStepHandler>(WorkerFlows.RetiredTypeName);
+                }
 
                 // Built-in WaitForSignal executions are not harness handlers, so record them from an engine
                 // decorator: the coordinator counts safety-net re-invocations and the step's final resume.
@@ -203,6 +207,11 @@ internal sealed class ReplicaProcess : IAsyncDisposable
         if (options.ServiceBusConnectionString is { } sb)
         {
             args.AddRange(["--servicebus", sb]);
+        }
+
+        if (options.Pinned)
+        {
+            args.Add("--pinned");
         }
 
         if (options.ParkInterval is { } park)

@@ -41,12 +41,12 @@ public sealed class InMemoryRunnerJobIdTests
 
     /// <summary>
     /// The engine ends a late message early when it knows that another one executed the step, because that one is delivered again
-    /// if it failed. This runtime does not do that, so the late message has to do the work.
+    /// if it failed. One that was given up is not, so a late message has to do the work.
     /// </summary>
     [Fact]
-    public async Task AfterAMessageFailed_LaterOnesCarryNoId()
+    public async Task AfterAMessageWasGivenUp_LaterOnesCarryNoId()
     {
-        // Arrange - the store does not answer while the first message is handled.
+        // Arrange - the store does not answer while the first message is handled, and this runner cannot deliver it again.
         var seen = Channel.CreateUnbounded<string?>();
         var calls = 0;
         await using var host = await StartAsync(context =>

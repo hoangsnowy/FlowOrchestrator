@@ -34,7 +34,7 @@ public sealed class PostgreSqlFlowServerStoreTests : IClassFixture<PostgreSqlFix
         await BackdateAsync(id, TimeSpan.FromMinutes(1));
 
         // Act
-        await _store.UpsertServerAsync(Server(id, activeSteps: 5, flows: 3) with { StartedAt = DateTimeOffset.MinValue, Runtime = "ServiceBus" });
+        await _store.UpsertServerAsync(Server(id, activeSteps: 5, flows: 3) with { StartedAt = DateTimeOffset.MinValue, Runtime = "ServiceBus", HonoursPins = true });
         var updated = await FindAsync(id);
 
         // Assert
@@ -42,6 +42,7 @@ public sealed class PostgreSqlFlowServerStoreTests : IClassFixture<PostgreSqlFix
         Assert.True(updated.LastHeartbeatAt > updated.StartedAt);
         Assert.Equal(5, updated.ActiveStepCount);
         Assert.Equal(3, updated.FlowCount);
+        Assert.True(updated.HonoursPins);
         Assert.Equal("ServiceBus", updated.Runtime);
         Assert.Equal("host-a", updated.MachineName);
         Assert.Equal(4242, updated.ProcessId);

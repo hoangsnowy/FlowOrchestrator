@@ -2,6 +2,7 @@ using System.Diagnostics;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Configuration;
 using FlowOrchestrator.Core.Execution;
+using FlowOrchestrator.Core.Execution.Internal;
 using FlowOrchestrator.Core.Notifications;
 using FlowOrchestrator.Core.Observability;
 using FlowOrchestrator.Core.Storage;
@@ -42,6 +43,19 @@ public readonly record struct ForEachRunCounts(
     public double CallsPerCompletion => (double)StoreCalls / StepExecutions;
 }
 
+/// <summary>What a benchmarked host does about pinned runs.</summary>
+public enum PinMode
+{
+    /// <summary>No <c>UseManifestPinning()</c>.</summary>
+    Off,
+
+    /// <summary>Honours pins; this run has none.</summary>
+    Honoured,
+
+    /// <summary>The run is pinned.</summary>
+    Pinned
+}
+
 /// <summary>
 /// Runs <c>prepare → ForEach(items){ c0 → c1 } → done</c> — the stress harness's <c>foreach-scaling</c>
 /// shape — through the real <see cref="FlowOrchestratorEngine"/> on the in-memory store, with a FIFO
@@ -66,7 +80,8 @@ public sealed class ForEachRunDriver
     /// <summary>Builds a driver for one run.</summary>
     /// <param name="items">Iterations the ForEach runs.</param>
     /// <param name="concurrencyLimit">The loop's <see cref="LoopStepMetadata.ConcurrencyLimit"/>.</param>
-    public ForEachRunDriver(int items, int concurrencyLimit)
+    /// <param name="pinning">What the host does about pinned runs.</param>
+    public ForEachRunDriver(int items, int concurrencyLimit, PinMode pinning = PinMode.Off)
     {
         _items = items;
         _concurrencyLimit = concurrencyLimit;
@@ -87,7 +102,15 @@ public sealed class ForEachRunDriver
             new FlowObservabilityOptions { EnableOpenTelemetry = false },
             new FlowOrchestratorTelemetry(),
             NullLogger<FlowOrchestratorEngine>.Instance,
-            NoopFlowEventNotifier.Instance);
+            NoopFlowEventNotifier.Instance,
+            pinStore: pinning == PinMode.Off ? null : CountingStoreProxy<IFlowManifestPinStore>.Wrap(_store, _counter),
+            manifests: pinning == PinMode.Off ? null : new PinnedManifests(Options(pinning), NullLogger<PinnedManifests>.Instance));
+    }
+
+    private static ManifestPinningOptions Options(PinMode pinning)
+    {
+        var options = new ManifestPinningOptions { Enabled = true };
+        return pinning == PinMode.Pinned ? options.PinAll() : options;
     }
 
     /// <summary>Triggers the run, drains every dispatched step in FIFO order, and returns the counts.</summary>

@@ -6,6 +6,82 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added — pin the runs of a flow to the manifest they started on (#279)
+
+Until now a run always followed the latest manifest: deploy a changed flow, and the runs in flight went on with the new steps. You can now pin a flow, so
+that its runs finish on the steps, inputs, `RunAfter` and `When` clauses they started with, and new runs get the new ones:
+
+```csharp
+options.UseManifestPinning(pin => pin.Pin<OrderFlow>());   // or pin.PinAll(), and pin.FollowLatest<ReportFlow>() for exceptions
+```
+
+**It is off by default, and your runs behave as before until you turn it on.** Handlers are not pinned: an old run calls the handler you have deployed now.
+
+- **Turning it on takes two deploys:** first `UseManifestPinning()` on every host that shares the database, then the version that names the flows. A host
+  that does not honour pins, 2.1 and older included, runs the steps of a pinned run from its own manifest. Turning it off takes two as well.
+- A step that the current deployment cannot run, because its handler or its version is missing, is **parked**: tried again by itself, reported after 15 minutes (Error
+  3043, the `run.blocked` event, the dashboard and `GET /flows/api/runs/blocked`), and never failed or lost. Deploy what is missing, or unpin or cancel the run.
+- The dashboard shows the version of a run, draws its graph from that version, says what a blocked run waits for, and lets an operator unpin it.
+- Who may deliver a restricted signal to a pinned run: the restriction that the latest version has on the same step, whether tighter or wider, or else the run's own. Removing a
+  restriction, or renaming its step, does not open the runs in flight.
+- **Before you pin a flow, check its handlers:** in a pinned run `flow` is not an instance of your flow class (use `flow.GetRegisteredDefinition()`), and whole numbers in
+  untyped inputs are `long`.
+
+See [Pinning Runs to Their Manifest](docs/articles/manifest-pinning.md).
+
+**Schema:** two new tables (`FlowManifestVersions`, `FlowStepParks`) and three nullable columns (`FlowRuns.ManifestHash`, `FlowRuns.FlowVersion`,
+`FlowServers.HonoursPins`), created at startup whether you pin or not. Hosts of 2.1 can run next to those of 2.2. If you own the DDL yourself, [add
+them](docs/articles/manifest-pinning.md#storage) before you deploy.
+
+**If you wrote your own store,** it goes on working. To pin runs it has to implement `IFlowManifestPinStore`; a host that asks for pinning without it does not start.
+
+### Added — testing what a deploy does to a run in flight
+
+`FlowTestHost` can now stop at a step and deploy the next version of the flow over the same stores: `StartRunAsync`, `WaitForStepAsync`, `SignalAsync` and
+`DeployAsync<TNext>`. It works for pinned and unpinned flows. See [Testing](docs/articles/testing.md#7-a-deploy-while-a-run-is-in-flight).
+
+### Fixed — hosts that started together on a new version could fail to start
+
+When several hosts started at the same moment on a database that lacked tables of the new version, all of them tried to create the tables, and all but one could stop with an error
+("There is already an object named …", or a unique violation in the PostgreSQL catalog). Starting them again helped. In a test with four hosts at the same instant, about seven of ten
+starts failed. A host now goes on when another one was faster. This affected SQL Server and PostgreSQL, new installations as well as upgrades that add tables, 2.1.0 and older included.
+**While you upgrade to 2.2, only the hosts of 2.2 create tables, so they have the fix already.**
+
+### Fixed — a worker that was held up could undo a step that another worker had finished
+
+A worker that stood still for longer than its lease lasts (one minute), after it had taken a step and before it recorded the start, wrote that start when it went on.
+Another worker had taken the step over meanwhile, and perhaps finished it. The step was then `Running` again with nobody to run it, and the run could stay
+`Running` until somebody cancelled it. The same worker could also record a finished step as skipped when the run had just been cancelled. The start is now only recorded
+while the worker still holds the step, as its outcome already was. This affected every runtime and store since 2.0, and was found by simulation, not by a report.
+
+- **If you wrote your own store,** override `IFlowRunStore.TryRecordLeasedStepStartAsync`; the default implementation checks nothing. **If you wrap a
+  built-in store,** forward it.
+
+### Fixed — retrying a loop that had just ended could leave it Running
+
+When a retried `ForEach` was settled by a late message of one of its children before the retry's own message arrived, that message started the loop once more, in a
+run that was over. The loop stayed `Running` for ever.
+
+### Fixed — the in-memory runtime on a database lost steps when the database was away or the process died
+
+Hangfire and Service Bus deliver such steps again by themselves.
+
+- **A step whose message could not be handled,** because a call to the database failed, was dropped, and its run stayed `Running` until the host started again, in rare cases for ever. The runtime now delivers the
+  message again, after 1, 2, 4, 8 and 16 seconds and then every 30 seconds, ten times in all, as Hangfire does (Warning 3132). Only then it gives up (Error 3130). After an
+  outage of more than a minute, a step that polls can be checked twice as often until it ends.
+- **A process that died at an unlucky moment** could leave a `ForEach` half done for good: when it had started an iteration but sent only some of its first steps, or had taken the first step but not
+  begun it, when an iteration was between two steps while others had taken the free `ConcurrencyLimit` slots, or when a waiting step had just lost its entry in the dispatch ledger. Startup recovery now goes on with all of them.
+
+### Fixed — steps of a ForEach shared one copy of a literal item
+
+With items written into the manifest as objects or lists, every iteration got the same instance. A handler that changed its item changed it for the others, and for every
+later run of the process. Each step now gets its own copy of an item that is a `Dictionary<string, object?>`, a `List<object?>`, an array or JSON. Other collection types and your own classes
+are still shared. Items that come from the trigger or from another step were not affected.
+
+### Fixed — the graph of a run could be that of another run
+
+On the dashboard, going from one run straight to another one, by *Re-run* or a link, kept the graph of the first until you went back to the list.
+
 ## [2.1.0] - 2026-12-24
 
 Retrying a failed step while something else happens to its run. Three new members in the store interfaces, each with a default

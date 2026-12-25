@@ -268,7 +268,8 @@ public class FlowRunRecoveryHostedServiceTests
         await CreateSut().StartAsync(default);
 
         // Assert
-        Assert.Empty(_dispatcher.ReceivedCalls());
+        await _dispatcher.DidNotReceiveWithAnyArgs().EnqueueStepAsync(default!, default!, default!, default);
+        await _dispatcher.DidNotReceiveWithAnyArgs().ScheduleStepAsync(default!, default!, default!, default, default);
         await _runStore.DidNotReceiveWithAnyArgs().CompleteRunAsync(default, default!);
     }
 

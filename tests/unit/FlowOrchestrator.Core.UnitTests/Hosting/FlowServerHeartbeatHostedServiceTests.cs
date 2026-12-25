@@ -58,6 +58,23 @@ public sealed class FlowServerHeartbeatHostedServiceTests : IAsyncDisposable
         Assert.False(string.IsNullOrEmpty(heartbeat.Version));
     }
 
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task Tells_the_other_hosts_whether_this_one_honours_pinned_runs(bool? enabled, bool expected)
+    {
+        // Arrange
+        var service = CreateService(pinning: enabled is { } on ? new ManifestPinningOptions { Enabled = on } : null);
+
+        // Act
+        await service.StartAsync(CancellationToken.None);
+        var heartbeat = await _store.NextUpsertAsync();
+
+        // Assert
+        Assert.Equal(expected, heartbeat.HonoursPins);
+    }
+
     [Fact]
     public async Task Heartbeats_again_each_time_the_interval_elapses()
     {
@@ -238,7 +255,7 @@ public sealed class FlowServerHeartbeatHostedServiceTests : IAsyncDisposable
         Assert.Equal(expected, name);
     }
 
-    private FlowServerHeartbeatHostedService CreateService(FlowRegistry? flows = null, IFlowServerStore? store = null, bool registerStore = true)
+    private FlowServerHeartbeatHostedService CreateService(FlowRegistry? flows = null, IFlowServerStore? store = null, bool registerStore = true, ManifestPinningOptions? pinning = null)
     {
         var services = new ServiceCollection();
         services.AddSingleton<IStepDispatcher, RecordingStepDispatcher>();
@@ -254,7 +271,8 @@ public sealed class FlowServerHeartbeatHostedServiceTests : IAsyncDisposable
             _options,
             flows ?? FlowRegistry.Empty,
             NullLogger<FlowServerHeartbeatHostedService>.Instance,
-            _time);
+            _time,
+            pinning);
         return _service;
     }
 

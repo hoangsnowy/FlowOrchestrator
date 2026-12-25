@@ -44,6 +44,22 @@ internal sealed class CountingFlowRunStore(IFlowRunStore inner, StoreCallCounter
     }
 
     /// <inheritdoc/>
+    public async Task RecordStepStartAsync(Guid runId, string stepKey, string stepType, string? inputJson, string? jobId, string? serverId)
+    {
+        var t = StoreCallCounter.Begin();
+        try { await inner.RecordStepStartAsync(runId, stepKey, stepType, inputJson, jobId, serverId).ConfigureAwait(false); }
+        finally { c.End(P + nameof(RecordStepStartAsync), t); }
+    }
+
+    /// <inheritdoc/>
+    public async Task<bool> TryRecordLeasedStepStartAsync(StepLease lease, string stepType, string? inputJson, string? jobId, string? serverId)
+    {
+        var t = StoreCallCounter.Begin();
+        try { return await inner.TryRecordLeasedStepStartAsync(lease, stepType, inputJson, jobId, serverId).ConfigureAwait(false); }
+        finally { c.End(P + nameof(TryRecordLeasedStepStartAsync), t); }
+    }
+
+    /// <inheritdoc/>
     public async Task RecordStepCompleteAsync(Guid runId, string stepKey, string status, string? outputJson, string? errorMessage)
     {
         var t = StoreCallCounter.Begin();

@@ -16,6 +16,7 @@
     <Compile Include="..\..\unit\FlowOrchestrator.Core.UnitTests\Execution\EngineInterleavingTests.cs" Link="Execution\EngineInterleavingTests.cs" />
     <Compile Include="..\..\unit\FlowOrchestrator.Core.UnitTests\Execution\DuplicateDeliveryInterleavingTests.cs" Link="Execution\DuplicateDeliveryInterleavingTests.cs" />
     <Compile Include="..\..\unit\FlowOrchestrator.Core.UnitTests\Execution\RetryAndFaultFuzzTests.cs" Link="Execution\RetryAndFaultFuzzTests.cs" />
+    <Compile Include="..\..\unit\FlowOrchestrator.Core.UnitTests\Execution\PinnedRunFuzzTests.cs" Link="Execution\PinnedRunFuzzTests.cs" />
   </ItemGroup>
 
   <ItemGroup>

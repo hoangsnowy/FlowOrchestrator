@@ -105,7 +105,7 @@ public sealed class RetryAndFaultFuzzTests
     }
 
     /// <summary>The versions of one flow, each with a random body.</summary>
-    private static List<IFlowDefinition> Versions(Random random, string shape, int count)
+    internal static List<IFlowDefinition> Versions(Random random, string shape, int count)
     {
         var limit = random.Next(1, 4);
         var items = random.Next(1, 5);
@@ -127,7 +127,7 @@ public sealed class RetryAndFaultFuzzTests
     }
 
     /// <summary>Runs until nothing is queued, while the other versions are deployed, steps are retried, and time passes.</summary>
-    private static async Task InterleaveAsync(InterleavingSim sim, List<IFlowDefinition> flows, Guid runId)
+    internal static async Task InterleaveAsync(InterleavingSim sim, List<IFlowDefinition> flows, Guid runId, bool stalls = false)
     {
         var random = sim.Random;
         var held = new List<(IStepInstance Step, string MessageId)>();
@@ -150,7 +150,7 @@ public sealed class RetryAndFaultFuzzTests
             if (random.Next(120) == 0)
             {
                 // A minute passes. Workers that are alive renew their leases; then a host sweeps.
-                await LetTimePassAsync(sim, flows[random.Next(deployed)]);
+                await LetTimePassAsync(sim, flows[random.Next(deployed)], stalls && random.Next(3) == 0);
             }
 
             var stepped = (held.Count == 0 || random.Next(150) != 0) && sim.Step(workers: 3);
@@ -166,7 +166,7 @@ public sealed class RetryAndFaultFuzzTests
             }
         }
 
-        if (deployed < flows.Count)
+        for (; deployed < flows.Count; deployed++)
         {
             await sim.StartReplicaAsync(deployed, flows[deployed], recover: false);
         }
@@ -187,7 +187,7 @@ public sealed class RetryAndFaultFuzzTests
         List<(IStepInstance Step, string MessageId)> held)
     {
         var random = sim.Random;
-        var steps = flows[replica].Manifest.Steps;
+        var steps = flows[sim.Pinning.Enabled ? 0 : replica].Manifest.Steps;
         var queued = sim.QueuedKeys;
         var failed = sim.Statuses(runId)
             .Where(p => p.Value == StepStatus.Failed && steps.FindStep(p.Key) is not null && (random.Next(12) == 0 || queued.Any(q => IsAfter(steps, q, p.Key))))
@@ -208,11 +208,11 @@ public sealed class RetryAndFaultFuzzTests
         return true;
     }
 
-    private static string Rows(InterleavingSim sim, Guid runId)
+    internal static string Rows(InterleavingSim sim, Guid runId)
         => string.Join(" ", sim.Statuses(runId).OrderBy(row => row.Key, StringComparer.Ordinal).Select(row => $"{row.Key}={row.Value}"));
 
     /// <summary>How the end of a run contradicts its own rows.</summary>
-    private static async Task<List<string>> WrongEndAsync(InterleavingSim sim, IFlowDefinition flow, Guid runId, string shape)
+    internal static async Task<List<string>> WrongEndAsync(InterleavingSim sim, IFlowDefinition flow, Guid runId, string shape)
     {
         var bad = new List<string>();
         var rows = sim.Statuses(runId);
@@ -246,16 +246,20 @@ public sealed class RetryAndFaultFuzzTests
     }
 
     /// <summary>A private part of the simulation that only this test reaches into.</summary>
-    private static T Field<T>(InterleavingSim sim, string name)
+    internal static T Field<T>(InterleavingSim sim, string name)
         => (T)typeof(InterleavingSim).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(sim)!;
 
-    private static async Task LetTimePassAsync(InterleavingSim sim, IFlowDefinition flow)
+    /// <summary>A minute and a half goes by, and a host sweeps.</summary>
+    /// <param name="sim">The simulation.</param>
+    /// <param name="flow">The version of the host that sweeps.</param>
+    /// <param name="stalls">Whether every worker stands still meanwhile: it does not renew its leases, and goes on when they are over.</param>
+    internal static async Task LetTimePassAsync(InterleavingSim sim, IFlowDefinition flow, bool stalls = false)
     {
         var clock = Field<ManualClock>(sim, "_clock");
         for (var i = 0; i < 2; i++)
         {
             clock.Now += TimeSpan.FromSeconds(45);
-            if (Field<StepLeaseKeeper?>(sim, "_keeper") is { } keeper)
+            if (!stalls && Field<StepLeaseKeeper?>(sim, "_keeper") is { } keeper)
             {
                 await keeper.RenewAsync(sim.Store);
             }
@@ -264,8 +268,9 @@ public sealed class RetryAndFaultFuzzTests
         var registry = new FlowRegistry([flow]);
         var dispatcher = Field<IStepDispatcher>(sim, "_dispatcher");
         var outputs = Field<IOutputsRepository>(sim, "_outputs");
-        sim.Start(() => new UnsentDispatchRecoverer(sim.Store, registry, dispatcher, outputs, NullLogger.Instance).RecoverAsync(TimeSpan.FromMinutes(1), CancellationToken.None));
+        sim.Start(async () => sim.Resent += await new UnsentDispatchRecoverer(sim.Store, registry, dispatcher, outputs, NullLogger.Instance).RecoverAsync(TimeSpan.FromMinutes(1), CancellationToken.None));
         sim.Start(() => new ExpiredStepLeaseRecoverer(sim.Store, registry, dispatcher, outputs, NullLogger.Instance).RecoverAsync(TimeSpan.FromMinutes(1), CancellationToken.None));
+        sim.SweepParks(flow);
     }
 
     private static bool IsAfter(StepCollection steps, string key, string dependency)
@@ -273,7 +278,7 @@ public sealed class RetryAndFaultFuzzTests
             && steps.FindStep(key) is { } step && step.RunAfter.ContainsKey(dependency[(dependency.LastIndexOf('.') + 1)..])
             && key[..(key.LastIndexOf('.') + 1)] == dependency[..(dependency.LastIndexOf('.') + 1)];
 
-    private static int Stable(string text) => text.Aggregate(17, (hash, c) => ((hash * 31) + c) & 0xFFFFFF);
+    internal static int Stable(string text) => text.Aggregate(17, (hash, c) => ((hash * 31) + c) & 0xFFFFFF);
 
     private static StepCollection Body(Random random, string[] names, bool nested)
     {

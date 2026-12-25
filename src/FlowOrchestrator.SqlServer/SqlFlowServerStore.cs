@@ -15,7 +15,7 @@ namespace FlowOrchestrator.SqlServer;
 internal sealed class SqlFlowServerStore : IFlowServerStore
 {
     private const string Columns = """
-        ServerId, MachineName, ProcessId, Runtime, Version, StartedAt, LastHeartbeatAt, ActiveStepCount, FlowCount
+        ServerId, MachineName, ProcessId, Runtime, Version, StartedAt, LastHeartbeatAt, ActiveStepCount, FlowCount, HonoursPins
         """;
 
     private readonly string _connectionString;
@@ -41,10 +41,10 @@ internal sealed class SqlFlowServerStore : IFlowServerStore
             ON target.ServerId = source.ServerId
             WHEN MATCHED THEN
                 UPDATE SET MachineName = @MachineName, ProcessId = @ProcessId, Runtime = @Runtime, Version = @Version,
-                           LastHeartbeatAt = SYSDATETIMEOFFSET(), ActiveStepCount = @ActiveStepCount, FlowCount = @FlowCount
+                           LastHeartbeatAt = SYSDATETIMEOFFSET(), ActiveStepCount = @ActiveStepCount, FlowCount = @FlowCount, HonoursPins = @HonoursPins
             WHEN NOT MATCHED THEN
-                INSERT (ServerId, MachineName, ProcessId, Runtime, Version, StartedAt, LastHeartbeatAt, ActiveStepCount, FlowCount)
-                VALUES (@ServerId, @MachineName, @ProcessId, @Runtime, @Version, SYSDATETIMEOFFSET(), SYSDATETIMEOFFSET(), @ActiveStepCount, @FlowCount);
+                INSERT (ServerId, MachineName, ProcessId, Runtime, Version, StartedAt, LastHeartbeatAt, ActiveStepCount, FlowCount, HonoursPins)
+                VALUES (@ServerId, @MachineName, @ProcessId, @Runtime, @Version, SYSDATETIMEOFFSET(), SYSDATETIMEOFFSET(), @ActiveStepCount, @FlowCount, @HonoursPins);
             """,
             new
             {
@@ -55,6 +55,7 @@ internal sealed class SqlFlowServerStore : IFlowServerStore
                 server.Version,
                 server.ActiveStepCount,
                 server.FlowCount,
+                server.HonoursPins,
             },
             cancellationToken: cancellationToken)).ConfigureAwait(false);
     }

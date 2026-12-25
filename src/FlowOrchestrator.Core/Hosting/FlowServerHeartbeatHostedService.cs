@@ -51,6 +51,7 @@ internal sealed class FlowServerHeartbeatHostedService : BackgroundService
     private readonly ILogger<FlowServerHeartbeatHostedService> _logger;
     private readonly TimeProvider _timeProvider;
     private readonly int _beatsPerPurge;
+    private readonly bool _honoursPins;
     private string? _runtime;
     private volatile bool _storeFound;
     private bool _registeredLogged;
@@ -62,13 +63,15 @@ internal sealed class FlowServerHeartbeatHostedService : BackgroundService
     /// <param name="flows">The registered flows, counted on each heartbeat.</param>
     /// <param name="logger">Logger.</param>
     /// <param name="timeProvider">Clock of the heartbeat timer; <see cref="TimeProvider.System"/> when <see langword="null"/>.</param>
+    /// <param name="pinning">Tells whether this host honours pinned runs.</param>
     public FlowServerHeartbeatHostedService(
         IServiceScopeFactory scopeFactory,
         StepLeaseKeeper keeper,
         FlowServerOptions options,
         FlowRegistry flows,
         ILogger<FlowServerHeartbeatHostedService> logger,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        ManifestPinningOptions? pinning = null)
     {
         _scopeFactory = scopeFactory;
         _keeper = keeper;
@@ -76,6 +79,7 @@ internal sealed class FlowServerHeartbeatHostedService : BackgroundService
         _flows = flows;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _honoursPins = pinning is { Enabled: true };
         _beatsPerPurge = BeatsPerPurge(options.HeartbeatInterval, options.PurgeAfter);
     }
 
@@ -260,6 +264,7 @@ internal sealed class FlowServerHeartbeatHostedService : BackgroundService
         Version = CoreVersion,
         ActiveStepCount = _keeper.HeldCount,
         FlowCount = _flows.Flows.Count,
+        HonoursPins = _honoursPins,
     };
 
     private async Task RemoveSelfAsync(CancellationToken cancellationToken)

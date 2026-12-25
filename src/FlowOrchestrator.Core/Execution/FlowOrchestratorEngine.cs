@@ -53,6 +53,9 @@ internal sealed partial class FlowOrchestratorEngine : IFlowOrchestrator, IRunTi
     private readonly IFlowSignalStore? _signalStore;
     private readonly StepLeaseKeeper? _leaseKeeper;
     private readonly string? _serverId;
+    private readonly IFlowManifestPinStore? _pinStore;
+    private readonly PinnedManifests? _manifests;
+    private readonly IStepHandlerLookup? _handlers;
 
     /// <summary>Initialises the engine with all required and optional dependencies.</summary>
     /// <remarks>
@@ -72,6 +75,10 @@ internal sealed partial class FlowOrchestratorEngine : IFlowOrchestrator, IRunTi
     /// taken over by the next delivery. <c>AddFlowOrchestrator</c> registers it; without it (a hand-built engine),
     /// claims never expire, as in 1.x.
     /// </para>
+    /// <para>
+    /// <paramref name="pinStore"/> and <paramref name="manifests"/> let the engine honour pinned runs (<c>UseManifestPinning()</c>); without them
+    /// every run follows the registered manifest.
+    /// </para>
     /// </remarks>
     public FlowOrchestratorEngine(
         IStepDispatcher dispatcher,
@@ -90,7 +97,9 @@ internal sealed partial class FlowOrchestratorEngine : IFlowOrchestrator, IRunTi
         ILogger<FlowOrchestratorEngine> logger,
         IFlowEventNotifier eventNotifier,
         IFlowSignalStore? signalStore = null,
-        StepLeaseKeeper? leaseKeeper = null)
+        StepLeaseKeeper? leaseKeeper = null,
+        IFlowManifestPinStore? pinStore = null,
+        PinnedManifests? manifests = null)
     {
         _dispatcher = dispatcher;
         _graphPlanner = graphPlanner;
@@ -111,6 +120,9 @@ internal sealed partial class FlowOrchestratorEngine : IFlowOrchestrator, IRunTi
         _leaseKeeper = leaseKeeper is { Duration: not null } ? leaseKeeper : null;
         // Stamped on every attempt this process starts, leases on or off: maps the attempt to its server.
         _serverId = leaseKeeper?.OwnerId;
+        _pinStore = pinStore;
+        _manifests = manifests;
+        _handlers = stepExecutor as IStepHandlerLookup;
         _whenEvaluator = new WhenClauseEvaluator(outputsRepository, runStore);
     }
 

@@ -17,7 +17,7 @@ internal sealed class PostgreSqlFlowServerStore : IFlowServerStore
     private const string Columns = """
         server_id AS "ServerId", machine_name AS "MachineName", process_id AS "ProcessId", runtime AS "Runtime",
         version AS "Version", started_at AS "StartedAt", last_heartbeat_at AS "LastHeartbeatAt",
-        active_step_count AS "ActiveStepCount", flow_count AS "FlowCount"
+        active_step_count AS "ActiveStepCount", flow_count AS "FlowCount", honours_pins AS "HonoursPins"
         """;
 
     private readonly string _connectionString;
@@ -37,8 +37,8 @@ internal sealed class PostgreSqlFlowServerStore : IFlowServerStore
         await using var conn = new NpgsqlConnection(_connectionString);
         await conn.ExecuteAsync(new CommandDefinition(
             """
-            INSERT INTO flow_servers (server_id, machine_name, process_id, runtime, version, started_at, last_heartbeat_at, active_step_count, flow_count)
-            VALUES (@ServerId, @MachineName, @ProcessId, @Runtime, @Version, NOW(), NOW(), @ActiveStepCount, @FlowCount)
+            INSERT INTO flow_servers (server_id, machine_name, process_id, runtime, version, started_at, last_heartbeat_at, active_step_count, flow_count, honours_pins)
+            VALUES (@ServerId, @MachineName, @ProcessId, @Runtime, @Version, NOW(), NOW(), @ActiveStepCount, @FlowCount, @HonoursPins)
             ON CONFLICT (server_id) DO UPDATE SET
                 machine_name      = EXCLUDED.machine_name,
                 process_id        = EXCLUDED.process_id,
@@ -46,7 +46,8 @@ internal sealed class PostgreSqlFlowServerStore : IFlowServerStore
                 version           = EXCLUDED.version,
                 last_heartbeat_at = NOW(),
                 active_step_count = EXCLUDED.active_step_count,
-                flow_count        = EXCLUDED.flow_count
+                flow_count        = EXCLUDED.flow_count,
+                honours_pins      = EXCLUDED.honours_pins
             """,
             new
             {
@@ -57,6 +58,7 @@ internal sealed class PostgreSqlFlowServerStore : IFlowServerStore
                 server.Version,
                 server.ActiveStepCount,
                 server.FlowCount,
+                server.HonoursPins,
             },
             cancellationToken: cancellationToken)).ConfigureAwait(false);
     }

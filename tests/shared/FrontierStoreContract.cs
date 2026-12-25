@@ -12,7 +12,11 @@ namespace FlowOrchestrator.Testing.Shared;
 /// <param name="Runtime">Runtime store.</param>
 /// <param name="Control">Run-control store.</param>
 /// <param name="Outputs">Outputs repository.</param>
-internal sealed record FrontierStores(IFlowRunStore Run, IFlowRunRuntimeStore Runtime, IFlowRunControlStore Control, IOutputsRepository Outputs);
+internal sealed record FrontierStores(IFlowRunStore Run, IFlowRunRuntimeStore Runtime, IFlowRunControlStore Control, IOutputsRepository Outputs)
+{
+    /// <summary>The run store in its role for pinned runs; every built-in one has it.</summary>
+    public IFlowManifestPinStore Pins => (IFlowManifestPinStore)Run;
+}
 
 /// <summary>
 /// The store contract behind the frontier continuation (#189 P0-1) — the keyed status read, the open-row

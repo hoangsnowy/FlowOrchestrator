@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Npgsql;
@@ -81,12 +82,8 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
         {
             await using var conn = new NpgsqlConnection(_connectionString);
             await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
-
-            await using (var cmd = conn.CreateCommand())
-            {
-                cmd.CommandText = MigrationSql;
-                await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            }
+            await CreateSchemaAsync(conn, cancellationToken).ConfigureAwait(false);
+            await AddPinColumnsAsync(conn, cancellationToken).ConfigureAwait(false);
 
             // The open-step index is always built in the background; the run-search index only with pg_trgm.
             var trigram = await TryCreateTrigramIndexesAsync(conn, cancellationToken).ConfigureAwait(false);
@@ -102,6 +99,39 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
             throw;
         }
     }
+
+    /// <summary>How many times a pass that ran into another host's is started again.</summary>
+    internal const int MigrationConflictAttempts = 60;
+
+    /// <summary>Creates what the schema lacks, and starts over when another host does the same at that moment.</summary>
+    /// <param name="conn">An open connection.</param>
+    /// <param name="cancellationToken">Host start-up cancellation.</param>
+    /// <remarks>
+    /// <c>IF NOT EXISTS</c> does not help hosts that start together on a new version: all of them find a table missing, and all but the first fail on the catalog's unique
+    /// indexes once that one has committed. The pass is one transaction, so the next one finds everything there.
+    /// </remarks>
+    private async Task CreateSchemaAsync(NpgsqlConnection conn, CancellationToken cancellationToken)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await using var cmd = conn.CreateCommand();
+                cmd.CommandText = MigrationSql;
+                await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (PostgresException ex) when (IsConflictWithAnotherHost(ex) && attempt < MigrationConflictAttempts)
+            {
+                LogMigrationConflict(ex.MessageText);
+                await Task.Delay(Random.Shared.Next(20, 200), cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static bool IsConflictWithAnotherHost(PostgresException exception) => exception.SqlState
+        is PostgresErrorCodes.UniqueViolation or PostgresErrorCodes.DuplicateTable or PostgresErrorCodes.DuplicateColumn or PostgresErrorCodes.DuplicateObject
+        or PostgresErrorCodes.DeadlockDetected;
 
     /// <summary>Cancels a background index build that is still running (PostgreSQL leaves it INVALID; the next start rebuilds it).</summary>
     /// <param name="cancellationToken">Host shutdown budget.</param>
@@ -391,6 +421,12 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
     [LoggerMessage(EventId = 7214, Level = LogLevel.Warning, Message = "UseRunSearchIndex() is not implemented on PostgreSQL and is ignored: deep search uses the pg_trgm indexes on flow_steps.")]
     private partial void LogTokenIndexNotSupported();
 
+    [LoggerMessage(EventId = 7222, Level = LogLevel.Information, Message = "Another host is creating the schema at the same time ({Reason}). Trying again.")]
+    private partial void LogMigrationConflict(string reason);
+
+    [LoggerMessage(EventId = 7221, Level = LogLevel.Information, Message = "Adding the columns for pinned runs has to wait for a transaction that is using flow_runs or flow_servers: {Reason}. Trying again.")]
+    private partial void LogPinColumnsWaiting(string reason);
+
     // Every CREATE INDEX / ADD COLUMN below goes through EnsureIndex / EnsureColumn: see EnsureIndex for why a
     // plain IF NOT EXISTS is not enough. CREATE TABLE IF NOT EXISTS takes no lock on an existing table.
     internal static readonly string MigrationSql = $"""
@@ -616,7 +652,82 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
 
         -- The server that ran each attempt (2.0); NULL on skips and on rows written before the column existed.
         {EnsureColumn("flow_step_attempts", "server_id", "VARCHAR(128) NULL")}
+
+        -- Pinned runs (2.2): the versions of each flow's steps. snapshot_json is hashed again when it is read, so it is TEXT, which
+        -- keeps it as written; JSONB would not.
+        CREATE TABLE IF NOT EXISTS flow_manifest_versions (
+            flow_id        UUID         NOT NULL,
+            manifest_hash  VARCHAR(64)  NOT NULL,
+            flow_version   VARCHAR(64)  NOT NULL,
+            format_version SMALLINT     NOT NULL,
+            snapshot_json  TEXT         NOT NULL,
+            created_at     TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (flow_id, manifest_hash)
+        );
+
+        -- Steps of pinned runs that this deployment cannot run, with the message that was to start them. Normally empty.
+        CREATE TABLE IF NOT EXISTS flow_step_parks (
+            run_id          UUID         NOT NULL,
+            step_key        VARCHAR(256) NOT NULL,
+            park_id         UUID         NOT NULL,
+            flow_id         UUID         NOT NULL,
+            step_type       VARCHAR(256) NOT NULL,
+            inputs_json     TEXT         NULL,
+            principal_id    TEXT         NULL,
+            reason          SMALLINT     NOT NULL,
+            detail          VARCHAR(512) NULL,
+            first_parked_at TIMESTAMPTZ  NOT NULL,
+            next_attempt_at TIMESTAMPTZ  NOT NULL,
+            woken_at        TIMESTAMPTZ  NULL,
+            reported_at     TIMESTAMPTZ  NULL,
+            PRIMARY KEY (run_id, step_key)
+        );
+        {EnsureIndex("flow_step_parks", "ix_flow_step_parks_next_attempt_at", "(next_attempt_at)")}
         """;
+
+    /// <summary>
+    /// The columns 2.2 adds to tables of earlier versions. Not part of <see cref="MigrationSql"/>: adding a column needs the whole table for a moment,
+    /// and while that request waits for a transaction that is open on <c>flow_runs</c>, every other statement on the table waits behind it.
+    /// <see cref="AddPinColumnsAsync"/> gives up after a short wait and tries again. <c>manifest_hash</c> is NULL for a run that follows the latest
+    /// manifest; without a default, no row is rewritten.
+    /// </summary>
+    internal static readonly string PinColumnsSql = $"""
+        SET LOCAL lock_timeout = '2s';
+        {EnsureColumn("flow_runs", "manifest_hash", "VARCHAR(64) NULL")}
+        {EnsureColumn("flow_runs", "flow_version", "VARCHAR(64) NULL")}
+        {EnsureColumn("flow_servers", "honours_pins", "BOOLEAN NULL")}
+        """;
+
+    /// <summary>How long <see cref="AddPinColumnsAsync"/> goes on trying.</summary>
+    private static readonly TimeSpan PinColumnsTimeout = TimeSpan.FromMinutes(1);
+
+    /// <summary>Adds the columns of <see cref="PinColumnsSql"/>, again and again while a table is busy.</summary>
+    /// <param name="conn">An open connection.</param>
+    /// <param name="cancellationToken">Host start-up cancellation.</param>
+    /// <remarks>On a schema that has them, one round trip that locks nothing.</remarks>
+    private async Task AddPinColumnsAsync(NpgsqlConnection conn, CancellationToken cancellationToken)
+    {
+        var started = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            try
+            {
+                await using var transaction = await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+                await using var cmd = conn.CreateCommand();
+                cmd.Transaction = transaction;
+                cmd.CommandText = PinColumnsSql;
+                await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (PostgresException ex) when (ex.SqlState is PostgresErrorCodes.LockNotAvailable or PostgresErrorCodes.DeadlockDetected
+                && Stopwatch.GetElapsedTime(started) < PinColumnsTimeout)
+            {
+                LogPinColumnsWaiting(ex.MessageText);
+                await Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
 
     // Trigram (pg_trgm) GIN indexes for substring run-search acceleration. Run separately
     // from MigrationSql via TryCreateTrigramIndexesAsync because CREATE EXTENSION may be denied

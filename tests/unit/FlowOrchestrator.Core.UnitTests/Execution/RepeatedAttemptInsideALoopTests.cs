@@ -647,7 +647,7 @@ public sealed partial class RepeatedAttemptInsideALoopTests
         var rowBeforeStart = "none";
         rig.BeforeCall = async (method, args) =>
         {
-            if (method == nameof(IFlowRunStore.RecordStepStartAsync) && "each.0.d".Equals(args[1]))
+            if (IsStartOf("each.0.d", method, args))
             {
                 rig.BeforeCall = null;
                 rig.Current = old;

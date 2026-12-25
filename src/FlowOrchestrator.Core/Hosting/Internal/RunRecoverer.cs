@@ -27,6 +27,7 @@ internal sealed class RunRecoverer
     private readonly WhenSkipGate _whenGate;
     private readonly ILogger _logger;
     private readonly TimeSpan? _orphanedClaimTimeout;
+    private readonly IFlowManifestPinStore? _pinStore;
 
     /// <summary>Step type recorded for a redelivered step whose key the manifest no longer contains.</summary>
     private const string UnknownStepType = "Unknown";
@@ -43,6 +44,7 @@ internal sealed class RunRecoverer
     /// Age past which a claim with no step status row is released before the run is evaluated;
     /// <see langword="null"/> or non-positive turns the release off.
     /// </param>
+    /// <param name="pinStore">Knows which steps are parked; those are left to the park sweep.</param>
     public RunRecoverer(
         IFlowRunStore runStore,
         IFlowRunRuntimeStore runtimeStore,
@@ -51,7 +53,8 @@ internal sealed class RunRecoverer
         IOutputsRepository outputsRepository,
         WhenSkipGate whenGate,
         ILogger logger,
-        TimeSpan? orphanedClaimTimeout = null)
+        TimeSpan? orphanedClaimTimeout = null,
+        IFlowManifestPinStore? pinStore = null)
     {
         _runStore = runStore;
         _runtimeStore = runtimeStore;
@@ -61,6 +64,7 @@ internal sealed class RunRecoverer
         _whenGate = whenGate;
         _logger = logger;
         _orphanedClaimTimeout = orphanedClaimTimeout is { } timeout && timeout > TimeSpan.Zero ? timeout : null;
+        _pinStore = pinStore;
     }
 
     /// <summary>
@@ -69,23 +73,11 @@ internal sealed class RunRecoverer
     /// status from <see cref="RunTerminationClassifier.ComputeTerminalStatus"/>.
     /// </summary>
     /// <param name="run">The active run record being recovered.</param>
-    /// <param name="flow">The flow definition matching <paramref name="run"/>.</param>
+    /// <param name="flow">What <paramref name="run"/> is executed from: its own version when it is pinned.</param>
     /// <param name="ct">Cancellation token from the host's <c>StartAsync</c>.</param>
     public async Task RecoverRunAsync(FlowRunRecord run, IFlowDefinition flow, CancellationToken ct)
     {
-        // Orphaned claims first (RFC 2.0 S1b): a worker that died between winning a claim and writing the
-        // step's first status row left a claim that makes every later attempt exit and keeps the run in
-        // flight for ever. Releasing it (with its ledger row) makes the step plain "ready, never
-        // dispatched", which the pass below re-dispatches. A blocked or When-skipped step orphaned the same
-        // way stays without a row; the zombie check below then closes the run on the statuses it has.
-        if (_orphanedClaimTimeout is { } orphanAge)
-        {
-            var released = await _runtimeStore.ReleaseOrphanedClaimsAsync(run.Id, orphanAge).ConfigureAwait(false);
-            if (released.Count > 0)
-            {
-                HostingLog.RecoveryReleasedOrphanedClaims(_logger, released.Count, run.Id, string.Join(", ", released));
-            }
-        }
+        await ReleaseOrphanedClaimsAsync(run.Id).ConfigureAwait(false);
 
         var statuses = await _runtimeStore.GetStepStatusesAsync(run.Id).ConfigureAwait(false);
         var ledger = await _runStore.GetDispatchedStepKeysAsync(run.Id).ConfigureAwait(false);
@@ -106,7 +98,7 @@ internal sealed class RunRecoverer
         // A non-durable runtime (the in-process channel) lost every queued and delayed step with the process
         // that held it, while the ledger rows survived in the store. Without this pass the sweep below reads
         // those rows as "already in the runtime queue" and skips the steps for good.
-        if (ledger.Count > 0 && _dispatcher.LosesQueuedStepsOnRestart)
+        if (statuses.Count + ledger.Count > 0 && _dispatcher.LosesQueuedStepsOnRestart)
         {
             var redelivery = await RedeliverLostQueuedStepsAsync(ctx, flow, run, statuses, ledger).ConfigureAwait(false);
             recovered += redelivery.Dispatched;
@@ -291,6 +283,49 @@ internal sealed class RunRecoverer
     }
 
     /// <summary>
+    /// Sends the queued steps of a run again whose manifest version is not available. Nothing else can be decided about it: each of the steps is parked
+    /// when it is delivered, and goes on once the version is back.
+    /// </summary>
+    /// <param name="run">The active run record being recovered.</param>
+    /// <param name="registered">The registered flow, for the runtime to find the run's flow by.</param>
+    /// <remarks>
+    /// Only does something on a runtime whose queue does not survive a restart. Claims that a dead worker left behind stay: releasing one takes its ledger row along,
+    /// and nobody here can send the step again. With its claim the sweep of expired leases finds it.
+    /// </remarks>
+    public async Task RedeliverWithoutManifestAsync(FlowRunRecord run, IFlowDefinition registered)
+    {
+        if (_dispatcher.LosesQueuedStepsOnRestart)
+        {
+            var statuses = await _runtimeStore.GetStepStatusesAsync(run.Id).ConfigureAwait(false);
+            var ledger = await _runStore.GetDispatchedStepKeysAsync(run.Id).ConfigureAwait(false);
+            await RedeliverLostQueuedStepsAsync(await BuildContextAsync(run).ConfigureAwait(false), registered, run, statuses, ledger).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Releases the claims of the run that a worker left behind which died between winning a claim and writing the step's first status row (RFC 2.0 S1b).
+    /// </summary>
+    /// <param name="runId">The run.</param>
+    /// <remarks>
+    /// Such a claim makes every later attempt exit and keeps the run in flight for ever. Releasing it (with its ledger row) makes the step plain "ready,
+    /// never dispatched", which the caller dispatches again. A blocked or When-skipped step orphaned the same way stays without a row; the zombie check
+    /// then closes the run on the statuses it has.
+    /// </remarks>
+    private async Task ReleaseOrphanedClaimsAsync(Guid runId)
+    {
+        if (_orphanedClaimTimeout is not { } orphanAge)
+        {
+            return;
+        }
+
+        var released = await _runtimeStore.ReleaseOrphanedClaimsAsync(runId, orphanAge).ConfigureAwait(false);
+        if (released.Count > 0)
+        {
+            HostingLog.RecoveryReleasedOrphanedClaims(_logger, released.Count, runId, string.Join(", ", released));
+        }
+    }
+
+    /// <summary>
     /// Returns whether <paramref name="stepKey"/> may start now under the <see cref="LoopStepMetadata.ConcurrencyLimit"/>
     /// of the loop it belongs to: its iteration is already at work, or the loop has a free slot, which it then takes.
     /// </summary>
@@ -302,8 +337,8 @@ internal sealed class RunRecoverer
     /// <returns><see langword="true"/> for a step outside any parked loop, and for one that fits the limit.</returns>
     /// <remarks>
     /// An iteration is at work when a step anywhere below it is Running or Pending, or is dispatched and has no row
-    /// yet. A step held back is not lost: with every slot taken, an iteration is at work, and the continuation of its
-    /// last step picks up the next one. O(steps in the run) once per loop, at startup only.
+    /// yet; in a loop that no deploy has changed also when it was interrupted (<see cref="AddInterruptedIterations"/>). A step held back is not lost: with every
+    /// slot taken, an iteration is at work, and the continuation of its last step picks up the next one. O(steps in the run) once per loop, at startup only.
     /// </remarks>
     private static bool TryTakeLoopSlot(
         IFlowDefinition flow,
@@ -320,11 +355,7 @@ internal sealed class RunRecoverer
             return true;
         }
 
-        if (!iterationsAtWork.TryGetValue(scope.ScopeKey, out var atWork))
-        {
-            iterationsAtWork[scope.ScopeKey] = atWork = LoopAdmission.IterationsAtWork(scope.ScopeKey, statuses, dispatched);
-        }
-
+        var atWork = IterationsAtWork(scope.ScopeKey, statuses, dispatched, iterationsAtWork);
         if (atWork.Contains(scope.Index))
         {
             return true;
@@ -338,6 +369,49 @@ internal sealed class RunRecoverer
         atWork.Add(scope.Index);
         return true;
     }
+
+    private static HashSet<int> IterationsAtWork(
+        string loopKey, IReadOnlyDictionary<string, StepStatus> statuses, HashSet<string> dispatched, Dictionary<string, HashSet<int>> iterationsAtWork)
+    {
+        if (!iterationsAtWork.TryGetValue(loopKey, out var atWork))
+        {
+            iterationsAtWork[loopKey] = atWork = LoopAdmission.IterationsAtWork(loopKey, statuses, dispatched);
+        }
+
+        return atWork;
+    }
+
+    /// <summary>
+    /// Counts the iterations of an unchanged loop that had a slot when the process died, and are not over, as at work, also when none of their steps is under way:
+    /// they keep the slot. Nobody else would go on with them, because a slot that becomes free goes to the iteration after the last one that has begun.
+    /// </summary>
+    /// <remarks>
+    /// An iteration without a trace, before one that has begun, had been sent too; its claim was released just now with its ledger row. In a loop whose body a deploy
+    /// has changed, an iteration that finished without a new step looks like an interrupted one; the engine looks through such a loop one by one.
+    /// </remarks>
+    private static void AddInterruptedIterations(
+        IScopedStep scoped, string loopKey, int iterations, IReadOnlyDictionary<string, StepStatus> statuses, HashSet<int> atWork)
+    {
+        var last = iterations - 1;
+        while (last >= 0 && !atWork.Contains(last) && !LoopAdmission.HasAnyRow(scoped, loopKey, last, statuses))
+        {
+            last--;
+        }
+
+        atWork.UnionWith(Enumerable.Range(0, last + 1).Where(index => !LoopAdmission.IsIterationSettled(scoped, loopKey, index, statuses)));
+    }
+
+    /// <summary>
+    /// The entry steps that an iteration at work is missing, because the process that started it died between two of them. Not found otherwise: while none of the
+    /// iteration's steps has a row, the graph evaluation does not know of it, and the admission takes it for started.
+    /// </summary>
+    private static IEnumerable<LoopAdmissionRequest> MissingEntrySteps(
+        IScopedStep scoped, string loopKey, int iterations, HashSet<int> atWork, IReadOnlyDictionary<string, StepStatus> statuses, HashSet<string> dispatched)
+        => from index in atWork.Where(index => index < iterations).Order()
+           from entry in LoopAdmission.EntrySteps(scoped)
+           let key = $"{loopKey}.{index}.{entry.Key}"
+           where !statuses.ContainsKey(key) && !dispatched.Contains(key)
+           select new LoopAdmissionRequest(index, key, entry.Value);
 
     /// <summary>Records every removed loop that nothing in flight can finish as <see cref="StepStatus.Skipped"/>.</summary>
     /// <param name="flow">The flow being recovered.</param>
@@ -418,12 +492,17 @@ internal sealed class RunRecoverer
             // Everything this pass dispatches in the loop belongs to this version's body. A replica of the version that
             // started the loop must know, or it takes an iteration started here for one with its own entry steps.
             var bodyVersion = LoopBarrier.ReadBodyVersion(output);
-            if (!string.Equals(bodyVersion, LoopBodyVersion.Of(scoped.Steps), StringComparison.Ordinal))
+            if (string.Equals(bodyVersion, LoopBodyVersion.Of(scoped.Steps), StringComparison.Ordinal))
+            {
+                AddInterruptedIterations(scoped, loopKey, iterations, statuses, IterationsAtWork(loopKey, statuses, dispatched, iterationsAtWork));
+            }
+            else
             {
                 await LoopBarrier.MarkMixedAsync(ctx, flow, loopKey, iterations, bodyVersion, _outputsRepository, _logger).ConfigureAwait(false);
             }
 
-            var requests = LoopAdmission.NextAdmissions(loopMetadata, loopKey, iterations, statuses, dispatched);
+            var missing = MissingEntrySteps(scoped, loopKey, iterations, IterationsAtWork(loopKey, statuses, dispatched, iterationsAtWork), statuses, dispatched).ToList();
+            var requests = missing.Concat(LoopAdmission.NextAdmissions(loopMetadata, loopKey, iterations, statuses, dispatched));
             foreach (var request in requests)
             {
                 // The gate finds unstarted iterations by their entry steps, which a deploy may have changed: an iteration
@@ -474,14 +553,14 @@ internal sealed class RunRecoverer
     /// <param name="ledger">Keys holding a dispatch-ledger row.</param>
     /// <returns>The number of steps re-enqueued and the number whose re-enqueue threw.</returns>
     /// <remarks>
-    /// The ledger row already exists, so no second row is recorded: the step goes straight to the runtime.
+    /// The ledger row normally exists already; for a step with an open row and none, it is recorded first. Then the step goes straight to the runtime.
     /// "Dispatch many, execute once" still holds — if the step is delivered twice (another replica sharing
     /// the store still holds it in its own channel), the execution claim lets only one attempt run. A claimed
     /// step is left alone: its claimer is either still running it or orphaned, and orphaned claims are released
     /// by the pass above once they are old enough. <c>When</c> is not re-evaluated: a ledgered step passed its
     /// <c>When</c> gate when it was scheduled. A ledgered key missing from the manifest is redelivered as well, so
     /// the engine records it removed instead of the run waiting on it for ever. Cost: one claim point-lookup per
-    /// ledgered, not-yet-terminal key — once per active run at startup.
+    /// ledgered or open, not-yet-terminal key — once per active run at startup.
     /// </remarks>
     private async Task<(int Dispatched, int Failed)> RedeliverLostQueuedStepsAsync(
         IExecutionContext ctx,
@@ -493,7 +572,13 @@ internal sealed class RunRecoverer
         var redelivered = 0;
         var failed = 0;
 
-        foreach (var stepKey in ledger)
+        // A parked step is in the ledger as well. Its message is in the store and comes from the park sweep; a second one could start a second chain of polls.
+        var hasParks = _pinStore is not null && (await _pinStore.GetRunPinAsync(run.Id).ConfigureAwait(false)).HasParks;
+
+        // Also a step that is waiting, or whose start is recorded, and that has no ledger row and no owner: the process died after a call had failed, before the message
+        // could be delivered again. Every step that is really at work is claimed.
+        var unledgered = statuses.Where(pair => pair.Value is StepStatus.Pending or StepStatus.Running && !ledger.Contains(pair.Key)).Select(static pair => pair.Key);
+        foreach (var stepKey in ledger.Concat(unledgered))
         {
             var hasRow = statuses.TryGetValue(stepKey, out var status);
             if (hasRow && status != StepStatus.Pending && status != StepStatus.Running)
@@ -501,7 +586,8 @@ internal sealed class RunRecoverer
                 continue;  // terminal
             }
 
-            if (await _runtimeStore.IsStepClaimedAsync(run.Id, stepKey).ConfigureAwait(false))
+            if (await _runtimeStore.IsStepClaimedAsync(run.Id, stepKey).ConfigureAwait(false)
+                || (hasParks && await _pinStore!.GetParkIdAsync(run.Id, stepKey).ConfigureAwait(false) is not null))
             {
                 continue;
             }
@@ -525,7 +611,13 @@ internal sealed class RunRecoverer
 
             try
             {
+                if (!ledger.Contains(stepKey) && !await _runStore.TryRecordDispatchAsync(run.Id, stepKey, CancellationToken.None).ConfigureAwait(false))
+                {
+                    continue; // a worker has just scheduled it
+                }
+
                 // CancellationToken.None: the ledger row is already durable (RFC 2.0 P-1(d)).
+                ReservedInputs.Stamp(flow, step);
                 var jobId = await _dispatcher.EnqueueStepAsync(ctx, flow, step, CancellationToken.None).ConfigureAwait(false);
                 redelivered++;
                 HostingLog.RecoveryRedeliveredLostStep(_logger, stepKey, run.Id);
@@ -596,6 +688,7 @@ internal sealed class RunRecoverer
         // not reach the dispatch. A shutdown that cancelled it here would abort the hand-off after the row
         // was recorded. Cancellation is honoured above, before the row is written, and by the host loop
         // between runs.
+        ReservedInputs.Stamp(flow, step);
         string? jobId;
         try
         {

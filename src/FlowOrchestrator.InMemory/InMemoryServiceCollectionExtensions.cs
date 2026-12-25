@@ -25,6 +25,7 @@ public static class InMemoryServiceCollectionExtensions
         builder.Services.AddSingleton<IFlowRunRuntimeStore>(sp => sp.GetRequiredService<InMemoryFlowRunStore>());
         builder.Services.AddSingleton<IFlowRunControlStore>(sp => sp.GetRequiredService<InMemoryFlowRunStore>());
         builder.Services.AddSingleton<IFlowRetentionStore>(sp => sp.GetRequiredService<InMemoryFlowRunStore>());
+        builder.Services.AddSingleton<IFlowManifestPinStore>(sp => sp.GetRequiredService<InMemoryFlowRunStore>());
 
         builder.Services.AddSingleton<InMemoryOutputsRepository>();
         builder.Services.AddSingleton<IOutputsRepository>(sp => sp.GetRequiredService<InMemoryOutputsRepository>());

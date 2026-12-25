@@ -11,7 +11,7 @@ namespace FlowOrchestrator.InMemory;
 /// Uses <see cref="System.Collections.Concurrent.ConcurrentDictionary{TKey,TValue}"/> for concurrent access.
 /// All data is held in process memory and lost on restart.
 /// </summary>
-internal sealed class InMemoryFlowRunStore :
+internal sealed partial class InMemoryFlowRunStore :
     IFlowRunStore,
     IFlowRunRuntimeStore,
     IFlowRunControlStore,
@@ -180,6 +180,42 @@ internal sealed class InMemoryFlowRunStore :
         return Task.CompletedTask;
     }
 
+    /// <inheritdoc/>
+    /// <remarks>
+    /// The start puts a new record in the place of the old one. It does so under the old one's lock, so that <see cref="TryCompleteRunningStepAsync"/>, which does not
+    /// hold the lease, ends the step either before, and it stays ended, or after. The record's lock comes before that of the leases, as in <see cref="RetryStepAsync"/>.
+    /// </remarks>
+    public Task<bool> TryRecordLeasedStepStartAsync(StepLease lease, string stepType, string? inputJson, string? jobId, string? serverId)
+    {
+        var key = (lease.RunId, lease.StepKey);
+        while (_steps.TryGetValue(key, out var step))
+        {
+            lock (step)
+            {
+                if (_steps.TryGetValue(key, out var current) && ReferenceEquals(current, step))
+                {
+                    return IsTerminal(step.Status) ? FalseTask : StartUnderLease();
+                }
+            }
+        }
+
+        return StartUnderLease();
+
+        Task<bool> StartUnderLease()
+        {
+            lock (_leaseGate)
+            {
+                if (!_leases.TryGetValue(key, out var state) || state.Fence != lease.Fence || !_stepClaims.ContainsKey(key))
+                {
+                    return FalseTask;
+                }
+
+                RecordStepStartAsync(lease.RunId, lease.StepKey, stepType, inputJson, jobId, serverId);
+                return TrueTask;
+            }
+        }
+    }
+
     public Task RecordStepCompleteAsync(Guid runId, string stepKey, string status, string? outputJson, string? errorMessage)
     {
         var completedAt = DateTimeOffset.UtcNow;
@@ -214,37 +250,48 @@ internal sealed class InMemoryFlowRunStore :
     /// <inheritdoc/>
     public Task<bool> TryCompleteRunningStepAsync(Guid runId, string stepKey, string status, string? outputJson, string? errorMessage)
     {
-        if (!_steps.TryGetValue((runId, stepKey), out var step))
+        while (_steps.TryGetValue((runId, stepKey), out var step))
+        {
+            // The record lock serialises every conditional transition of this step (this method, RetryStepAsync and
+            // TryRecordLeasedStepStartAsync), so two concurrent settles can never both observe Running.
+            lock (step)
+            {
+                // Another one when the step has been started again since; then look at that.
+                if (_steps.TryGetValue((runId, stepKey), out var current) && ReferenceEquals(current, step))
+                {
+                    return CompleteRunningStep(step, status, outputJson, errorMessage);
+                }
+            }
+        }
+
+        return FalseTask;
+    }
+
+    /// <summary>Ends a step that is Running. The caller holds the record's lock.</summary>
+    private Task<bool> CompleteRunningStep(FlowStepRecord step, string status, string? outputJson, string? errorMessage)
+    {
+        if (!string.Equals(step.Status, "Running", StringComparison.Ordinal))
         {
             return FalseTask;
         }
 
-        // The record lock serialises every conditional transition of this step (this method and
-        // RetryStepAsync), so two concurrent settles can never both observe Running.
-        lock (step)
+        var completedAt = DateTimeOffset.UtcNow;
+        step.Status = status;
+        step.OutputJson = outputJson;
+        step.ErrorMessage = errorMessage;
+        step.CompletedAt = completedAt;
+
+        var key = (step.RunId, step.StepKey);
+        if (_stepAttemptCounters.TryGetValue(key, out var latestAttemptNum)
+            && _stepAttempts.TryGetValue((step.RunId, step.StepKey, latestAttemptNum), out var latestAttempt))
         {
-            if (!string.Equals(step.Status, "Running", StringComparison.Ordinal))
-            {
-                return FalseTask;
-            }
-
-            var completedAt = DateTimeOffset.UtcNow;
-            step.Status = status;
-            step.OutputJson = outputJson;
-            step.ErrorMessage = errorMessage;
-            step.CompletedAt = completedAt;
-
-            if (_stepAttemptCounters.TryGetValue((runId, stepKey), out var latestAttemptNum)
-                && _stepAttempts.TryGetValue((runId, stepKey, latestAttemptNum), out var latestAttempt))
-            {
-                latestAttempt.Status = status;
-                latestAttempt.OutputJson = outputJson;
-                latestAttempt.ErrorMessage = errorMessage;
-                latestAttempt.CompletedAt = completedAt;
-            }
-
-            return TrueTask;
+            latestAttempt.Status = status;
+            latestAttempt.OutputJson = outputJson;
+            latestAttempt.ErrorMessage = errorMessage;
+            latestAttempt.CompletedAt = completedAt;
         }
+
+        return TrueTask;
     }
 
     public Task CompleteRunAsync(Guid runId, string status)
@@ -773,6 +820,9 @@ internal sealed class InMemoryFlowRunStore :
                 dset.TryRemove(stepKey, out _);
             }
 
+            // One left from before the step started would send the message of the attempt that failed.
+            DeletePark(runId, stepKey);
+
             // After the row is reopened, never before: see InvalidateLoopProgress.
             InvalidateLoopProgress(runId);
             return true;
@@ -888,13 +938,14 @@ internal sealed class InMemoryFlowRunStore :
 
     public Task AnnotateDispatchAsync(Guid runId, string stepKey, string jobId, CancellationToken ct = default)
     {
-        _stepDispatches.AddOrUpdate(
-            (runId, stepKey),
-            static (_, arg) => new DispatchEntry(arg.JobId, arg.Now),
-            static (_, entry, arg) => entry with { JobId = arg.JobId },
-            (JobId: jobId, Now: Clock.GetUtcNow()));
-        // Annotate is called only after a successful TryRecordDispatch so the
-        // per-run index already contains this step key; no maintenance needed.
+        // Only a row that is there, as the UPDATE of the SQL stores: a fast step can have released it already, before the worker that sent it gets here. A row
+        // put back now would be missing from the per-run index, and would look like a reservation to the step's next attempt.
+        var key = (runId, stepKey);
+        while (_stepDispatches.TryGetValue(key, out var entry) && !_stepDispatches.TryUpdate(key, entry with { JobId = jobId }, entry))
+        {
+            // Changed in between; look again.
+        }
+
         return Task.CompletedTask;
     }
 
@@ -960,6 +1011,7 @@ internal sealed class InMemoryFlowRunStore :
                     || entry.JobId is not null
                     || entry.At > cutoff
                     || _stepClaims.ContainsKey(key)
+                    || IsParked(key)
                     || (_steps.TryGetValue(key, out var step) && !IsOpenStatus(step.Status))
                     || !_stepDispatches.TryUpdate(key, entry with { At = now }, entry))
                 {
@@ -1360,6 +1412,7 @@ internal sealed class InMemoryFlowRunStore :
                     || expiresAt >= now
                     || (state.RedeliveredAt is { } at && at > backoffCutoff)
                     || !_stepClaims.ContainsKey(key)
+                    || IsParked(key)
                     || !_runs.TryGetValue(key.RunId, out var run)
                     || run.Status != "Running"
                     || (_steps.TryGetValue(key, out var step) && IsTerminal(step.Status)))
@@ -1439,7 +1492,7 @@ internal sealed class InMemoryFlowRunStore :
 
             claimSet.TryRemove(stepKey, out _);
             ClearLease(key);
-            if (_stepDispatches.TryRemove(key, out _) && _dispatchesByRun.TryGetValue(runId, out var dispatchSet))
+            if (!IsParked(key) && _stepDispatches.TryRemove(key, out _) && _dispatchesByRun.TryGetValue(runId, out var dispatchSet))
             {
                 dispatchSet.TryRemove(stepKey, out _);
             }
@@ -1821,6 +1874,8 @@ internal sealed class InMemoryFlowRunStore :
             _dispatchesByRun.TryRemove(runId, out _);
             _openStepsByRun.TryRemove(runId, out _);
             _loopProgressByRun.TryRemove(runId, out _);
+            _pins.TryRemove(runId, out _);
+            _parksByRun.TryRemove(runId, out _);
         }
 
         foreach (var key in _steps.Keys.Where(k => obsolete.Contains(k.RunId)).ToArray())

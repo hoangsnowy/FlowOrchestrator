@@ -53,6 +53,38 @@ public interface IFlowRunStore
         => RecordStepStartAsync(runId, stepKey, stepType, inputJson, jobId);
 
     /// <summary>
+    /// Records the start of a step attempt like <see cref="RecordStepStartAsync(Guid, string, string, string?, string?, string?)"/>, but only
+    /// while <paramref name="lease"/> is still the step's current lease and the step is not over, in the same transaction as these checks.
+    /// </summary>
+    /// <param name="lease">The lease the starting attempt holds.</param>
+    /// <param name="stepType">The step's handler type name.</param>
+    /// <param name="inputJson">JSON-serialised unresolved inputs, or <see langword="null"/>.</param>
+    /// <param name="jobId">Runtime job id, or <see langword="null"/>.</param>
+    /// <param name="serverId">The process's server id (<see cref="FlowServerRecord.ServerId"/>), or <see langword="null"/> when unknown.</param>
+    /// <returns>
+    /// <see langword="true"/> when recorded; <see langword="false"/> when another worker took the lease over, the claim was released, or the step has a terminal
+    /// status. This attempt must not execute it then.
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// A worker can be held up between taking the lease and this call for longer than the lease lasts. Without the check its start would put a step
+    /// that another worker has finished meanwhile back to <c>Running</c>, and nothing would ever finish it again.
+    /// </para>
+    /// <para>
+    /// The status has to be checked under a lock on the step's row: a <c>ForEach</c> that is being retried is ended by the last of its children, which does not
+    /// hold its lease.
+    /// </para>
+    /// <para>
+    /// The default implementation checks nothing. A store that implements leases should override it; a decorator should forward it.
+    /// </para>
+    /// </remarks>
+    async Task<bool> TryRecordLeasedStepStartAsync(StepLease lease, string stepType, string? inputJson, string? jobId, string? serverId)
+    {
+        await RecordStepStartAsync(lease.RunId, lease.StepKey, stepType, inputJson, jobId, serverId).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>
     /// Records the outcome of a step attempt: updates status, persists output JSON, and sets error message on failure.
     /// </summary>
     Task RecordStepCompleteAsync(Guid runId, string stepKey, string status, string? outputJson, string? errorMessage);

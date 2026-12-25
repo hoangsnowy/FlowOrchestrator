@@ -1,6 +1,7 @@
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Configuration;
 using FlowOrchestrator.Core.Execution;
+using FlowOrchestrator.Core.Execution.Internal;
 using FlowOrchestrator.Core.Hosting;
 using FlowOrchestrator.Core.Notifications;
 using FlowOrchestrator.Core.Observability;
@@ -78,6 +79,12 @@ internal sealed class ManifestDeployHarness
             .Returns(call => Capture(call.Arg<IStepInstance>()));
     }
 
+    /// <summary>What the replicas do about pinned runs. They do not honour them unless this turns it on.</summary>
+    public ManifestPinningOptions Pinning { get; set; } = new();
+
+    /// <summary>The input <c>v</c> of every handler invocation, for a test that tells versions apart by it.</summary>
+    public List<(string StepKey, object? Version)> InputVersions { get; } = [];
+
     /// <summary>Whether a restart drops the queue (in-process runtime).</summary>
     public bool LosesQueuedStepsOnRestart { get; }
 
@@ -152,7 +159,9 @@ internal sealed class ManifestDeployHarness
                 new FlowGraphPlanner(),
                 _dispatcher,
                 _outputs,
-                NullLogger<FlowRunRecoveryHostedService>.Instance);
+                NullLogger<FlowRunRecoveryHostedService>.Instance,
+                manifests: new RunManifestResolver(registry, new PinnedManifests(Pinning, NullLogger<PinnedManifests>.Instance), Store),
+                pinStore: Store);
             await recovery.StartAsync(CancellationToken.None);
         }
     }
@@ -321,7 +330,9 @@ internal sealed class ManifestDeployHarness
             new FlowObservabilityOptions { EnableOpenTelemetry = false },
             Telemetry,
             NullLogger<FlowOrchestratorEngine>.Instance,
-            NoopFlowEventNotifier.Instance);
+            NoopFlowEventNotifier.Instance,
+            pinStore: Store,
+            manifests: new PinnedManifests(Pinning, NullLogger<PinnedManifests>.Instance));
     }
 
     private sealed class DeployFlow(Guid id, string version, FlowManifest manifest) : IFlowDefinition
@@ -351,6 +362,7 @@ internal sealed class ManifestDeployHarness
             lock (owner._executions)
             {
                 owner._executions.Add((replica, step.Key));
+                owner.InputVersions.Add((step.Key, step.Inputs.TryGetValue("v", out var version) ? version : null));
             }
 
             var outcome = status();

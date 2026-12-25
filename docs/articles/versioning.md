@@ -12,7 +12,7 @@ FlowOrchestrator separates *identity*, *display*, and *shape*:
 | Layer | Type | Mutability | Effect of changing |
 |---|---|---|---|
 | **Flow `Id`** | `Guid` | **Immutable** — never change after first deploy. | All historical runs, recurring jobs, dispatch ledger entries, and webhook routes are keyed by `Id`. Changing it orphans every existing record and creates a new flow. |
-| **Flow `Version` string** | `string` | Free-form display label. | Cosmetic only. Bump it whenever you ship a meaningful change so the dashboard and run history make the timeline legible. The engine does not read it. |
+| **Flow `Version` string** | `string` | Free-form display label. | Cosmetic only, also for a [pinned](manifest-pinning.md) flow. Bump it whenever you ship a meaningful change so the dashboard and run history make the timeline legible. The engine does not read it. |
 | **Manifest shape** | `FlowManifest` | Mutable, but each change has consequences. | The actual graph — triggers, steps, `RunAfter`, `When`, `Inputs`. The rest of this page is about what a change does to runs that are already in flight. |
 
 > [!IMPORTANT]
@@ -23,8 +23,8 @@ FlowOrchestrator separates *identity*, *display*, and *shape*:
 ## The Rule — In-Flight Runs Follow the Latest Manifest
 
 > [!IMPORTANT]
-> **There is no per-run manifest pinning.** A run does not remember the manifest it was started
-> under. Every time the engine decides what a run does next — the continuation after each step
+> **Unless you pin the flow, a run does not remember the manifest it was started under.**
+> [Pinning](manifest-pinning.md) (2.2) is opt-in; without it, everything on this page applies. Every time the engine decides what a run does next — the continuation after each step
 > completes, startup recovery, a signal resume — it evaluates the run's recorded step statuses
 > against the manifest **the deciding worker has loaded now**. Runs started before a deploy
 > continue under the new graph from the first decision taken after it.
@@ -71,8 +71,7 @@ when v2 was deployed, and was signalled afterwards. This is the shape the stress
 | **Changed `Type`** of a step | A step that starts on a worker running the new manifest runs the new handler. |
 | **Changed `Inputs`** | A step dispatched by a worker running the new manifest uses the new inputs. A step **already queued** carries the inputs it was dispatched with — a polling or `WaitForSignal` step parked between attempts, the values its first attempt resolved. An expression in a queued step's inputs whose text you changed is passed to the handler as the literal string, because an input is only evaluated while it still matches the manifest's text. |
 
-If you need an in-flight run to keep the graph it started with, see
-[Changes that must not reach in-flight runs](#changes-that-must-not-reach-in-flight-runs).
+If in-flight runs of a flow are to keep the graph they started with, [pin the flow](manifest-pinning.md).
 
 ### During a rolling deploy
 
@@ -142,9 +141,11 @@ The drain procedure (mirrors the *Production Checklist*):
 
 ### Changes that must not reach in-flight runs
 
-FlowOrchestrator does not pin a run to the manifest it started under. When a change must not reach
-runs that are already in flight and draining is not possible (for example a webhook-driven flow
-whose callers cannot be paused), ship it as a **new flow with a new `Id`**: route new triggers to
+**[Pin the flow](manifest-pinning.md)** (2.2). Its runs finish on the steps they started with, and new runs get the new ones.
+Only runs that start after pinning is turned on are pinned, so turn it on a deploy ahead.
+
+For runs that are not pinned, when draining is not possible either (for example a webhook-driven flow
+whose callers cannot be paused), ship the change as a **new flow with a new `Id`**: route new triggers to
 it and leave the old flow registered until its runs have drained. Each flow then has exactly one
 graph, and the old one keeps running the runs it started.
 
@@ -210,7 +211,9 @@ Before merging a flow change to production, walk through:
 - [ ] For every added, inserted, removed or rewired step, read the
       [table above](#what-each-kind-of-change-does-to-a-run-that-is-in-flight) and decide whether
       in-flight runs should see it. Open the dashboard and check the **Active Runs** count for the
-      flow — drain, or ship a new flow, if they must not.
+      flow — if they must not, the flow has to be [pinned](manifest-pinning.md) already; else drain, or ship a new flow.
+- [ ] For a pinned flow: does a run in flight still need a step type whose handler you are removing? *Pinned versions* on the
+      flow's page counts the runs per version.
 - [ ] If the change touches storage (new step → new rows in `FlowOutputs`; new trigger → new
       recurring-job state), run the migration in a non-production environment first. The
       auto-migrator (`FlowOrchestratorSqlMigrator`) is idempotent, but verify before trusting it.
@@ -295,6 +298,8 @@ after the fact is not what v2.0 means, so drain:
 4. Bump `Version` to `"2.0"`.
 5. Resume the triggers.
 
-If you cannot drain (e.g. the flow is webhook-driven and webhooks cannot be paused),
+If the flow is [pinned](manifest-pinning.md), none of this is needed: deploy, and the runs in flight finish as v1.1.
+
+If you cannot drain an unpinned flow (e.g. it is webhook-driven and webhooks cannot be paused),
 ship v2.0 as a new flow with a new `Id` and route new webhooks there — leaving v1.1 to drain
 naturally under its own graph.

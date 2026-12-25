@@ -20,6 +20,10 @@ namespace FlowOrchestrator.StressHarness.Scenarios;
 /// The default deploy restarts the replicas one by one, so the last startup recovery sees everything the old version
 /// did. <c>--surge</c> starts every new replica first and stops the old ones afterwards, as Kubernetes does by default:
 /// nothing recovers what the old version did after the new one started. Bugs in that window do not show without it.
+/// <para>
+/// With <c>--pinned</c> every run must finish on the steps of v1, whatever v2 changed. v2 also lacks the handler of one v1 step: those runs must be parked and
+/// listed as blocked, and finish after a third deploy that has the handler again.
+/// </para>
 /// </remarks>
 internal sealed class DeployMidRunScenario : IScenario
 {
@@ -37,7 +41,17 @@ internal sealed class DeployMidRunScenario : IScenario
         ["loop-body-entry"] = ("new step runs once in every iteration", LoopBody()),
         ["loop-body-append"] = ("new step runs once in every iteration", LoopBody()),
         ["new-entry"] = ("runs `e0` in the in-flight run", ["e0", "s1", "s3", "s4"]),
+        ["handler-removed"] = ("runs `s3` with the type v2 gives it", ["s1", "s3", "s4"]),
     };
+
+    /// <summary>What a pinned run executes: the steps of v1.</summary>
+    private static (string Doc, string[] ExpectedSteps) ExpectedWhenPinned(string variant)
+        => ("pinned: the steps of v1", variant switch
+        {
+            "loop-remove" or "loop-rename" or "loop-replace" => ["s1", "each.0.body", "each.1.body", "each.2.body", "s4"],
+            _ when variant.StartsWith("loop-body-", StringComparison.Ordinal) => [.. LoopBody().Where(static key => !key.EndsWith(".n", StringComparison.Ordinal))],
+            _ => ["s1", "s3", "s4"],
+        });
 
     private static string[] LoopBody()
         => ["s1", "s4", .. Enumerable.Range(0, WorkerFlows.LoopBodyItems).SelectMany(i => new[] { $"each.{i}.a", $"each.{i}.b", $"each.{i}.n" })];
@@ -62,6 +76,7 @@ internal sealed class DeployMidRunScenario : IScenario
         result.Parameters["runsPerVariant"] = k;
         result.Parameters["variants"] = WorkerFlows.DeployVariants;
         result.Parameters["deploy"] = options.Surge ? "surge: start every new replica, 5 s overlap, stop the old ones" : "rolling: stop and restart one replica at a time";
+        result.Parameters["pinned"] = options.Pinned;
         result.Parameters["procedure"] = "trigger on v1, wait until every run is parked at `wait` or inside its loop, deploy v2, signal every run, settle";
 
         var cs = await Databases.CreateFreshAsync(options, "deploy", ct).ConfigureAwait(false) ?? throw new InvalidOperationException("no database");
@@ -134,6 +149,7 @@ internal sealed class DeployMidRunScenario : IScenario
         var lastChange = Stopwatch.GetTimestamp();
         var lastRunning = -1;
         var lastSteps = -1;
+        var blockedCount = -1;
         while (true)
         {
             var running = 0;
@@ -155,6 +171,45 @@ internal sealed class DeployMidRunScenario : IScenario
                 lastRunning = running;
                 lastChange = Stopwatch.GetTimestamp();
                 Note($"{running} run(s) Running");
+            }
+
+            if (options.Pinned)
+            {
+                // Each iteration of a v1 loop waits for a signal of its own.
+                foreach (var id in new[] { "loop-remove", "loop-rename", "loop-replace" }.SelectMany(variant => runs[variant]))
+                {
+                    var run = await runStore.GetRunAsync(id).ConfigureAwait(false);
+                    if (run?.Status == "Running")
+                    {
+                        await set.PostAsync($"flows/api/runs/{id}/signals/{StressFlows.SignalName}", "{}").ConfigureAwait(false);
+                    }
+                }
+
+                if (blockedCount < 0 && running == k)
+                {
+                    blockedCount = await CountBlockedAsync(set, runs["handler-removed"]).ConfigureAwait(false);
+                    if (blockedCount == k)
+                    {
+                        Note($"{blockedCount} run(s) blocked; deploying the handler again");
+                        set.UseOptions(opts.With(manifestVersion: WorkerFlows.VersionWithoutRetiredHandler + 1));
+                        if (options.Surge)
+                        {
+                            await set.SurgeAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                        }
+
+                        for (var r = 0; r < replicas && !options.Surge; r++)
+                        {
+                            await set.StopReplicaAsync(r).ConfigureAwait(false);
+                            await set.StartReplicaAsync(r).ConfigureAwait(false);
+                        }
+
+                        lastChange = Stopwatch.GetTimestamp();
+                    }
+                    else
+                    {
+                        blockedCount = -1; // not all parked yet
+                    }
+                }
             }
 
             if (running == 0 || Stopwatch.GetElapsedTime(lastChange) > TimeSpan.FromSeconds(60))
@@ -192,7 +247,7 @@ internal sealed class DeployMidRunScenario : IScenario
                 typical ??= string.Join(", ", (await runtime.GetStepStatusesAsync(id).ConfigureAwait(false)).OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}={kv.Value}"));
             }
 
-            var (doc, expected) = Expectations[variant];
+            var (doc, expected) = options.Pinned ? ExpectedWhenPinned(variant) : Expectations[variant];
             var expectedShape = string.Join("+", expected.Order(StringComparer.Ordinal));
             var matches = shapes.Count == 1 && shapes.ContainsKey(expectedShape) && statuses.GetValueOrDefault("Succeeded") == ids.Count ? "yes" : "**no**";
             deviating += matches == "yes" ? 0 : 1;
@@ -211,15 +266,31 @@ internal sealed class DeployMidRunScenario : IScenario
 
         result.Metrics["variants"] = perVariant;
         result.Metrics["signalAnswers"] = signalCodes;
+        var stillBlocked = options.Pinned ? await CountBlockedAsync(set, all).ConfigureAwait(false) : 0;
         await set.ReportWorkersAsync(result).ConfigureAwait(false);
+
+        if (options.Pinned)
+        {
+            result.Check("runs whose handler was removed were listed as blocked", blockedCount == k, Inv($"{Math.Max(0, blockedCount)} of {k}"));
+            result.Check("nothing is blocked at the end", stillBlocked == 0, Inv($"{stillBlocked}"));
+        }
 
         result.Check("every variant behaves as docs/articles/versioning.md says", deviating == 0, Inv($"{deviating} of {v1.Count} do not"));
         result.Check("no run left Running after the deploy", lastRunning == 0, Inv($"{lastRunning} run(s) still Running"));
         result.Check("no step executed twice across the deploy", duplicates.Count == 0, Inv($"{duplicates.Count}: {string.Join(", ", duplicates.Take(5))}"));
     }
 
+    /// <summary>How many of <paramref name="runs"/> the dashboard lists as blocked, reported or not.</summary>
+    private static async Task<int> CountBlockedAsync(ReplicaSet set, IReadOnlyCollection<Guid> runs)
+    {
+        var (_, body) = await set.SendAsync(HttpMethod.Get, "flows/api/runs/blocked?all=true", "{}").ConfigureAwait(false);
+        using var page = System.Text.Json.JsonDocument.Parse(body ?? throw new InvalidOperationException("The list of blocked runs could not be read."));
+        return page.RootElement.GetProperty("items").EnumerateArray().Select(item => item.GetProperty("runId").GetGuid()).Distinct().Count(runs.Contains);
+    }
+
     private static string Describe(string variant) => variant switch
     {
+        "handler-removed" => "`s3` has another type, and the old type has no handler",
         "append" => "`s5` after `s4`",
         "insert-middle" => "`mid` between `wait` and `s3`",
         "rename" => "`s3` → `s3b`",

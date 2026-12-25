@@ -269,6 +269,8 @@ Rules worth knowing:
   dashboard host as on the workers. If you cannot, `FlowDashboard:Authorization:UnregisteredFlowSignals:
   OperatorRule` restores the operator rule for such runs — restrictions are then not enforced over HTTP, and
   startup logs EventId `4109` (Warning).
+- **A run that is [pinned](manifest-pinning.md#signals-and-approvals)** to an older version is judged by the registered restriction of the same step, or by its own when
+  the step or its signal has changed since. What cannot be checked on this host is answered `503` with `Retry-After`: send it again, it was not refused.
 - When several `WaitForSignal` steps share a signal name, the caller must satisfy **every** restricted one:
   the store delivers to whichever waiter is oldest, so the check covers every step the delivery can reach.
 - **Validated at startup.** `MapFlowDashboard` throws when a restriction is malformed (`allowedRoles` not a

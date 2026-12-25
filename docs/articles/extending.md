@@ -13,7 +13,7 @@ only through the interfaces below.
 
 [Storage Backends — Custom Backend](storage.md#custom-backend) lists the interfaces, how to register them,
 which are required in 2.0 (`IFlowStore`, `IFlowRunStore`, `IFlowRunRuntimeStore`, `IFlowRunControlStore`,
-`IOutputsRepository`), the optional ones (`IFlowSignalStore`, `IFlowScheduleStateStore`, `IFlowRetentionStore`,
+`IOutputsRepository`), the optional ones (`IFlowManifestPinStore`, `IFlowSignalStore`, `IFlowScheduleStateStore`, `IFlowRetentionStore`,
 `IRunSearchIndex`, the webhook replay and rejection stores), and the default-implemented members you should
 override for performance.
 
@@ -27,6 +27,7 @@ What the engine relies on, whatever the database:
 - **A run is completed, and a step is skipped, only while the reason holds** (`TryCompleteRunAsync`,
   `TryRecordSkippedStepAsync`, since 2.1). Both must serialise with `TryRetryStepAsync` of the same run, so that an
   operator's retry comes either before or after them.
+- **The start of an attempt is fenced** (`TryRecordLeasedStepStartAsync`, since 2.2), as its outcome is: a worker whose lease was taken over writes nothing.
 - **A retry is one transaction** (`TryRetryStepAsync`, since 2.1): the step, the skips that followed from its failure, and the
   record that it is to be sent.
 - **Status writes are durable before the call returns.** The continuation reads the frontier right after a
@@ -38,7 +39,7 @@ What the engine relies on, whatever the database:
 
 The library's own providers pass one shared contract suite (`tests/shared` in the repository). Run the same
 scenarios against your store: concurrent dispatch of one step, two workers racing for one claim, a retry racing the
-completion of its run (`RunTransitionStoreContract`), a lease that expires mid-step, a 500-iteration `ForEach`, and a restart with queued work.
+completion of its run (`RunTransitionStoreContract`), a parked step claimed twice (`ManifestPinStoreContract`), a lease that expires mid-step, a 500-iteration `ForEach`, and a restart with queued work.
 
 ## Custom runtime
 

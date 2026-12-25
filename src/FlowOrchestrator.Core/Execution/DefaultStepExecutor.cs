@@ -14,7 +14,7 @@ namespace FlowOrchestrator.Core.Execution;
 /// injects the enclosing ForEach iteration context via <see cref="LoopScopeInputs"/>,
 /// and delegates execution to the registered handler.
 /// </summary>
-internal sealed class DefaultStepExecutor : IStepExecutor
+internal sealed class DefaultStepExecutor : IStepExecutor, IStepHandlerLookup
 {
     private readonly FrozenDictionary<string, IStepHandlerMetadata> _handlersByType;
     private readonly IServiceProvider _serviceProvider;
@@ -58,6 +58,9 @@ internal sealed class DefaultStepExecutor : IStepExecutor
         _outputsRepository = outputsRepository;
         _runStore = runStore;
     }
+
+    /// <inheritdoc/>
+    public bool HasHandler(string stepType) => _handlersByType.ContainsKey(stepType);
 
     /// <summary>
     /// Resolves inputs (trigger and step-output expressions), saves them to the output store,

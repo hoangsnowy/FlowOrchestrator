@@ -10,7 +10,7 @@ namespace FlowOrchestrator.PostgreSQL;
 /// Dapper-based PostgreSQL implementation of all run storage interfaces.
 /// Uses PostgreSQL's <c>INSERT ... ON CONFLICT DO NOTHING</c> for atomic step claim deduplication.
 /// </summary>
-internal sealed class PostgreSqlFlowRunStore :
+internal sealed partial class PostgreSqlFlowRunStore :
     IFlowRunStore,
     IFlowRunRuntimeStore,
     IFlowRunControlStore,
@@ -73,7 +73,19 @@ internal sealed class PostgreSqlFlowRunStore :
         => RecordStepStartAsync(runId, stepKey, stepType, inputJson, jobId, serverId: null);
 
     /// <inheritdoc/>
-    public async Task RecordStepStartAsync(Guid runId, string stepKey, string stepType, string? inputJson, string? jobId, string? serverId)
+    public Task RecordStepStartAsync(Guid runId, string stepKey, string stepType, string? inputJson, string? jobId, string? serverId)
+        => RecordStepStartAsync(runId, stepKey, fence: null, stepType, inputJson, jobId, serverId);
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// One transaction. The step's advisory lock and the run gate come first, as in every start; then the lease row is locked (<c>FOR UPDATE</c>), as in
+    /// <see cref="TryRecordLeasedStepCompleteAsync"/> and by a takeover, so the three serialise. No round trip more than an unconditional start.
+    /// </remarks>
+    public Task<bool> TryRecordLeasedStepStartAsync(StepLease lease, string stepType, string? inputJson, string? jobId, string? serverId)
+        => RecordStepStartAsync(lease.RunId, lease.StepKey, lease.Fence, stepType, inputJson, jobId, serverId);
+
+    /// <summary>Writes the attempt and the step row; with <paramref name="fence"/> only while that is the fence of the step's lease.</summary>
+    private async Task<bool> RecordStepStartAsync(Guid runId, string stepKey, long? fence, string stepType, string? inputJson, string? jobId, string? serverId)
     {
         await using var conn = new NpgsqlConnection(_connectionString);
         await conn.OpenAsync();
@@ -88,9 +100,20 @@ internal sealed class PostgreSqlFlowRunStore :
             $"SELECT pg_advisory_xact_lock(hashtextextended(@LockKey, 0)) FROM {RunGateSharedFrom}",
             new { LockKey = $"{runId:N}:{stepKey}", RunId = runId }, tx);
 
-        var attemptNo = await conn.ExecuteScalarAsync<int>(
-            "SELECT COALESCE(MAX(attempt_no), 0) + 1 FROM flow_step_attempts WHERE run_id = @RunId AND step_key = @StepKey",
-            new { RunId = runId, StepKey = stepKey }, tx);
+        // The fence, and that the step is not over (a loop is ended without its lease), are checked in the statement that is needed anyway, not in a round trip of
+        // their own: this runs once per step. The attempts it reads cannot change while it waits for a row, because every start holds the advisory lock above.
+        const string nextAttempt = "(SELECT COALESCE(MAX(attempt_no), 0) + 1 FROM flow_step_attempts WHERE run_id = @RunId AND step_key = @StepKey)";
+        var attemptNo = await conn.ExecuteScalarAsync<int?>(
+            fence is null ? "SELECT " + nextAttempt : $"""
+                WITH held AS ({LeaseHeldSql}),
+                step AS (SELECT status FROM flow_steps WHERE run_id = @RunId AND step_key = @StepKey FOR UPDATE)
+                SELECT CASE WHEN EXISTS (SELECT 1 FROM held) AND NOT EXISTS (SELECT 1 FROM step WHERE status NOT IN ('Running', 'Pending')) THEN {nextAttempt} END
+                """,
+            new { RunId = runId, StepKey = stepKey, Fence = fence }, tx);
+        if (attemptNo is null)
+        {
+            return false;
+        }
 
         await conn.ExecuteAsync(
             """
@@ -116,7 +139,16 @@ internal sealed class PostgreSqlFlowRunStore :
             new { RunId = runId, StepKey = stepKey, StepType = stepType, InputJson = inputJson, JobId = jobId }, tx);
 
         await tx.CommitAsync();
+        return true;
     }
+
+    /// <summary>One row while a lease is still the step's current one. The lease row stays locked until the transaction ends.</summary>
+    private const string LeaseHeldSql = """
+        SELECT 1 FROM flow_step_leases l
+        WHERE l.run_id = @RunId AND l.step_key = @StepKey AND l.fence = @Fence
+          AND EXISTS (SELECT 1 FROM flow_step_claims c WHERE c.run_id = l.run_id AND c.step_key = l.step_key)
+        FOR UPDATE OF l
+        """;
 
     public async Task RecordStepCompleteAsync(Guid runId, string stepKey, string status, string? outputJson, string? errorMessage)
     {
@@ -581,6 +613,11 @@ internal sealed class PostgreSqlFlowRunStore :
             loops_invalidated AS (
                 UPDATE flow_loop_progress SET settled_prefix = 0, epoch = epoch + 1
                 WHERE run_id = @RunId AND EXISTS (SELECT 1 FROM won)
+            ),
+            -- One left from before the step started would send the message of the attempt that failed.
+            park_deleted AS (
+                DELETE FROM flow_step_parks
+                WHERE run_id = @RunId AND step_key = @StepKey AND EXISTS (SELECT 1 FROM won)
             )
             SELECT COUNT(*) FROM won
             """,
@@ -699,6 +736,11 @@ internal sealed class PostgreSqlFlowRunStore :
             loops_invalidated AS (
                 UPDATE flow_loop_progress SET settled_prefix = 0, epoch = epoch + 1
                 WHERE run_id = @RunId AND EXISTS (SELECT 1 FROM won)
+            ),
+            -- One left from before the step started would send the message of the attempt that failed.
+            park_deleted AS (
+                DELETE FROM flow_step_parks
+                WHERE run_id = @RunId AND step_key = @StepKey AND EXISTS (SELECT 1 FROM won)
             )
             SELECT COUNT(*) FROM won
             """,
@@ -801,6 +843,7 @@ internal sealed class PostgreSqlFlowRunStore :
                   AND NOT EXISTS (
                       SELECT 1 FROM flow_step_claims c
                       WHERE c.run_id = d.run_id AND c.step_key = d.step_key)
+                  AND NOT EXISTS (SELECT 1 FROM flow_step_parks p WHERE p.run_id = d.run_id AND p.step_key = d.step_key)
                   AND NOT EXISTS (
                       SELECT 1 FROM flow_steps s
                       WHERE s.run_id = d.run_id AND s.step_key = d.step_key AND s.status NOT IN ('Pending', 'Running'))
@@ -1114,7 +1157,11 @@ internal sealed class PostgreSqlFlowRunStore :
     /// completion that committed first (it locks the same row) is always seen. Expiry uses
     /// <c>clock_timestamp()</c>, the database's wall clock.
     /// </remarks>
-    public async Task<StepLease?> TryAcquireStepLeaseAsync(Guid runId, string stepKey, string ownerId, TimeSpan duration)
+    public Task<StepLease?> TryAcquireStepLeaseAsync(Guid runId, string stepKey, string ownerId, TimeSpan duration)
+        => AcquireStepLeaseAsync(runId, stepKey, ownerId, duration, parkId: null);
+
+    /// <summary>Takes the lease; with <paramref name="parkId"/> only while that is the step's park.</summary>
+    private async Task<StepLease?> AcquireStepLeaseAsync(Guid runId, string stepKey, string ownerId, TimeSpan duration, Guid? parkId)
     {
         await using var conn = new NpgsqlConnection(_connectionString);
         await conn.OpenAsync().ConfigureAwait(false);
@@ -1176,6 +1223,12 @@ internal sealed class PostgreSqlFlowRunStore :
                         args, tx).ConfigureAwait(false);
                 }
             }
+        }
+
+        if (fence is not null && parkId is { } park && !await IsParkedAsAsync(conn, tx, runId, stepKey, park).ConfigureAwait(false))
+        {
+            // Rolled back, so nobody has seen the claim.
+            return null;
         }
 
         await tx.CommitAsync().ConfigureAwait(false);
@@ -1280,16 +1333,7 @@ internal sealed class PostgreSqlFlowRunStore :
             Terminal = status is not (nameof(StepStatus.Running) or nameof(StepStatus.Pending)),
         };
 
-        var held = await conn.ExecuteScalarAsync<int?>(
-            """
-            SELECT 1 FROM flow_step_leases l
-            WHERE l.run_id = @RunId AND l.step_key = @StepKey AND l.fence = @Fence
-              AND EXISTS (SELECT 1 FROM flow_step_claims c WHERE c.run_id = l.run_id AND c.step_key = l.step_key)
-            FOR UPDATE OF l
-            """,
-            args, tx).ConfigureAwait(false);
-
-        if (held is null)
+        if (await conn.ExecuteScalarAsync<int?>(LeaseHeldSql, args, tx).ConfigureAwait(false) is null)
         {
             await tx.RollbackAsync().ConfigureAwait(false);
             return false;
@@ -1348,6 +1392,7 @@ internal sealed class PostgreSqlFlowRunStore :
                   AND EXISTS (
                       SELECT 1 FROM flow_step_claims c
                       WHERE c.run_id = l.run_id AND c.step_key = l.step_key)
+                  AND NOT EXISTS (SELECT 1 FROM flow_step_parks p WHERE p.run_id = l.run_id AND p.step_key = l.step_key)
                   AND NOT EXISTS (
                       SELECT 1 FROM flow_steps s
                       WHERE s.run_id = l.run_id AND s.step_key = l.step_key AND s.status NOT IN ('Running', 'Pending'))
@@ -1423,6 +1468,7 @@ internal sealed class PostgreSqlFlowRunStore :
                 DELETE FROM flow_step_dispatches d
                 USING released r
                 WHERE d.run_id = @RunId AND d.step_key = r.step_key
+                  AND NOT EXISTS (SELECT 1 FROM flow_step_parks p WHERE p.run_id = d.run_id AND p.step_key = d.step_key)
             ),
             unleased AS (
                 UPDATE flow_step_leases l SET expires_at = NULL
@@ -1951,6 +1997,12 @@ internal sealed class PostgreSqlFlowRunStore :
             DELETE FROM flow_signal_waiters fsw
             USING flow_runs fr
             WHERE fr.id = fsw.run_id
+              AND fr.completed_at IS NOT NULL
+              AND fr.completed_at < @CutoffUtc;
+
+            DELETE FROM flow_step_parks fsp
+            USING flow_runs fr
+            WHERE fr.id = fsp.run_id
               AND fr.completed_at IS NOT NULL
               AND fr.completed_at < @CutoffUtc;
 

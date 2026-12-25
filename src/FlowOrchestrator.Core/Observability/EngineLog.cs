@@ -110,7 +110,7 @@ internal static partial class EngineLog
     [LoggerMessage(EventId = 3030, Level = LogLevel.Warning, Message = "Took over the expired execution lease of step {StepKey} (fence {Fence}); the worker that held it stopped renewing it, so the step runs again here.")]
     public static partial void StepLeaseTakenOver(ILogger logger, string stepKey, long fence);
 
-    [LoggerMessage(EventId = 3031, Level = LogLevel.Warning, Message = "Lost the execution lease of step {StepKey} (fence {Fence}) to another worker; this attempt's outcome is discarded, and the step's new owner records it.")]
+    [LoggerMessage(EventId = 3031, Level = LogLevel.Warning, Message = "Step {StepKey} does not belong to this attempt any more (fence {Fence}): another worker has taken it over, or has finished it. This attempt's outcome is discarded.")]
     public static partial void StepLeaseLost(ILogger logger, string stepKey, long fence);
 
     [LoggerMessage(EventId = 3032, Level = LogLevel.Warning, Message = "Could not pin the execution lease of loop step {StepKey} parked on its barrier; if this process stops before the loop settles, the loop step can be run again by another worker.")]
@@ -130,4 +130,28 @@ internal static partial class EngineLog
 
     [LoggerMessage(EventId = 1010, Level = LogLevel.Warning, Message = "Trigger rejected: flow {FlowId} ('{TriggerKey}') is disabled.")]
     public static partial void TriggerRejectedDisabledFlow(ILogger logger, Guid flowId, string triggerKey);
+
+    [LoggerMessage(EventId = 1027, Level = LogLevel.Warning, Message = "Run {RunId} could not be started, and neither could be found out whether its row was written after all. If it was, startup recovery starts the run without its trigger payload.")]
+    public static partial void UnstartedRunNotClosed(ILogger logger, Exception ex, Guid runId);
+
+    [LoggerMessage(EventId = 3040, Level = LogLevel.Warning, Message = "Could not find out which manifest version run {RunId} is pinned to, or park its step {StepKey}. The step is delivered again in a few seconds.")]
+    public static partial void PinUnreadable(ILogger logger, Exception ex, string stepKey, Guid runId);
+
+    [LoggerMessage(EventId = 3041, Level = LogLevel.Warning, Message = "Step {StepKey} of run {RunId} cannot run in this deployment ({Reason}: {Detail}). It is parked, and goes on by itself once it can.")]
+    public static partial void StepParked(ILogger logger, string stepKey, Guid runId, Storage.RunBlockedReason reason, string? detail);
+
+    [LoggerMessage(EventId = 3045, Level = LogLevel.Warning, Message = "Run {RunId} received step {StepKey}, which its manifest version {ManifestHash} does not have. The step is recorded as skipped. A host that does not honour pinned runs has sent it.")]
+    public static partial void StepNotInPinnedVersion(ILogger logger, string stepKey, Guid runId, string manifestHash);
+
+    [LoggerMessage(EventId = 3046, Level = LogLevel.Warning, Message = "Run {RunId} has to go on from step {StepKey}, but the manifest version it is pinned to is not available. Trying again in a minute.")]
+    public static partial void ContinuationWaitsForVersion(ILogger logger, string stepKey, Guid runId);
+
+    [LoggerMessage(EventId = 3047, Level = LogLevel.Debug, Message = "Step {StepKey} was delivered for run {RunId}, which retention has removed.")]
+    public static partial void PurgedRunDelivered(ILogger logger, string stepKey, Guid runId);
+
+    [LoggerMessage(EventId = 3048, Level = LogLevel.Warning, Message = "Could not make the parked steps of run {RunId} due at once. They are tried again later.")]
+    public static partial void WakeParksFailed(ILogger logger, Exception ex, Guid runId);
+
+    [LoggerMessage(EventId = 3042, Level = LogLevel.Error, Message = "The stored text of manifest version {ManifestHash} of flow {FlowId} does not match its hash. Runs that are pinned to it are parked and not executed.")]
+    public static partial void ManifestIntegrityMismatch(ILogger logger, string manifestHash, Guid flowId);
 }

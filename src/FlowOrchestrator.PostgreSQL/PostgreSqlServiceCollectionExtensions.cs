@@ -28,6 +28,7 @@ public static class PostgreSqlServiceCollectionExtensions
         builder.Services.AddSingleton<IFlowRunRuntimeStore>(sp => sp.GetRequiredService<PostgreSqlFlowRunStore>());
         builder.Services.AddSingleton<IFlowRunControlStore>(sp => sp.GetRequiredService<PostgreSqlFlowRunStore>());
         builder.Services.AddSingleton<IFlowRetentionStore>(sp => sp.GetRequiredService<PostgreSqlFlowRunStore>());
+        builder.Services.AddSingleton<IFlowManifestPinStore>(sp => sp.GetRequiredService<PostgreSqlFlowRunStore>());
 
         builder.Services.AddSingleton<PostgreSqlOutputsRepository>(_ => new PostgreSqlOutputsRepository(connectionString));
         builder.Services.AddSingleton<IOutputsRepository>(sp => sp.GetRequiredService<PostgreSqlOutputsRepository>());

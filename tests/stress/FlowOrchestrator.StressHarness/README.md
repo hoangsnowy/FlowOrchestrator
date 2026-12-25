@@ -140,12 +140,14 @@ invocation, so invariants are checked against what actually executed.
 - **long-wait** — `WaitForSignal` with `--park-interval` (default 20 s) so a parked step is re-invoked
   many times; hard-kill + restart of every replica, rolling deploy of a compatible v2 manifest, signals
   8 s before / after a 60 s `timeoutSeconds`. Runs with the InMemory runtime too (single replica).
-- **deploy-mid-run** — twelve manifest changes deployed while runs are in flight: append, insert, rename and
-  remove a step, a new `runAfter`, a new entry step, remove a parked wait, remove / rename / replace a loop, and a
-  step added to the body of a loop that is running. Invariants: every run does what `docs/articles/versioning.md`
+- **deploy-mid-run** — thirteen manifest changes deployed while runs are in flight: append, insert, rename and
+  remove a step, a new `runAfter`, a new entry step, remove a parked wait, remove / rename / replace a loop, a
+  step added to the body of a loop that is running, and a step type whose handler is gone. Invariants: every run does what `docs/articles/versioning.md`
   says, finishes, and runs no step twice. The default deploy restarts one replica at a time. **`--surge`** starts the
   new replicas before it stops the old ones, the default in Kubernetes: no startup recovery runs after the old version
-  stopped, so a bug in the overlap shows. Run both.
+  stopped, so a bug in the overlap shows. Run both. **`--pinned`** pins the flows (`UseManifestPinning`): every run must
+  finish on the steps of v1, whatever v2 changed; runs that need the missing handler must be listed as blocked, and
+  finish after a third deploy that has it again.
 - **cron-schedules** — once per tick, cron change and pause / resume through the dashboard API, graceful
   and hard restarts just before a tick (double-fire check). Takes about 28 minutes.
 - **store-outage** — the scenario's database is taken away three times for 12 s while the replicas run steps, and no

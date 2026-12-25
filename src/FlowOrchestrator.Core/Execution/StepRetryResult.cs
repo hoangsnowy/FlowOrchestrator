@@ -16,7 +16,13 @@ public enum StepRetryOutcome
     /// The step was <c>Failed</c> when the request was checked, but another retry reset it first. That
     /// retry runs the step; this one changed nothing.
     /// </summary>
-    Conflict
+    Conflict,
+
+    /// <summary>
+    /// The run is pinned to a manifest version that this host cannot load, so it does not know the step's inputs or what depends on it. Nothing
+    /// changed; the request can be made again later.
+    /// </summary>
+    ManifestUnavailable
 }
 
 /// <summary>

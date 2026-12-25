@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -104,7 +105,8 @@ public sealed partial class FlowOrchestratorSqlMigrator : IHostedService, IDispo
                 attempt => LogMigrationDeadlockRetry(attempt, MigrationDeadlockAttempts),
                 MigrationDeadlockAttempts,
                 MigrationDeadlockBackoff,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                LogMigrationConflict).ConfigureAwait(false);
             LogMigrationsCompleted();
         }
         catch (Exception ex)
@@ -124,35 +126,63 @@ public sealed partial class FlowOrchestratorSqlMigrator : IHostedService, IDispo
     private const int DeadlockVictimErrorNumber = 1205;
 
     /// <summary>
-    /// Runs <paramref name="body"/>, re-running it when SQL Server chooses it as a deadlock victim (error 1205),
-    /// at most <paramref name="attempts"/> times in all. Every other exception, and the last deadlock, propagates.
+    /// Runs <paramref name="body"/>, re-running it when SQL Server chooses it as a deadlock victim (error 1205), at most <paramref name="attempts"/> times in all, and
+    /// when another host has created something in the moment between the check for it and the statement that creates it. Every other exception, and the last of these,
+    /// propagates.
     /// </summary>
     /// <param name="body">An idempotent unit of work.</param>
-    /// <param name="onRetry">Called with the failed attempt's number before each retry.</param>
-    /// <param name="attempts">Total attempts, at least 1.</param>
+    /// <param name="onRetry">Called with the failed attempt's number before each retry after a deadlock.</param>
+    /// <param name="attempts">Total attempts that end in a deadlock, at least 1.</param>
     /// <param name="backoff">Base delay; attempt <c>n</c> waits <c>n × backoff</c> before the next one.</param>
     /// <param name="cancellationToken">Cancels the waits and the body.</param>
+    /// <param name="onConflict">Called before each retry after a conflict with another host.</param>
+    /// <remarks>
+    /// Hosts that start together on a new version all find its tables missing, and all but one fail to create each of them. That is progress, not a fault: what the pass
+    /// failed on is there now. So the number of conflicts is limited only against a schema that can never be right, and the short random wait lets one host get ahead.
+    /// </remarks>
     internal static async Task RunWithDeadlockRetryAsync(
         Func<CancellationToken, Task> body,
         Action<int> onRetry,
         int attempts,
         TimeSpan backoff,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action<string>? onConflict = null)
     {
-        for (var attempt = 1; ; attempt++)
+        var (deadlocks, conflicts) = (0, 0);
+        while (true)
         {
             try
             {
                 await body(cancellationToken).ConfigureAwait(false);
                 return;
             }
-            catch (SqlException ex) when (ex.Number == DeadlockVictimErrorNumber && attempt < attempts)
+            catch (SqlException ex) when (ex.Number == DeadlockVictimErrorNumber && deadlocks + 1 < attempts)
             {
-                onRetry(attempt);
-                await Task.Delay(backoff * attempt, cancellationToken).ConfigureAwait(false);
+                deadlocks++;
+                onRetry(deadlocks);
+                await Task.Delay(backoff * deadlocks, cancellationToken).ConfigureAwait(false);
+            }
+            catch (SqlException ex) when (IsCreatedElsewhere(ex) && conflicts < MigrationConflictAttempts)
+            {
+                conflicts++;
+                onConflict?.Invoke(ex.Message);
+                await Task.Delay(Random.Shared.Next(20, 200), cancellationToken).ConfigureAwait(false);
             }
         }
     }
+
+    /// <summary>How many times a pass that ran into another host's is started again: more than there are objects in the schema.</summary>
+    internal const int MigrationConflictAttempts = 60;
+
+    /// <summary>"There is already an object named": another host created the table or constraint.</summary>
+    private const int DuplicateObjectErrorNumber = 2714;
+
+    /// <summary>"An index with that name already exists on the table."</summary>
+    private const int DuplicateIndexErrorNumber = 1913;
+
+    /// <summary>Whether a statement failed because what it creates exists by now.</summary>
+    private static bool IsCreatedElsewhere(SqlException exception)
+        => exception.Number is DuplicateObjectErrorNumber or DuplicateIndexErrorNumber or DuplicateColumnErrorNumber;
 
     /// <summary>One idempotent migration pass: the schema batches, then the index probe and build.</summary>
     private async Task MigrateOnceAsync(CancellationToken cancellationToken)
@@ -165,6 +195,8 @@ public sealed partial class FlowOrchestratorSqlMigrator : IHostedService, IDispo
             cmd.CommandText = MigrationSql;
             await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
+
+        await AddPinColumnsAsync(cancellationToken).ConfigureAwait(false);
 
         // Separate batch: the computed columns reference FlowRuns columns, which must exist when it compiles.
         await using (var cmd = conn.CreateCommand())
@@ -514,6 +546,12 @@ public sealed partial class FlowOrchestratorSqlMigrator : IHostedService, IDispo
     [LoggerMessage(EventId = 7207, Level = LogLevel.Warning, Message = "FlowRuns has {Rows} rows and this SQL Server edition cannot build indexes online, so the run-search indexes were not built at startup. Run search works but is slower until you run, in a maintenance window: {Ddl}")]
     private partial void LogIndexesSkipped(long rows, string ddl);
 
+    [LoggerMessage(EventId = 7222, Level = LogLevel.Information, Message = "Another host is creating the schema at the same time ({Reason}). Trying again.")]
+    private partial void LogMigrationConflict(string reason);
+
+    [LoggerMessage(EventId = 7221, Level = LogLevel.Information, Message = "Adding the columns for pinned runs has to wait for a transaction that is using FlowRuns or FlowServers: {Reason} Trying again.")]
+    private partial void LogPinColumnsWaiting(string reason);
+
     [LoggerMessage(EventId = 7216, Level = LogLevel.Information, Message = "Building the open-step index IX_FlowSteps_RunId_Open online in the background ({Rows} steps); the completion gate's open-row check reads each run's rows until it exists.")]
     private partial void LogBuildingOpenStepIndexOnline(long rows);
 
@@ -858,5 +896,93 @@ public sealed partial class FlowOrchestratorSqlMigrator : IHostedService, IDispo
         -- The server that ran each attempt (2.0); NULL on skips and on rows written before the column existed.
         IF COL_LENGTH(N'FlowStepAttempts', N'ServerId') IS NULL
             ALTER TABLE [FlowStepAttempts] ADD [ServerId] NVARCHAR(128) NULL;
+
+        -- Pinned runs (2.2): the versions of each flow's steps. SnapshotJson is hashed again when it is read, so it is kept as written.
+        IF NOT EXISTS (SELECT * FROM sys.tables WHERE name = 'FlowManifestVersions')
+        BEGIN
+            CREATE TABLE [FlowManifestVersions] (
+                [FlowId]         UNIQUEIDENTIFIER NOT NULL,
+                [ManifestHash]   CHAR(64) COLLATE Latin1_General_BIN2 NOT NULL,
+                [FlowVersion]    NVARCHAR(64)     NOT NULL,
+                [FormatVersion]  TINYINT          NOT NULL,
+                [SnapshotJson]   NVARCHAR(MAX)    NOT NULL,
+                [CreatedAt]      DATETIMEOFFSET   NOT NULL DEFAULT SYSDATETIMEOFFSET(),
+                CONSTRAINT PK_FlowManifestVersions PRIMARY KEY ([FlowId], [ManifestHash])
+            );
+        END
+
+        -- Steps of pinned runs that this deployment cannot run, with the message that was to start them. Normally empty.
+        IF NOT EXISTS (SELECT * FROM sys.tables WHERE name = 'FlowStepParks')
+        BEGIN
+            CREATE TABLE [FlowStepParks] (
+                [RunId]          UNIQUEIDENTIFIER NOT NULL,
+                [StepKey]        NVARCHAR(256)    NOT NULL,
+                [ParkId]         UNIQUEIDENTIFIER NOT NULL,
+                [FlowId]         UNIQUEIDENTIFIER NOT NULL,
+                [StepType]       NVARCHAR(256)    NOT NULL,
+                [InputsJson]     NVARCHAR(MAX)    NULL,
+                [PrincipalId]    NVARCHAR(MAX)    NULL,
+                [Reason]         TINYINT          NOT NULL,
+                [Detail]         NVARCHAR(512)    NULL,
+                [FirstParkedAt]  DATETIMEOFFSET   NOT NULL,
+                [NextAttemptAt]  DATETIMEOFFSET   NOT NULL,
+                [WokenAt]        DATETIMEOFFSET   NULL,
+                [ReportedAt]     DATETIMEOFFSET   NULL,
+                CONSTRAINT PK_FlowStepParks PRIMARY KEY ([RunId], [StepKey])
+            );
+            CREATE INDEX IX_FlowStepParks_NextAttemptAt ON [FlowStepParks]([NextAttemptAt]);
+        END
         """;
+
+    /// <summary>
+    /// The columns 2.2 adds to tables of earlier versions. Not part of <see cref="MigrationSql"/>: adding a column needs the whole table for a moment,
+    /// and while that request waits for a transaction that is open on <c>FlowRuns</c>, every other statement on the table waits behind it.
+    /// <see cref="AddPinColumnsAsync"/> gives up after a short wait and tries again. <c>ManifestHash</c> is NULL for a run that follows the latest
+    /// manifest; without a default, no row is rewritten.
+    /// </summary>
+    internal const string PinColumnsSql = """
+        SET LOCK_TIMEOUT 2000;
+        IF COL_LENGTH(N'FlowRuns', N'ManifestHash') IS NULL
+            ALTER TABLE [FlowRuns] ADD [ManifestHash] CHAR(64) COLLATE Latin1_General_BIN2 NULL;
+        IF COL_LENGTH(N'FlowRuns', N'FlowVersion') IS NULL
+            ALTER TABLE [FlowRuns] ADD [FlowVersion] NVARCHAR(64) NULL;
+        IF COL_LENGTH(N'FlowServers', N'HonoursPins') IS NULL
+            ALTER TABLE [FlowServers] ADD [HonoursPins] BIT NULL;
+        """;
+
+    /// <summary>SQL Server's "lock request time out period exceeded" error number.</summary>
+    private const int LockTimeoutErrorNumber = 1222;
+
+    /// <summary>"Column names in each table must be unique": another host added the column between the check and the statement.</summary>
+    private const int DuplicateColumnErrorNumber = 2705;
+
+    /// <summary>How long <see cref="AddPinColumnsAsync"/> goes on trying.</summary>
+    private static readonly TimeSpan PinColumnsTimeout = TimeSpan.FromMinutes(1);
+
+    /// <summary>Adds the columns of <see cref="PinColumnsSql"/>, again and again while a table is busy.</summary>
+    /// <param name="cancellationToken">Host start-up cancellation.</param>
+    /// <remarks>On a schema that has them, one round trip that locks nothing.</remarks>
+    private async Task AddPinColumnsAsync(CancellationToken cancellationToken)
+    {
+        var started = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            try
+            {
+                // A connection of its own, for the lock timeout.
+                await using var conn = new SqlConnection(_connectionString);
+                await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+                await using var cmd = conn.CreateCommand();
+                cmd.CommandText = PinColumnsSql;
+                await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (SqlException ex) when (ex.Number is LockTimeoutErrorNumber or DeadlockVictimErrorNumber or DuplicateColumnErrorNumber
+                && Stopwatch.GetElapsedTime(started) < PinColumnsTimeout)
+            {
+                LogPinColumnsWaiting(ex.Message);
+                await Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
 }

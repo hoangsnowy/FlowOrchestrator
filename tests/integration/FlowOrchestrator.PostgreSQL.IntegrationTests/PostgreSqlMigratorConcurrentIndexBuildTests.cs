@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Data;
 using Dapper;
+using FlowOrchestrator.Core.Storage;
 using Microsoft.Extensions.Logging;
 using Npgsql;
 
@@ -90,6 +91,134 @@ public sealed class PostgreSqlMigratorConcurrentIndexBuildTests : IClassFixture<
         Assert.True(buildStillRunning, "The build was not in flight during the re-run, so the test proved nothing.");
         Assert.DoesNotContain(buildingLog.Entries, e => e.EventId == 7213);
     }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Hosts_that_find_tables_missing_at_the_same_time_all_start(bool isUpgrade)
+    {
+        // Arrange — on an upgrade the tables of 2.2 are missing, on a new installation all of them
+        const int Hosts = 6;
+        var cs = await CreateDatabaseAsync();
+        using (var initial = new PostgreSqlFlowOrchestratorMigrator(cs, new CapturingLogger()))
+        {
+            await initial.StartAsync(CancellationToken.None);
+            await initial.BackgroundIndexBuild;
+        }
+
+        var failures = new List<string>();
+        var conflicts = 0;
+
+        // Whether two of them meet is a matter of luck, less likely on a machine with few cores: go on until it has happened.
+        for (var round = 0; round < (isUpgrade ? 10 : 5) || (conflicts == 0 && round < 60); round++)
+        {
+            if (isUpgrade)
+            {
+                await using var conn = new NpgsqlConnection(cs);
+                await conn.ExecuteAsync(
+                    """
+                    DROP TABLE flow_manifest_versions, flow_step_parks;
+                    ALTER TABLE flow_runs DROP COLUMN manifest_hash, DROP COLUMN flow_version;
+                    ALTER TABLE flow_servers DROP COLUMN honours_pins;
+                    """);
+            }
+            else
+            {
+                cs = await CreateDatabaseAsync();
+            }
+
+            // With a connection of its own in the pool, no host gets ahead of the others by connecting faster.
+            var connections = Enumerable.Range(0, Hosts).Select(_ => new NpgsqlConnection(cs)).ToArray();
+            await Task.WhenAll(connections.Select(connection => connection.OpenAsync()));
+            await Task.WhenAll(connections.Select(connection => connection.DisposeAsync().AsTask()));
+
+            // Act
+            var logs = Enumerable.Range(0, Hosts).Select(_ => new CapturingLogger()).ToArray();
+            var hosts = logs.Select(log => new PostgreSqlFlowOrchestratorMigrator(cs, log)).ToArray();
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var starts = hosts.Select(host => Task.Run(async () =>
+            {
+                await gate.Task;
+                await host.StartAsync(CancellationToken.None);
+                await host.BackgroundIndexBuild;
+            })).ToArray();
+            gate.SetResult();
+            failures.AddRange((await Task.WhenAll(starts.Select(OutcomeWithinBudgetAsync))).OfType<string>().Select(failure => $"round {round}: {failure}"));
+            var met = logs.Sum(log => log.Entries.Count(e => e.EventId == 7222));
+            conflicts += met;
+            TestContext.Current.TestOutputHelper?.WriteLine($"round {round}: {met} conflicts");
+            foreach (var host in hosts)
+            {
+                host.Dispose();
+            }
+
+            Assert.Equal(new RunPin(), await new PostgreSqlFlowRunStore(cs).GetRunPinAsync(Guid.NewGuid()));
+        }
+
+        // Assert
+        Assert.True(failures.Count == 0, "A host's start failed: " + string.Join(" | ", failures.Take(5)));
+        Assert.True(conflicts > 0, "No host ran into another one, so the test proved nothing.");
+    }
+
+    [Fact]
+    public async Task Upgrade_from_2_1_beside_an_open_transaction_lets_writers_through_and_finishes_when_it_ends()
+    {
+        // Arrange — the schema of 2.1 with a run in it, and a transaction that has written to flow_runs and stays open.
+        var cs = await CreateDatabaseAsync();
+        using (var initial = new PostgreSqlFlowOrchestratorMigrator(cs, new CapturingLogger()))
+        {
+            await initial.StartAsync(CancellationToken.None);
+            await initial.BackgroundIndexBuild;
+        }
+
+        var oldRun = Guid.NewGuid();
+        await using var holder = new NpgsqlConnection(cs);
+        await holder.OpenAsync();
+        await holder.ExecuteAsync(
+            """
+            DROP TABLE flow_manifest_versions, flow_step_parks;
+            ALTER TABLE flow_runs DROP COLUMN manifest_hash, DROP COLUMN flow_version;
+            ALTER TABLE flow_servers DROP COLUMN honours_pins;
+            """);
+        await InsertRunAsOf21Async(holder, oldRun);
+        await using var open = await holder.BeginTransactionAsync();
+        await holder.ExecuteAsync("UPDATE flow_runs SET flow_name = 'held' WHERE id = @oldRun", new { oldRun }, open);
+        var log = new CapturingLogger();
+        using var upgrade = new PostgreSqlFlowOrchestratorMigrator(cs, log);
+
+        // Act — a host of 2.1 goes on writing while the new host waits for the table.
+        var start = upgrade.StartAsync(CancellationToken.None);
+        while (!log.Entries.Any(e => e.EventId == 7221) && !start.IsCompleted)
+        {
+            await Task.Delay(50);
+        }
+
+        var writtenBeside = await OutcomeWithinBudgetAsync(Task.Run(async () =>
+        {
+            await using var writer = new NpgsqlConnection(cs);
+            await InsertRunAsOf21Async(writer, Guid.NewGuid());
+        }));
+        var waited = !start.IsCompleted;
+        await open.CommitAsync();
+        var startFailure = await OutcomeWithinBudgetAsync(start);
+
+        // Assert
+        Assert.True(waited, "The migration did not have to wait, so the test proved nothing.");
+        Assert.True(writtenBeside is null, $"A write waited behind the migration: {writtenBeside}");
+        Assert.True(startFailure is null, startFailure);
+        var store = new PostgreSqlFlowRunStore(cs);
+        Assert.Equal(new RunPin { RunExists = true }, await store.GetRunPinAsync(oldRun));
+        await InsertRunAsOf21Async(holder, Guid.NewGuid());
+        await upgrade.BackgroundIndexBuild.WaitAsync(Budget);
+    }
+
+    /// <summary>The insert of 2.1, whose hosts go on running beside a migrated schema.</summary>
+    private static Task InsertRunAsOf21Async(NpgsqlConnection connection, Guid runId) => connection.ExecuteAsync(
+        """
+        INSERT INTO flow_runs (id, flow_id, flow_name, status, trigger_key, trigger_data_json, background_job_id, started_at, source_run_id)
+        VALUES (@runId, @runId, 'Upgrade', 'Running', 'manual', NULL, NULL, NOW(), NULL)
+        """,
+        new { runId });
 
     [Fact]
     public async Task Host_starting_during_another_hosts_index_build_leaves_that_build_alone()

@@ -7,7 +7,8 @@ namespace FlowOrchestrator.Testing.Shared;
 /// The contract of the conditional writes of 2.1, run unchanged against every built-in store: a step is skipped only while
 /// the reason holds (<see cref="IFlowRunRuntimeStore.TryRecordSkippedStepAsync"/>), a run is completed only while its steps
 /// are the ones the decision was based on (<see cref="IFlowRunStore.TryCompleteRunAsync"/>), and an operator's retry changes
-/// everything it has to change at once (<see cref="IFlowRunStore.TryRetryStepAsync"/>).
+/// everything it has to change at once (<see cref="IFlowRunStore.TryRetryStepAsync"/>). Since 2.2 also the start of an attempt
+/// (<see cref="IFlowRunStore.TryRecordLeasedStepStartAsync"/>), which only the holder of the step's lease records.
 /// </summary>
 public abstract class RunTransitionStoreContract
 {
@@ -21,6 +22,9 @@ public abstract class RunTransitionStoreContract
 
     /// <summary>How many deadlocks the server has resolved so far; <c>0</c> for a store that cannot tell.</summary>
     protected virtual Task<long> DeadlocksAsync() => Task.FromResult(0L);
+
+    /// <summary>Waits until a lease of no length, taken just now, is over on the store's clock. That of SQL Server on Linux only moves on every 4 ms.</summary>
+    protected virtual Task WaitForTheClockAsync() => Task.Delay(20, TestContext.Current.CancellationToken);
 
     private static StepSkip Skip(Guid runId, string key = "b", bool takeOver = false) => new(runId, key, "Work", Reason)
     {
@@ -67,6 +71,215 @@ public abstract class RunTransitionStoreContract
 
     private static async Task<string?> StatusAsync(FrontierStores stores, Guid runId, string key)
         => (await stores.Runtime.GetStepStatusesAsync(runId, [key])).TryGetValue(key, out var status) ? status.ToString() : null;
+
+    [Fact]
+    public async Task Start_ByTheHolderOfTheLease_WritesTheRowAndTheAttempt()
+    {
+        // Arrange
+        var stores = CreateStores();
+        var runId = await StartWithFailedStepAsync(stores);
+        var lease = await stores.Runtime.TryAcquireStepLeaseAsync(runId, "b", "worker", TimeSpan.FromMinutes(5));
+
+        // Act
+        var recorded = await stores.Run.TryRecordLeasedStepStartAsync(lease!, "Work", """{"v":1}""", "job-1", "server-1");
+
+        // Assert
+        Assert.True(recorded);
+        var step = (await stores.Run.GetRunDetailAsync(runId))!.Steps!.Single(s => s.StepKey == "b");
+        Assert.Equal(("Running", "Work", """{"v":1}""", "job-1", 1), (step.Status, step.StepType, step.InputJson, step.JobId, step.AttemptCount));
+        Assert.Null(step.CompletedAt);
+        var attempt = Assert.Single(step.Attempts!);
+        Assert.Equal(("Running", """{"v":1}""", "job-1", "server-1"), (attempt.Status, attempt.InputJson, attempt.JobId, attempt.ServerId));
+        Assert.True(await stores.Runtime.TryRecordLeasedStepCompleteAsync(lease!, "Succeeded", null, null));
+    }
+
+    [Theory]
+    [InlineData("taken over")]
+    [InlineData("taken over and finished")]
+    [InlineData("released")]
+    [InlineData("released and claimed again")]
+    [InlineData("finished and retried")]
+    public async Task Start_IsRefused_AndChangesNothing_WhenTheLeaseIsNoLongerTheStepsOwn(string meanwhile)
+    {
+        // Arrange
+        var stores = CreateStores();
+        var runId = await StartWithFailedStepAsync(stores);
+        var isRetried = meanwhile == "finished and retried";
+        var lease = await stores.Runtime.TryAcquireStepLeaseAsync(runId, "b", "slow worker", meanwhile.StartsWith("taken", StringComparison.Ordinal) ? TimeSpan.Zero : TimeSpan.FromMinutes(5));
+        await Task.Delay(20, TestContext.Current.CancellationToken);
+        if (isRetried)
+        {
+            await stores.Run.RecordStepStartAsync(runId, "b", "Work", null, null);
+            Assert.True(await stores.Runtime.TryRecordLeasedStepCompleteAsync(lease!, "Failed", null, "boom"));
+            Assert.Equal(StepRetryReset.ResetAndRecorded, await stores.Run.TryRetryStepAsync(new StepRetry(runId, "b") { Dependents = [] }));
+        }
+        else if (meanwhile.StartsWith("released", StringComparison.Ordinal))
+        {
+            Assert.True(await stores.Runtime.ReleaseStepLeaseAsync(lease!));
+        }
+
+        if (meanwhile is not ("released" or "finished and retried"))
+        {
+            var next = await stores.Runtime.TryAcquireStepLeaseAsync(runId, "b", "other worker", TimeSpan.FromMinutes(5));
+            Assert.True(await stores.Run.TryRecordLeasedStepStartAsync(next!, "Work", null, "job-2", "server-2"));
+            if (meanwhile == "taken over and finished")
+            {
+                Assert.True(await stores.Runtime.TryRecordLeasedStepCompleteAsync(next!, "Succeeded", """{"ok":true}""", null));
+            }
+        }
+
+        var before = await RowAsync();
+
+        // Act
+        var recorded = await stores.Run.TryRecordLeasedStepStartAsync(lease!, "Other", """{"late":1}""", "job-1", "server-1");
+
+        // Assert
+        Assert.False(recorded);
+        Assert.Equal(before, await RowAsync());
+
+        async Task<object?> RowAsync()
+            => (await stores.Run.GetRunDetailAsync(runId))!.Steps!.SingleOrDefault(s => s.StepKey == "b") is { } step
+                ? (step.Status, step.StepType, step.InputJson, step.OutputJson, step.JobId, step.AttemptCount, step.StartedAt, step.CompletedAt)
+                : null;
+    }
+
+    [Theory]
+    [InlineData("Succeeded", false)]
+    [InlineData("Failed", false)]
+    [InlineData("Skipped", false)]
+    [InlineData("Pending", true)]
+    [InlineData("Running", true)]
+    public async Task Start_OfAStepThatIsOver_IsRefused_ThoughTheLeaseIsTheStepsOwn(string status, bool expected)
+    {
+        // Arrange - a loop that is being retried is ended by the last of its children, which does not hold its lease
+        var stores = CreateStores();
+        var runId = await StartWithFailedStepAsync(stores);
+        await stores.Run.RecordStepStartAsync(runId, "b", "Work", null, null);
+        if (status != "Running")
+        {
+            await stores.Run.RecordStepCompleteAsync(runId, "b", status, null, null);
+        }
+
+        var lease = await stores.Runtime.TryAcquireStepLeaseAsync(runId, "b", "worker", TimeSpan.FromMinutes(5));
+
+        // Act
+        var recorded = await stores.Run.TryRecordLeasedStepStartAsync(lease!, "Work", null, null, null);
+
+        // Assert
+        Assert.Equal(expected, recorded);
+        Assert.Equal(expected ? "Running" : status, await StatusAsync(stores, runId, "b"));
+    }
+
+    [Fact]
+    public async Task StartAndEndOfALoopAtOnce_TheLoopIsNotOpenedAgain()
+    {
+        // Arrange
+        var stores = CreateStores();
+        var deadlocks = await DeadlocksAsync();
+        var startedFirst = 0;
+
+        for (var i = 0; i < Repetitions; i++)
+        {
+            var runId = await StartWithFailedStepAsync(stores);
+            await stores.Run.RecordStepStartAsync(runId, "b", "ForEach", null, null);
+            var lease = await stores.Runtime.TryAcquireStepLeaseAsync(runId, "b", "retry", TimeSpan.FromMinutes(5));
+
+            // Act
+            var start = Task.Run(() => stores.Run.TryRecordLeasedStepStartAsync(lease!, "ForEach", null, null, null));
+            var end = Task.Run(() => stores.Run.TryCompleteRunningStepAsync(runId, "b", "Succeeded", null, null));
+            await Task.WhenAll(start, end);
+
+            // Assert - whichever came first, the loop is over
+            Assert.True(await end);
+            Assert.Equal("Succeeded", await StatusAsync(stores, runId, "b"));
+            startedFirst += await start ? 1 : 0;
+        }
+
+        Assert.Equal(deadlocks, await DeadlocksAsync());
+        TestContext.Current.TestOutputHelper?.WriteLine($"{startedFirst} of {Repetitions} starts came first.");
+    }
+
+    [Fact]
+    public async Task StartEndAndRetryAtOnce_NoneWaitsForTheOthersForEver()
+    {
+        // Arrange
+        var stores = CreateStores();
+        for (var i = 0; i < Repetitions; i++)
+        {
+            var runId = await StartWithFailedStepAsync(stores);
+            await stores.Run.RecordStepStartAsync(runId, "b", "ForEach", null, null);
+            await stores.Run.RecordStepCompleteAsync(runId, "b", "Failed", null, "boom");
+            var lease = await stores.Runtime.TryAcquireStepLeaseAsync(runId, "b", "worker", TimeSpan.FromMinutes(5));
+
+            // Act
+            var calls = new[]
+            {
+                Task.Run(() => (Task)stores.Run.TryRecordLeasedStepStartAsync(lease!, "ForEach", null, null, null)),
+                Task.Run(() => (Task)stores.Run.TryRetryStepAsync(new StepRetry(runId, "b") { Dependents = [] })),
+                Task.Run(() => (Task)stores.Run.TryCompleteRunningStepAsync(runId, "b", "Succeeded", null, null))
+            };
+            await Task.WhenAll(calls).WaitAsync(TimeSpan.FromSeconds(60), TestContext.Current.CancellationToken);
+
+            // Assert - which of them won is a matter of luck
+            Assert.Contains(await StatusAsync(stores, runId, "b"), new[] { "Running", "Failed", "Succeeded" });
+        }
+
+        // Start and retry lock the step and its lease in opposite orders, and the store repeats what SQL Server breaks off. Its counter follows some 20 ms later;
+        // the next test must not take such a deadlock for one of its own.
+        await Task.Delay(500, TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
+    public async Task StartAndTakeoverAtOnce_AStepThatIsFinishedStaysFinished()
+    {
+        // Arrange
+        var stores = CreateStores();
+        var refused = 0;
+        var deadlocks = await DeadlocksAsync();
+
+        for (var i = 0; i < Repetitions; i++)
+        {
+            var runId = await StartWithFailedStepAsync(stores);
+            var slow = await stores.Runtime.TryAcquireStepLeaseAsync(runId, "b", "slow worker", TimeSpan.Zero);
+            await WaitForTheClockAsync();
+
+            // Act
+            var late = Task.Run(() => stores.Run.TryRecordLeasedStepStartAsync(slow!, "Work", null, null, null));
+            var other = Task.Run(async () =>
+            {
+                var lease = await stores.Runtime.TryAcquireStepLeaseAsync(runId, "b", "other worker", TimeSpan.FromMinutes(5));
+                return await stores.Run.TryRecordLeasedStepStartAsync(lease!, "Work", null, null, null)
+                    && await stores.Runtime.TryRecordLeasedStepCompleteAsync(lease!, "Succeeded", null, null);
+            });
+            await Task.WhenAll(late, other);
+
+            // Assert
+            Assert.True(await other);
+            Assert.Equal("Succeeded", await StatusAsync(stores, runId, "b"));
+            refused += await late ? 0 : 1;
+        }
+
+        Assert.Equal(deadlocks, await DeadlocksAsync());
+        TestContext.Current.TestOutputHelper?.WriteLine($"{refused} of {Repetitions} late starts were refused.");
+    }
+
+    [Fact]
+    public async Task JobIdOfADispatchThatWasReleasedMeanwhile_DoesNotBringItBack()
+    {
+        // Arrange - a fast step has been executed, and waits for its next check, before the worker that sent it notes the job id
+        var stores = CreateStores();
+        var runId = await StartWithFailedStepAsync(stores);
+        Assert.True(await stores.Run.TryRecordDispatchAsync(runId, "b"));
+        await stores.Run.ReleaseDispatchAsync(runId, "b");
+
+        // Act
+        await stores.Run.AnnotateDispatchAsync(runId, "b", "job-1");
+
+        // Assert
+        Assert.False(await stores.Run.IsStepDispatchedAsync(runId, "b"));
+        Assert.True(await stores.Run.TryRecordDispatchAsync(runId, "b"));
+        Assert.Contains("b", await stores.Run.GetDispatchedStepKeysAsync(runId));
+    }
 
     [Fact]
     public async Task Skip_WritesTheRowTheAttemptAndTheClaim_Once()

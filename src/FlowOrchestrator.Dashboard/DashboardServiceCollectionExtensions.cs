@@ -29,7 +29,7 @@ namespace FlowOrchestrator.Dashboard;
 /// Extension methods for registering the FlowOrchestrator dashboard services and mapping
 /// the dashboard SPA, REST API, and webhook endpoints onto an <see cref="IEndpointRouteBuilder"/>.
 /// </summary>
-public static class DashboardServiceCollectionExtensions
+public static partial class DashboardServiceCollectionExtensions
 {
     /// <summary>
     /// Registers core dashboard services with default options.
@@ -322,7 +322,7 @@ public static class DashboardServiceCollectionExtensions
                 runIdFilter = parsed;
             }
 
-            await SseEndpointHandler.HandleAsync(http, broadcaster, runIdFilter);
+            await SseEndpointHandler.HandleAsync(http, broadcaster, runIdFilter, view: CanOperate(http) ? null : EventForViewer);
         });
 
         // ── Flow catalog endpoints ──
@@ -908,16 +908,22 @@ public static class DashboardServiceCollectionExtensions
             // this caller may, so it can show "Send signal" or "Requires role: …". Added only when such a step is
             // parked, so the common poll keeps the plain FlowRunRecord shape and its allocation-free write.
             var signalAuthorization = await DescribeParkedSignalRestrictionsAsync(http, run, options.Authorization.UnregisteredFlowSignals);
-            if (signalAuthorization is null)
+            var pin = await DescribePinAsync(http, id);
+            if (signalAuthorization is null && pin is null)
             {
                 await WriteJsonAsync(http.Response, visible);
                 return;
             }
 
             var body = JsonSerializer.SerializeToNode(visible, _camelCaseOptions)!.AsObject();
-            body["signalAuthorization"] = JsonSerializer.SerializeToNode(signalAuthorization, _camelCaseOptions);
+            if (signalAuthorization is not null)
+                body["signalAuthorization"] = JsonSerializer.SerializeToNode(signalAuthorization, _camelCaseOptions);
+            foreach (var (name, value) in pin ?? [])
+                body[name] = JsonSerializer.SerializeToNode(value, _camelCaseOptions);
             await WriteJsonAsync(http.Response, body);
         });
+
+        MapPinningEndpoints(group);
 
         group.MapGet("/api/runs/{id:guid}/steps", async (HttpContext http, IFlowRunStore store, Guid id) =>
         {
@@ -1062,6 +1068,9 @@ public static class DashboardServiceCollectionExtensions
                 }
             }
 
+            if (!closedImmediately)
+                await WakeParksAsync(http, runId);
+
             await WriteJsonAsync(http.Response,new
             {
                 success = true,
@@ -1099,6 +1108,12 @@ public static class DashboardServiceCollectionExtensions
             // everything after the engine's durable reset must outlive a client that disconnects.
             var engine = http.RequestServices.GetRequiredService<IFlowOrchestrator>();
             var outcome = await engine.RetryStepAsync(run.FlowId, runId, stepKey);
+            if (outcome is StepRetryResult { Outcome: StepRetryOutcome.ManifestUnavailable })
+            {
+                await WriteUnavailableAsync(http, $"The manifest version that run '{runId}' is pinned to is not available on this host. Nothing was changed; try again later.");
+                return;
+            }
+
             if (outcome is StepRetryResult { Accepted: false } rejected)
             {
                 var notFailed = rejected.Outcome == StepRetryOutcome.NotFailed;
@@ -1178,21 +1193,32 @@ public static class DashboardServiceCollectionExtensions
 
             // Registry resolved with a fallback, per the dashboard DI rule. Restrictions are read from the flows
             // registered in THIS host; a run whose flow it does not register is refused unless the host opted in
-            // to the operator rule (UnregisteredFlowSignals). Same decision as run detail's canSignal.
+            // to the operator rule (UnregisteredFlowSignals). Same decision as run detail's canSignal. A pinned run is judged by its own version too.
             var registry = http.RequestServices.GetService<FlowRegistry>() ?? FlowRegistry.Empty;
-            var decision = await Security.SignalAuthorization.DecideAsync(
+            var decision = await Security.SignalAuthorization.DecideForRunAsync(
                 http,
                 access,
                 registry.TryGetFlow(run.FlowId, out var flow) ? flow : null,
+                await ResolveRunManifestAsync(http, registry, runId, run.FlowId),
                 signalName,
                 options.Authorization.UnregisteredFlowSignals);
-            if (!decision.Allowed)
+            var isActive = string.Equals(run.Status, "Running", StringComparison.OrdinalIgnoreCase);
+            if (decision.IsUnavailable && isActive)
+            {
+                // Not 403: a sender takes that as final and drops the approval.
+                if (authLogger is not null)
+                    Security.DashboardAuthLog.SignalRestrictionUnavailable(authLogger, ForLog(signalName), runId, ForLog(decision.DenialReason) ?? "unknown");
+                await WriteUnavailableAsync(http, UnavailableRestrictionMessage + " The signal was not delivered; send it again later.");
+                return;
+            }
+
+            if (!decision.Allowed && !decision.IsUnavailable)
             {
                 await DenySignalAsync(http, authLogger, access, runId, signalName, decision);
                 return;
             }
 
-            if (!string.Equals(run.Status, "Running", StringComparison.OrdinalIgnoreCase))
+            if (!isActive)
             {
                 http.Response.StatusCode = StatusCodes.Status400BadRequest;
                 await WriteJsonAsync(http.Response, new { error = $"Run is not active (status: {run.Status})." });
@@ -2173,10 +2199,10 @@ public static class DashboardServiceCollectionExtensions
     /// <returns>
     /// Per step: <c>allowedRoles</c> / <c>policy</c> of the step's own restriction (names only),
     /// <c>requirements</c> (every restricted step the signal name reaches), <c>misconfigured</c>,
-    /// <c>flowUnregistered</c>, <c>requirement</c> (sentence) and <c>canSignal</c>.
+    /// <c>flowUnregistered</c>, <c>unavailable</c>, <c>requirement</c> (sentence) and <c>canSignal</c>.
     /// </returns>
     /// <remarks>
-    /// <c>canSignal</c> comes from <see cref="Security.SignalAuthorization.DecideAsync"/>, the decision the signal
+    /// <c>canSignal</c> comes from <see cref="Security.SignalAuthorization.DecideForRunAsync"/>, the decision the signal
     /// endpoint makes, for the signal name the step waits on — so steps sharing a name get the endpoint's union
     /// rule and the page never offers a delivery the endpoint refuses. Run detail is polled while open: one pass
     /// over the step records, and one decision per distinct signal name among the parked steps.
@@ -2189,7 +2215,7 @@ public static class DashboardServiceCollectionExtensions
         if (run.Steps is not { Count: > 0 } steps)
             return null;
 
-        var resolvedFlow = false;
+        RunManifest? manifest = null;
         IFlowDefinition? flow = null;
         Security.DashboardAccess? access = null;
         Dictionary<string, Security.SignalAccessDecision>? decisions = null;
@@ -2201,27 +2227,28 @@ public static class DashboardServiceCollectionExtensions
                 || !string.Equals(step.StepType, WaitForSignalHandler.StepTypeName, StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            if (!resolvedFlow)
+            if (manifest is null)
             {
-                resolvedFlow = true;
                 var registry = http.RequestServices.GetService<FlowRegistry>() ?? FlowRegistry.Empty;
                 flow = registry.TryGetFlow(run.FlowId, out var found) ? found : null;
+                manifest = await ResolveRunManifestAsync(http, registry, run.Id, run.FlowId);
                 access = http.Items[Security.DashboardAccess.ItemKey] as Security.DashboardAccess ?? Security.DashboardAccess.Unprotected;
             }
 
-            var template = flow?.Manifest.Steps.FindStep(step.StepKey);
+            var template = manifest.Flow?.Manifest.Steps.FindStep(step.StepKey);
             var signalName = Security.SignalAuthorization.SignalNameOf(step.InputJson, template);
             decisions ??= new(StringComparer.OrdinalIgnoreCase);
             if (!decisions.TryGetValue(signalName, out var decision))
             {
-                decision = await Security.SignalAuthorization.DecideAsync(http, access!, flow, signalName, unregistered);
+                decision = await Security.SignalAuthorization.DecideForRunAsync(http, access!, flow, manifest, signalName, unregistered);
                 decisions[signalName] = decision;
             }
 
-            if (!decision.IsRestricted && !decision.FlowUnregistered)
+            if (!decision.IsRestricted && !decision.FlowUnregistered && !decision.IsUnavailable)
                 continue;   // operator rule: the page's view-only mode already matches it
 
-            var own = template is null ? null : Security.SignalAuthorization.Read(step.StepKey, template);
+            // Of a pinned run, the restriction that applies to the step may be the registered one; it is among the requirements.
+            var own = template is null || manifest.ManifestHash is not null ? null : Security.SignalAuthorization.Read(step.StepKey, template);
             var shown = own ?? (decision.IsRestricted ? decision.Requirements[0] : null);
             var requirements = new List<object>(decision.Requirements.Count);
             var misconfigured = false;
@@ -2238,8 +2265,11 @@ public static class DashboardServiceCollectionExtensions
                 requirements,
                 misconfigured,
                 flowUnregistered = decision.FlowUnregistered,
+                unavailable = decision.IsUnavailable,
                 canSignal = decision.Allowed,
-                requirement = decision.FlowUnregistered ? UnregisteredFlowMessage : Security.SignalAuthorization.Describe(decision.Requirements),
+                requirement = decision.FlowUnregistered ? UnregisteredFlowMessage
+                    : decision.IsUnavailable ? UnavailableRestrictionMessage
+                    : Security.SignalAuthorization.Describe(decision.Requirements),
             };
         }
 

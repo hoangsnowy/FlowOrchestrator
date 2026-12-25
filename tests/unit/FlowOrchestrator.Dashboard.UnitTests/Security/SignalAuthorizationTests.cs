@@ -268,12 +268,12 @@ public sealed class SignalAuthorizationTests
         // Act
         var passes = await SignalAuthorization.AuthorizeAsync(http, SignedIn(new Claim("finance_lead", "true")), [policy]);
         var fails = await SignalAuthorization.AuthorizeAsync(http, SignedIn(new Claim("roles", "flow-operator")), [policy]);
-        var misconfigured = await SignalAuthorization.AuthorizeAsync(http, SignedIn(new Claim("finance_lead", "true")), [unknown]);
+        var unregistered = await SignalAuthorization.AuthorizeAsync(http, SignedIn(new Claim("finance_lead", "true")), [unknown]);
 
         // Assert
         Assert.Equal(SignalAuthorizationOutcome.Allowed, passes);
         Assert.Equal(SignalAuthorizationOutcome.PolicyFailed, fails);
-        Assert.Equal(SignalAuthorizationOutcome.Misconfigured, misconfigured);
+        Assert.Equal(SignalAuthorizationOutcome.PolicyUnknown, unregistered);
     }
 
     [Fact]

@@ -37,6 +37,9 @@
 - name: Storage Backends
   href: storage.md
 
+- name: Pinning Runs to Their Manifest
+  href: manifest-pinning.md
+
 - name: Dashboard
   href: dashboard.md
 
