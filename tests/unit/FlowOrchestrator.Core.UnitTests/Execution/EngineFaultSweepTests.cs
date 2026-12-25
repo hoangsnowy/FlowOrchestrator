@@ -2,6 +2,7 @@ using System.Reflection;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Configuration;
 using FlowOrchestrator.Core.Execution;
+using FlowOrchestrator.Core.Execution.Internal;
 using FlowOrchestrator.Core.Hosting;
 using FlowOrchestrator.Core.Notifications;
 using FlowOrchestrator.Core.Observability;
@@ -103,6 +104,63 @@ public sealed class EngineFaultSweepTests
         Assert.True(failures.Count == 0, $"{failures.Count} of {expected.Calls.Count * 2} faults:{Environment.NewLine}{string.Join(Environment.NewLine, failures.Take(40))}");
     }
 
+    /// <summary>
+    /// A step of a pinned run was parked, and now a host has its handler: three messages of the park are in the queue, and any one call fails while they are
+    /// handled.
+    /// </summary>
+    [Theory]
+    [InlineData("chain, first")]
+    [InlineData("chain, second")]
+    [InlineData("poll")]
+    [InlineData("diamond")]
+    [InlineData("loop child")]
+    [InlineData("cancelled")]
+    public async Task AnySingleCallFails_WhileAParkedStepGoesOn_TheRunStillEnds(string shape)
+    {
+        // Arrange
+        var steps = shape switch
+        {
+            "chain, first" or "cancelled" => new StepCollection { ["a"] = Extra(), ["b"] = Work("a") },
+            "chain, second" => new StepCollection { ["a"] = Work(), ["b"] = Extra("a"), ["c"] = Work("b") },
+            "poll" => new StepCollection { ["poll"] = Extra(), ["b"] = Work("poll") },
+            "diamond" => new StepCollection { ["a"] = Work(), ["b"] = Extra("a"), ["c"] = Work("a"), ["d"] = Work("b", "c") },
+            _ => new StepCollection { ["each"] = Loop(2, new StepCollection { ["x"] = Extra(), ["y"] = Work("x") }), ["z"] = Work("each") }
+        };
+        var flow = Flow(FlowId, "1", steps);
+        var expected = new Simulation(flow, pinned: true) { CancelsWhileParked = shape == "cancelled" };
+        await expected.RunAsync();
+        Assert.Equal(shape == "cancelled" ? "Cancelled" : "Succeeded", expected.RunStatus);
+        var failures = new List<string>();
+
+        // Act
+        for (var call = 0; call < expected.Calls.Count; call++)
+        {
+            foreach (var afterEffect in new[] { false, true })
+            {
+                var sim = new Simulation(flow, pinned: true) { FailCall = call, FailAfterEffect = afterEffect, CancelsWhileParked = shape == "cancelled" };
+                await sim.RunAsync();
+                if (sim.RunStatus == "Running")
+                {
+                    failures.Add($"call {call} ({sim.Calls[call]}) failed {(afterEffect ? "after" : "before")} its effect: the run is stuck, steps are {sim.Statuses}");
+                }
+                else if (sim.RunStatus != expected.RunStatus ? sim.FailedStep is null : shape != "cancelled" && sim.FailedStep is null && sim.Statuses != expected.Statuses)
+                {
+                    failures.Add($"call {call} ({sim.Calls[call]}) failed {(afterEffect ? "after" : "before")} its effect: {sim.RunStatus}, {sim.Statuses}");
+                }
+            }
+        }
+
+        // Assert
+        Assert.True(failures.Count == 0, $"{failures.Count} of {expected.Calls.Count * 2} faults:{Environment.NewLine}{string.Join(Environment.NewLine, failures.Take(40))}");
+    }
+
+    private static StepMetadata Extra(params string[] after)
+    {
+        var step = Work(after);
+        step.Type = "Extra";
+        return step;
+    }
+
     /// <summary>One engine, one worker, an in-memory store and a queue that delivers a message again when its handling failed.</summary>
     private sealed class Simulation
     {
@@ -115,7 +173,10 @@ public sealed class EngineFaultSweepTests
         private readonly FlowRegistry _flows;
         private readonly InMemoryFlowRunStore _store = new();
         private readonly InMemoryFlowStore _flowStore = new();
-        private readonly FlowOrchestratorEngine _engine;
+        private readonly Func<bool, FlowOrchestratorEngine> _createEngine;
+        private readonly bool _pinned;
+        private FlowOrchestratorEngine _engine;
+        private int _checks;
         private readonly FlowRunControlOptions _options = new();
         private readonly ServiceProvider _services;
         private readonly List<(IStepInstance Step, string MessageId)> _queue = [];
@@ -125,9 +186,10 @@ public sealed class EngineFaultSweepTests
         private string? _currentStep;
         private bool _outcomeRecorded;
 
-        public Simulation(IFlowDefinition flow)
+        public Simulation(IFlowDefinition flow, bool pinned = false)
         {
             _flow = flow;
+            _pinned = pinned;
             _flows = new FlowRegistry([flow]);
             _store.Clock = _clock;
             var runStore = FaultProxy.Wrap<IFlowRunStore>(_store, this);
@@ -135,11 +197,14 @@ public sealed class EngineFaultSweepTests
             var controlStore = FaultProxy.Wrap<IFlowRunControlStore>(_store, this);
             var outputs = FaultProxy.Wrap<IOutputsRepository>(new InMemoryOutputsRepository(), this);
             var dispatcher = FaultProxy.Wrap<IStepDispatcher>(new QueueDispatcher(_queue), this);
+            var pinStore = FaultProxy.Wrap<IFlowManifestPinStore>(_store, this);
+            var pinning = new ManifestPinningOptions { Enabled = pinned }.PinAll();
+            var manifests = new PinnedManifests(pinning, NullLogger<PinnedManifests>.Instance);
             var keeper = new StepLeaseKeeper(_options);
-            _engine = new FlowOrchestratorEngine(
+            _createEngine = hasEveryHandler => new FlowOrchestratorEngine(
                 dispatcher,
                 new FlowGraphPlanner(),
-                new DefaultStepExecutor([new WorkHandler(this), new LoopHandler()], Substitute.For<IServiceProvider>(), outputs, runStore),
+                new DefaultStepExecutor(hasEveryHandler ? [new WorkHandler("Work", this), new WorkHandler("Extra", this), new LoopHandler()] : [new WorkHandler("Work", this), new LoopHandler()], Substitute.For<IServiceProvider>(), outputs, runStore),
                 _flowStore,
                 runStore,
                 outputs,
@@ -152,7 +217,10 @@ public sealed class EngineFaultSweepTests
                 InterleavingSim.Telemetry,
                 NullLogger<FlowOrchestratorEngine>.Instance,
                 NoopFlowEventNotifier.Instance,
-                leaseKeeper: keeper);
+                leaseKeeper: keeper,
+                pinStore: pinStore,
+                manifests: manifests);
+            _engine = _createEngine(!pinned);
             _services = new ServiceCollection()
                 .AddSingleton(runStore)
                 .AddSingleton(runtimeStore)
@@ -160,6 +228,10 @@ public sealed class EngineFaultSweepTests
                 .AddSingleton(dispatcher)
                 .AddSingleton(outputs)
                 .AddSingleton(keeper)
+                .AddSingleton(pinStore)
+                .AddSingleton(controlStore)
+                .AddSingleton<IFlowEventNotifier>(NoopFlowEventNotifier.Instance)
+                .AddSingleton(pinning)
                 .BuildServiceProvider();
         }
 
@@ -168,6 +240,9 @@ public sealed class EngineFaultSweepTests
 
         /// <summary>Whether the failing call takes effect first.</summary>
         public bool FailAfterEffect { get; init; }
+
+        /// <summary>Whether an operator cancels the run while its step is parked, and nobody has the handler.</summary>
+        public bool CancelsWhileParked { get; init; }
 
         /// <summary>Every call made after the trigger, with the step that made it.</summary>
         public List<string> Calls { get; } = [];
@@ -193,6 +268,11 @@ public sealed class EngineFaultSweepTests
         public async Task RunAsync()
         {
             await _engine.TriggerAsync(new TriggerContext { RunId = _runId, Flow = _flow, Trigger = new Trigger("manual", "Manual", new { order = 1 }) });
+            if (_pinned)
+            {
+                await ParkAsync();
+            }
+
             _armed = true;
             await DrainAsync();
 
@@ -206,8 +286,51 @@ public sealed class EngineFaultSweepTests
                     .SweepOnceAsync(TimeSpan.FromMinutes(1), CancellationToken.None);
                 using var leases = new FlowStepLeaseHostedService(scopes, _services.GetRequiredService<StepLeaseKeeper>(), NullLogger<FlowStepLeaseHostedService>.Instance);
                 await leases.SweepOnceAsync(TimeSpan.FromMinutes(1), CancellationToken.None);
+                if (_pinned)
+                {
+                    await SweepParksAsync();
+                    try
+                    {
+                        await _engine.EnforceDueTimeoutsAsync();
+                    }
+                    catch (TimeoutException)
+                    {
+                        // Its host logs it, and the next pass tries again.
+                    }
+                }
+
                 await DrainAsync();
             }
+        }
+
+        /// <summary>Runs the flow where <c>Extra</c> has no handler until its step is parked; then the queue is slow, and three messages of the park are in it.</summary>
+        private async Task ParkAsync()
+        {
+            await DrainAsync();
+            Assert.NotEmpty((await _store.GetBlockedRunsAsync(true, 10)).Items);
+            if (CancelsWhileParked)
+            {
+                await _store.RequestCancelAsync(_runId, "test");
+            }
+            else
+            {
+                _engine = _createEngine(true);
+            }
+
+            for (var i = 0; i < 3; i++)
+            {
+                _clock.Now += TimeSpan.FromHours(1);
+                await SweepParksAsync();
+            }
+
+            Assert.True(_queue.Count >= 3);
+        }
+
+        private Task SweepParksAsync()
+        {
+            _currentStep = "sweep";
+            return new FlowParkedStepHostedService(_services.GetRequiredService<IServiceScopeFactory>(), _services.GetRequiredService<ManifestPinningOptions>(), NullLogger<FlowParkedStepHostedService>.Instance)
+                .SweepOnceAsync(CancellationToken.None);
         }
 
         /// <summary>Counts a call; throws when it is the one to fail.</summary>
@@ -256,14 +379,19 @@ public sealed class EngineFaultSweepTests
             }
         }
 
-        private sealed class WorkHandler(Simulation owner) : IStepHandlerMetadata
+        private sealed class WorkHandler(string type, Simulation owner) : IStepHandlerMetadata
         {
-            public string Type => "Work";
+            public string Type { get; } = type;
 
             public ValueTask<IStepResult> ExecuteAsync(IServiceProvider sp, IExecutionContext ctx, IFlowDefinition flow, IStepInstance step)
             {
                 owner.Executions.Add(step.Key);
                 var failed = step.Key == "bad";
+                if (step.Key == "poll" && ++owner._checks < 3)
+                {
+                    return new ValueTask<IStepResult>(new StepResult { Key = step.Key, Status = StepStatus.Pending, DelayNextStep = TimeSpan.FromSeconds(1) });
+                }
+
                 return new ValueTask<IStepResult>(new StepResult
                 {
                     Key = step.Key,

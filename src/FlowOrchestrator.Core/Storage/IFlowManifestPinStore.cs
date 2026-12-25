@@ -127,7 +127,8 @@ public interface IFlowManifestPinStore
     /// <summary>Returns parked steps of running runs, the oldest first.</summary>
     /// <param name="includeUnreported">Whether to include steps that have not been parked long enough to be reported.</param>
     /// <param name="take">The most items to return.</param>
+    /// <param name="runId">Only the steps of this run, or <see langword="null"/> for those of all runs.</param>
     /// <param name="cancellationToken">Cancels the read.</param>
     /// <returns>The items and how many there are in all.</returns>
-    Task<BlockedRunPage> GetBlockedRunsAsync(bool includeUnreported, int take, CancellationToken cancellationToken = default);
+    Task<BlockedRunPage> GetBlockedRunsAsync(bool includeUnreported, int take, Guid? runId = null, CancellationToken cancellationToken = default);
 }

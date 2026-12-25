@@ -82,13 +82,7 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
         {
             await using var conn = new NpgsqlConnection(_connectionString);
             await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
-
-            await using (var cmd = conn.CreateCommand())
-            {
-                cmd.CommandText = MigrationSql;
-                await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            }
-
+            await CreateSchemaAsync(conn, cancellationToken).ConfigureAwait(false);
             await AddPinColumnsAsync(conn, cancellationToken).ConfigureAwait(false);
 
             // The open-step index is always built in the background; the run-search index only with pg_trgm.
@@ -105,6 +99,39 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
             throw;
         }
     }
+
+    /// <summary>How many times a pass that ran into another host's is started again.</summary>
+    internal const int MigrationConflictAttempts = 60;
+
+    /// <summary>Creates what the schema lacks, and starts over when another host does the same at that moment.</summary>
+    /// <param name="conn">An open connection.</param>
+    /// <param name="cancellationToken">Host start-up cancellation.</param>
+    /// <remarks>
+    /// <c>IF NOT EXISTS</c> does not help hosts that start together on a new version: all of them find a table missing, and all but the first fail on the catalog's unique
+    /// indexes once that one has committed. The pass is one transaction, so the next one finds everything there.
+    /// </remarks>
+    private async Task CreateSchemaAsync(NpgsqlConnection conn, CancellationToken cancellationToken)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await using var cmd = conn.CreateCommand();
+                cmd.CommandText = MigrationSql;
+                await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (PostgresException ex) when (IsConflictWithAnotherHost(ex) && attempt < MigrationConflictAttempts)
+            {
+                LogMigrationConflict(ex.MessageText);
+                await Task.Delay(Random.Shared.Next(20, 200), cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static bool IsConflictWithAnotherHost(PostgresException exception) => exception.SqlState
+        is PostgresErrorCodes.UniqueViolation or PostgresErrorCodes.DuplicateTable or PostgresErrorCodes.DuplicateColumn or PostgresErrorCodes.DuplicateObject
+        or PostgresErrorCodes.DeadlockDetected;
 
     /// <summary>Cancels a background index build that is still running (PostgreSQL leaves it INVALID; the next start rebuilds it).</summary>
     /// <param name="cancellationToken">Host shutdown budget.</param>
@@ -393,6 +420,9 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
 
     [LoggerMessage(EventId = 7214, Level = LogLevel.Warning, Message = "UseRunSearchIndex() is not implemented on PostgreSQL and is ignored: deep search uses the pg_trgm indexes on flow_steps.")]
     private partial void LogTokenIndexNotSupported();
+
+    [LoggerMessage(EventId = 7222, Level = LogLevel.Information, Message = "Another host is creating the schema at the same time ({Reason}). Trying again.")]
+    private partial void LogMigrationConflict(string reason);
 
     [LoggerMessage(EventId = 7221, Level = LogLevel.Information, Message = "Adding the columns for pinned runs has to wait for a transaction that is using flow_runs or flow_servers: {Reason}. Trying again.")]
     private partial void LogPinColumnsWaiting(string reason);

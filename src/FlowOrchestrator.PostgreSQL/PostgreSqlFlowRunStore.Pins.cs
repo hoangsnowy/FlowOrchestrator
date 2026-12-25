@@ -266,13 +266,15 @@ internal sealed partial class PostgreSqlFlowRunStore : IFlowManifestPinStore
         return [.. rows.Select(row => row.ToPark())];
     }
 
+    // now(), not clock_timestamp(): only a stable function can be compared through the index, and without it the planner takes a third of all parks for due and
+    // reads the history of all runs.
     private const string DeleteFinishedParksSql = """
         WITH finished AS (
             SELECT p.run_id, p.step_key, r.status IS DISTINCT FROM 'Running' AS is_run_over
             FROM flow_step_parks p
             LEFT JOIN flow_runs r ON r.id = p.run_id
             LEFT JOIN flow_steps s ON s.run_id = p.run_id AND s.step_key = p.step_key
-            WHERE p.next_attempt_at <= clock_timestamp()
+            WHERE p.next_attempt_at <= now()
               AND (r.status IS DISTINCT FROM 'Running' OR s.status NOT IN ('Running', 'Pending'))
             FOR UPDATE OF p SKIP LOCKED
         ),
@@ -292,7 +294,7 @@ internal sealed partial class PostgreSqlFlowRunStore : IFlowManifestPinStore
                    EXTRACT(EPOCH FROM clock_timestamp() - p.first_parked_at)::float8 AS age
             FROM flow_step_parks p
             JOIN flow_runs r ON r.id = p.run_id AND r.status = 'Running'
-            WHERE p.next_attempt_at <= clock_timestamp()
+            WHERE p.next_attempt_at <= now()
               AND p.flow_id = ANY(@FlowIds)
               AND NOT EXISTS (
                   SELECT 1 FROM flow_step_claims c
@@ -386,23 +388,24 @@ internal sealed partial class PostgreSqlFlowRunStore : IFlowManifestPinStore
     }
 
     /// <inheritdoc/>
-    public async Task<BlockedRunPage> GetBlockedRunsAsync(bool includeUnreported, int take, CancellationToken cancellationToken = default)
+    public async Task<BlockedRunPage> GetBlockedRunsAsync(bool includeUnreported, int take, Guid? runId = null, CancellationToken cancellationToken = default)
     {
+        var ofRun = runId is null ? string.Empty : "AND p.run_id = @RunId";
         await using var conn = new NpgsqlConnection(_connectionString);
         await using var results = await conn.QueryMultipleAsync(Command(
-            """
+            $"""
             SELECT COUNT(*) FROM flow_step_parks p
             JOIN flow_runs r ON r.id = p.run_id AND r.status = 'Running'
-            WHERE @All OR p.reported_at IS NOT NULL;
+            WHERE (@All OR p.reported_at IS NOT NULL) {ofRun};
 
             SELECT p.run_id, p.flow_id, p.step_key, p.reason, p.detail, p.first_parked_at, p.reported_at IS NOT NULL
             FROM flow_step_parks p
             JOIN flow_runs r ON r.id = p.run_id AND r.status = 'Running'
-            WHERE @All OR p.reported_at IS NOT NULL
+            WHERE (@All OR p.reported_at IS NOT NULL) {ofRun}
             ORDER BY p.first_parked_at, p.run_id, p.step_key
             LIMIT @Take;
             """,
-            new { All = includeUnreported, Take = take }, cancellationToken)).ConfigureAwait(false);
+            new { All = includeUnreported, Take = take, RunId = runId }, cancellationToken)).ConfigureAwait(false);
         var total = await results.ReadSingleAsync<long>().ConfigureAwait(false);
         var rows = await results.ReadAsync<(Guid RunId, Guid FlowId, string StepKey, short Reason, string? Detail, DateTimeOffset FirstParkedAt, bool IsReported)>().ConfigureAwait(false);
         return new BlockedRunPage

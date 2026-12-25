@@ -716,6 +716,9 @@ public abstract class ManifestPinStoreContract
         var second = Assert.Single(await LeaseAsync(stores, flowId, reporting));
         var shown = await FindAsync(stores, runId, all: false);
         var page = await stores.Pins.GetBlockedRunsAsync(true, 0);
+        var (_, otherRunId) = await StartParkedAsync(stores);
+        var ofRun = await stores.Pins.GetBlockedRunsAsync(false, 10, runId);
+        var ofOther = (await stores.Pins.GetBlockedRunsAsync(false, 10, otherRunId), await stores.Pins.GetBlockedRunsAsync(true, 10, otherRunId));
         await stores.Run.CompleteRunAsync(runId, "Cancelled");
 
         // Assert
@@ -726,6 +729,8 @@ public abstract class ManifestPinStoreContract
         Assert.True(shown.FirstParkedAt > DateTimeOffset.UtcNow.AddHours(-1));
         Assert.True(page.TotalCount > 0);
         Assert.Empty(page.Items);
+        Assert.Equal((1, runId), (ofRun.TotalCount, Assert.Single(ofRun.Items).RunId));
+        Assert.Equal((0, 1, otherRunId), (ofOther.Item1.TotalCount, ofOther.Item2.TotalCount, Assert.Single(ofOther.Item2.Items).RunId));
         Assert.Null(await FindAsync(stores, runId, all: true));
     }
 

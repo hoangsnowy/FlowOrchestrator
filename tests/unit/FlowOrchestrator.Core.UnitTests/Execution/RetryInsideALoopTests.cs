@@ -34,6 +34,45 @@ public sealed class RetryInsideALoopTests
     /// operator retries it, and the queue delivers what the retry queued in another order.
     /// </summary>
     [Fact]
+    public async Task RetriedLoop_IsSettledByALateMessageOfItsLastStep_ItsOwnMessageDoesNotOpenItAgain()
+    {
+        // Arrange - the loop step failed when it was run a second time, after its worker had died; its only iteration was done all the same.
+        var flow = Flow(Guid.NewGuid(), "1", new StepCollection { ["each"] = LoopOfOne(new StepCollection { ["x"] = Work() }) });
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false);
+        await sim.StartReplicaAsync(0, flow, recover: false);
+        var runId = sim.Trigger(0);
+        sim.RunAlone(0, "each");
+        Assert.True(await sim.Store.TryCompleteRunningStepAsync(runId, "each", "Failed", null, "planned"));
+        sim.RunAlone(0, "each.0.x");
+        Assert.Equal("Failed", sim.RunStatus(runId));
+
+        // Act
+        sim.Retry(0, runId, "each");
+        sim.Redeliver(runId, "each.0.x", sameMessage: true);
+        sim.RunAlone(0, "each.0.x");
+        var settled = (sim.Statuses(runId)["each"], sim.RunStatus(runId));
+        var attempts = await AttemptsAsync();
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.Equal((StepStatus.Succeeded, "Succeeded"), settled);
+        Assert.Equal(attempts, await AttemptsAsync());
+        Assert.Equal(StepStatus.Succeeded, sim.Statuses(runId)["each"]);
+        Assert.Equal("Succeeded", sim.RunStatus(runId));
+        Assert.Equal(["each.0.x"], sim.Executions.Select(e => e.Key));
+        Assert.Empty(sim.Violations);
+
+        async Task<int> AttemptsAsync() => (await sim.Store.GetRunDetailAsync(runId))!.Steps!.Single(s => s.StepKey == "each").AttemptCount;
+    }
+
+    private static LoopStepMetadata LoopOfOne(StepCollection body)
+    {
+        var loop = Loop(1, body);
+        loop.ForEach = new List<object?> { 1L };
+        return loop;
+    }
+
+    [Fact]
     public async Task LoopStepRetried_AfterItsOutputWasSaved_IsNotOverBeforeItsRetryHasRun()
     {
         // Arrange

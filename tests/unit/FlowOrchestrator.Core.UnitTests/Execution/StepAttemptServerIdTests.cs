@@ -70,6 +70,21 @@ public sealed class StepAttemptServerIdTests
         await inner.Received(1).RecordStepStartAsync(_runId, "a", "Work", Arg.Any<string?>(), Arg.Any<string?>());
     }
 
+    [Fact]
+    public async Task A_store_that_does_not_know_the_fenced_start_records_an_unconditional_one()
+    {
+        // Arrange
+        var inner = Substitute.For<IFlowRunStore>();
+        IFlowRunStore legacy = new FaultInjectingRunStore(inner);
+
+        // Act
+        var recorded = await legacy.TryRecordLeasedStepStartAsync(new StepLease(_runId, "a", 3), "Work", "{}", "job", "server");
+
+        // Assert
+        Assert.True(recorded);
+        await inner.Received(1).RecordStepStartAsync(_runId, "a", "Work", "{}", "job");
+    }
+
     private static IFlowDefinition Flow(string stepKey)
     {
         var flow = Substitute.For<IFlowDefinition>();

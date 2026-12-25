@@ -60,6 +60,35 @@ public sealed class SseEndpointTests : IDisposable
         Assert.StartsWith("retry: 3000", firstChunk);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task The_hash_of_a_manifest_version_is_only_sent_to_operators(bool isOperator)
+    {
+        // Arrange - anonymous callers are operators in Development and viewers in Production
+        using var server = DashboardTestServer.InEnvironment(isOperator ? Microsoft.Extensions.Hosting.Environments.Development : Microsoft.Extensions.Hosting.Environments.Production);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/flows/api/events/stream");
+        using var response = await server.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+        await using var stream = await response.Content.ReadAsStreamAsync(cts.Token);
+        using var reader = new StreamReader(stream);
+        await ReadFrameAsync(reader, cts.Token);
+        await WaitForConnectionAsync(server, expected: 1, cts.Token);
+
+        // Act
+        await server.Broadcaster.PublishAsync(new RunBlockedEvent { RunId = Guid.NewGuid(), StepKey = "a", Reason = Core.Storage.RunBlockedReason.VersionMissing, Detail = "Version abc123 is missing." }, cts.Token);
+        await server.Broadcaster.PublishAsync(new RunUnpinnedEvent { RunId = Guid.NewGuid(), ManifestHash = "abc123" }, cts.Token);
+        await server.Broadcaster.PublishAsync(new RunBlockedEvent { RunId = Guid.NewGuid(), StepKey = "a", Reason = Core.Storage.RunBlockedReason.MissingHandler, Detail = "SendMail" }, cts.Token);
+        var frames = new[] { await ReadFrameAsync(reader, cts.Token), await ReadFrameAsync(reader, cts.Token), await ReadFrameAsync(reader, cts.Token) };
+
+        // Assert
+        Assert.Contains("event: run.blocked", frames[0], StringComparison.Ordinal);
+        Assert.Contains("\"reason\":\"VersionMissing\"", frames[0], StringComparison.Ordinal);
+        Assert.Contains("event: run.unpinned", frames[1], StringComparison.Ordinal);
+        Assert.Contains("SendMail", frames[2], StringComparison.Ordinal);
+        Assert.Equal((isOperator, isOperator), (frames[0].Contains("abc123", StringComparison.Ordinal), frames[1].Contains("abc123", StringComparison.Ordinal)));
+    }
+
     [Fact]
     public async Task Published_event_reaches_connected_client()
     {

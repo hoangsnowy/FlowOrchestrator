@@ -131,8 +131,53 @@ internal sealed partial class SqlFlowRunStore :
     public async Task RecordStepStartAsync(Guid runId, string stepKey, string stepType, string? inputJson, string? jobId, string? serverId)
     {
         await using var conn = new SqlConnection(_connectionString);
-        await conn.ExecuteAsync("""
+        await conn.ExecuteAsync(
+            "BEGIN TRANSACTION;" + RecordStepStartStatements + "COMMIT TRANSACTION;",
+            new { RunId = runId, StepKey = stepKey, StepType = stepType, InputJson = inputJson, JobId = jobId, ServerId = serverId });
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// One transaction and one round trip: the lease row is locked first, as in <see cref="TryRecordLeasedStepCompleteAsync"/> and by a takeover, so
+    /// the three serialise. O(1): two keyed reads more than <see cref="RecordStepStartAsync(Guid, string, string, string?, string?, string?)"/>.
+    /// </remarks>
+    public Task<bool> TryRecordLeasedStepStartAsync(StepLease lease, string stepType, string? inputJson, string? jobId, string? serverId)
+        => SqlDeadlockRetry.RunAsync(async () =>
+        {
+            await using var conn = new SqlConnection(_connectionString);
+            return await conn.ExecuteScalarAsync<int>(
+                RecordLeasedStepStartSql,
+                new { lease.RunId, lease.StepKey, lease.Fence, StepType = stepType, InputJson = inputJson, JobId = jobId, ServerId = serverId }).ConfigureAwait(false) > 0;
+        });
+
+    private const string RecordLeasedStepStartSql = """
+            SET XACT_ABORT ON;
             BEGIN TRANSACTION;
+
+            DECLARE @Won INT = 0;
+            SELECT @Won = 1
+            FROM FlowStepLeases WITH (UPDLOCK, HOLDLOCK)
+            WHERE RunId = @RunId AND StepKey = @StepKey AND Fence = @Fence
+              AND EXISTS (SELECT 1 FROM FlowStepClaims WHERE RunId = @RunId AND StepKey = @StepKey);
+
+            -- The row stays locked until the start is written, so that nobody ends the step in between (a loop is ended without its lease).
+            DECLARE @Status NVARCHAR(50);
+            IF @Won > 0
+                SELECT @Status = Status FROM FlowSteps WITH (UPDLOCK) WHERE RunId = @RunId AND StepKey = @StepKey;
+            IF @Status NOT IN ('Running', 'Pending')
+                SET @Won = 0;
+
+            IF @Won > 0
+            BEGIN
+            """ + RecordStepStartStatements + """
+            END
+
+            COMMIT TRANSACTION;
+            SELECT @Won;
+            """;
+
+    private const string RecordStepStartStatements = """
+
 
             DECLARE @AttemptNo INT;
             SELECT @AttemptNo = ISNULL(MAX(AttemptNo), 0) + 1
@@ -159,9 +204,7 @@ internal sealed partial class SqlFlowRunStore :
                 INSERT (RunId, StepKey, StepType, Status, InputJson, JobId, StartedAt)
                 VALUES (@RunId, @StepKey, @StepType, 'Running', @InputJson, @JobId, SYSDATETIMEOFFSET());
 
-            COMMIT TRANSACTION;
-            """, new { RunId = runId, StepKey = stepKey, StepType = stepType, InputJson = inputJson, JobId = jobId, ServerId = serverId });
-    }
+            """;
 
     public async Task RecordStepCompleteAsync(Guid runId, string stepKey, string status, string? outputJson, string? errorMessage)
     {
@@ -1584,7 +1627,11 @@ internal sealed partial class SqlFlowRunStore :
     private static int LeaseMilliseconds(TimeSpan value) => (int)Math.Clamp(value.TotalMilliseconds, 0, int.MaxValue);
 
     /// <inheritdoc/>
-    public async Task<IReadOnlyList<string>> ReleaseOrphanedClaimsAsync(Guid runId, TimeSpan minimumAge)
+    /// <remarks>Starts over when it ends as a deadlock victim: startup recovery would leave out the run otherwise, until the next start.</remarks>
+    public Task<IReadOnlyList<string>> ReleaseOrphanedClaimsAsync(Guid runId, TimeSpan minimumAge)
+        => SqlDeadlockRetry.RunAsync(() => ReleaseOrphanedClaimsOnceAsync(runId, minimumAge));
+
+    private async Task<IReadOnlyList<string>> ReleaseOrphanedClaimsOnceAsync(Guid runId, TimeSpan minimumAge)
     {
         await using var conn = new SqlConnection(_connectionString);
 

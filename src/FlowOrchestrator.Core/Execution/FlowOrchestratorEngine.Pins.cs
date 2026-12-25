@@ -42,10 +42,10 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="IsRecheck">Whether the message had <see cref="RecheckInput"/>.</param>
     /// <param name="IsRetry">Whether it had <see cref="RetryInput"/>.</param>
     /// <param name="ParkId">The park it was sent for, while that lasts.</param>
-    /// <param name="IsPinned">Whether the run is pinned.</param>
+    /// <param name="MayBeParked">Whether another host can park a step of the run: it is pinned, or was until not long ago.</param>
     /// <param name="HasParks">Whether a step of the run is parked, maybe this one.</param>
     private sealed record Delivery(
-        Admission Admission, IFlowDefinition Flow, IStepInstance Step, bool IsRecheck, bool IsRetry, Guid? ParkId = null, bool IsPinned = false, bool HasParks = false);
+        Admission Admission, IFlowDefinition Flow, IStepInstance Step, bool IsRecheck, bool IsRetry, Guid? ParkId = null, bool MayBeParked = false, bool HasParks = false);
 
     /// <summary>
     /// Takes the engine's marks out of a message, finds the manifest its run is executed from, and gives the step the type and inputs it has there.
@@ -115,7 +115,7 @@ internal sealed partial class FlowOrchestratorEngine
             return null;
         }
 
-        message = message with { IsPinned = manifest is not null, HasParks = pin.HasParks, Flow = manifest?.Flow ?? registered };
+        message = message with { MayBeParked = pin.FlowVersion is not null, HasParks = pin.HasParks, Flow = manifest?.Flow ?? registered };
         var hasGraph = manifest is null or { Flow: not null };
         if (isLate)
         {

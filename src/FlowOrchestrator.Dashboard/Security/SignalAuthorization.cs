@@ -34,6 +34,12 @@ internal sealed record SignalAccessDecision(bool Allowed, IReadOnlyList<SignalRe
 {
     /// <summary><see langword="true"/> when at least one reachable step restricts the signal.</summary>
     public bool IsRestricted => Requirements.Count > 0;
+
+    /// <summary>
+    /// <see langword="true"/> when the restrictions of a pinned run cannot be evaluated on this host now, and may be later or elsewhere: its manifest version
+    /// is missing, or names a policy that is not registered here. Only set for a caller who may know that the run exists.
+    /// </summary>
+    public bool IsUnavailable { get; init; }
 }
 
 /// <summary>Result of checking a caller against the requirements of one signal.</summary>
@@ -51,8 +57,11 @@ internal enum SignalAuthorizationOutcome
     /// <summary>The caller does not satisfy the authorization policy.</summary>
     PolicyFailed,
 
-    /// <summary>The policy is not registered, or the restriction is malformed: nobody can satisfy it.</summary>
+    /// <summary>The restriction is malformed: nobody can satisfy it.</summary>
     Misconfigured,
+
+    /// <summary>Everything else is satisfied, but a policy that is needed is not registered on this host.</summary>
+    PolicyUnknown,
 }
 
 /// <summary>
@@ -93,6 +102,25 @@ internal static class SignalAuthorization
     {
         List<SignalRequirement>? found = null;
         Collect(steps, signalName.Trim(), prefix: null, ref found);
+        return found is null ? [] : found;
+    }
+
+    /// <summary>
+    /// Returns the restrictions of a signal for a run that is pinned to an older manifest version; empty when the signal is unrestricted.
+    /// </summary>
+    /// <param name="pinned">The steps the run is executed from.</param>
+    /// <param name="registered">The steps this host registers now.</param>
+    /// <param name="signalName">The signal name from the request route.</param>
+    /// <returns>The restricted candidates among the steps of the run's own version.</returns>
+    /// <remarks>
+    /// A step that both versions have, waiting on the same name, is judged by the registered restriction, so that a renamed role or a tighter rule reaches runs
+    /// in flight. Otherwise the run's own restriction holds: neither removing it nor renaming the step loosens a run that has it. The step's key matters, not
+    /// only the name of the signal: a new step for another role may have taken the name over.
+    /// </remarks>
+    public static IReadOnlyList<SignalRequirement> ForPinnedSignal(StepCollection pinned, StepCollection registered, string signalName)
+    {
+        List<SignalRequirement>? found = null;
+        CollectPinned(pinned, registered, signalName.Trim(), prefix: null, ref found);
         return found is null ? [] : found;
     }
 
@@ -172,8 +200,8 @@ internal static class SignalAuthorization
     /// <remarks>
     /// Roles are matched exactly as the viewer / operator roles are (<see cref="DashboardRoles.HasAnyRole"/>,
     /// so Keycloak roles mapped by <c>AddFlowDashboardKeycloakRoles</c> count). An unregistered policy is
-    /// reported as <see cref="SignalAuthorizationOutcome.Misconfigured"/> rather than thrown, so a manifest that
-    /// slipped past startup validation yields a 403 instead of a 500.
+    /// reported as <see cref="SignalAuthorizationOutcome.PolicyUnknown"/> rather than thrown, so a manifest that
+    /// slipped past startup validation yields a 403 instead of a 500. Any requirement the caller fails for certain comes first.
     /// </remarks>
     public static async ValueTask<SignalAuthorizationOutcome> AuthorizeAsync(
         HttpContext http,
@@ -189,6 +217,7 @@ internal static class SignalAuthorization
         if (principal?.Identity is not { IsAuthenticated: true })
             return SignalAuthorizationOutcome.NotSignedIn;
 
+        var isPolicyUnknown = false;
         foreach (var requirement in requirements)
         {
             if (requirement.AllowedRoles.Count > 0 && !DashboardRoles.HasAnyRole(principal, requirement.AllowedRoles))
@@ -200,13 +229,56 @@ internal static class SignalAuthorization
                 var authorization = http.RequestServices.GetService<IAuthorizationService>();
                 var policy = policies is null ? null : await policies.GetPolicyAsync(policyName).ConfigureAwait(false);
                 if (policy is null || authorization is null)
-                    return SignalAuthorizationOutcome.Misconfigured;
-                if (!(await authorization.AuthorizeAsync(principal, resource: null, policy).ConfigureAwait(false)).Succeeded)
+                    isPolicyUnknown = true;
+                else if (!(await authorization.AuthorizeAsync(principal, resource: null, policy).ConfigureAwait(false)).Succeeded)
                     return SignalAuthorizationOutcome.PolicyFailed;
             }
         }
 
-        return SignalAuthorizationOutcome.Allowed;
+        return isPolicyUnknown ? SignalAuthorizationOutcome.PolicyUnknown : SignalAuthorizationOutcome.Allowed;
+    }
+
+    /// <summary>
+    /// Decides whether <paramref name="access"/> may deliver <paramref name="signalName"/> to a run. For a run that is not pinned this is the decision on its
+    /// registered flow; for a pinned one, on the version it is executed from (<see cref="ForPinnedSignal"/>).
+    /// </summary>
+    /// <param name="http">The request; supplies the signed-in principal and the authorization services.</param>
+    /// <param name="access">Who the caller is, as resolved by the access filter.</param>
+    /// <param name="flow">The run's flow, or <see langword="null"/> when this host does not register it.</param>
+    /// <param name="manifest">What the run is executed from.</param>
+    /// <param name="signalName">The addressed signal name.</param>
+    /// <param name="unregistered">What to do when <paramref name="flow"/> is <see langword="null"/>.</param>
+    /// <returns>The decision. <see cref="SignalAccessDecision.IsUnavailable"/> when a pinned run's restrictions cannot be evaluated here.</returns>
+    /// <remarks>
+    /// "Not allowed" is final to a sender, which would drop an approval that another host, or this one a minute later, accepts. That is why the
+    /// two are told apart. A caller who may not read runs, holds no role that the step asks for, and whom the registered manifest does not let deliver either,
+    /// is only told "not allowed": anything else would give away that the run exists.
+    /// </remarks>
+    public static async ValueTask<SignalAccessDecision> DecideForRunAsync(
+        HttpContext http,
+        DashboardAccess access,
+        IFlowDefinition? flow,
+        RunManifest manifest,
+        string signalName,
+        UnregisteredFlowSignalMode unregistered)
+    {
+        if (flow is null || manifest.ManifestHash is null)
+            return await DecideAsync(http, access, flow, signalName, unregistered).ConfigureAwait(false);
+
+        IReadOnlyList<SignalRequirement> requirements = [];
+        var reason = manifest.Detail ?? "the run's manifest version is not available";
+        if (manifest.Flow is not null)
+        {
+            requirements = ForPinnedSignal(manifest.Flow.Manifest.Steps, flow.Manifest.Steps, signalName);
+            var decision = await DecideAsync(http, access, requirements).ConfigureAwait(false);
+            if (decision.Outcome != SignalAuthorizationOutcome.PolicyUnknown)
+                return decision.Decision;
+            reason = decision.Decision.DenialReason!;
+        }
+
+        // Requirements are only left here when the caller passed every role check of the run's own version, so somebody with such a role may know of the run.
+        var mayKnow = access.CanView || access.CanOperate || requirements.Any(static requirement => requirement.AllowedRoles.Count > 0) || (await DecideAsync(http, access, flow, signalName, unregistered).ConfigureAwait(false)).Allowed;
+        return new(false, requirements, FlowUnregistered: false, reason) { IsUnavailable = mayKnow };
     }
 
     /// <summary>
@@ -243,18 +315,26 @@ internal static class SignalAuthorization
                 : new(false, [], false, "unregistered flow under the operator rule, and the caller is not an operator");
         }
 
-        var requirements = ForSignal(flow.Manifest.Steps, signalName);
+        return (await DecideAsync(http, access, ForSignal(flow.Manifest.Steps, signalName)).ConfigureAwait(false)).Decision;
+    }
+
+    /// <summary>The decision on a signal whose restrictions are known.</summary>
+    private static async ValueTask<(SignalAccessDecision Decision, SignalAuthorizationOutcome Outcome)> DecideAsync(
+        HttpContext http,
+        DashboardAccess access,
+        IReadOnlyList<SignalRequirement> requirements)
+    {
         if (requirements.Count == 0)
         {
             return access.CanOperate
-                ? new(true, requirements, false, null)
-                : new(false, requirements, false, "unrestricted signal needs the operator role");
+                ? (new(true, requirements, false, null), SignalAuthorizationOutcome.Allowed)
+                : (new(false, requirements, false, "unrestricted signal needs the operator role"), SignalAuthorizationOutcome.MissingRole);
         }
 
         var outcome = await AuthorizeAsync(http, access.IsIdentity ? http.User : null, requirements).ConfigureAwait(false);
         return outcome == SignalAuthorizationOutcome.Allowed
-            ? new(true, requirements, false, null)
-            : new(false, requirements, false, DescribeDenial(outcome));
+            ? (new(true, requirements, false, null), outcome)
+            : (new(false, requirements, false, DescribeDenial(outcome)), outcome);
     }
 
     /// <summary>
@@ -328,7 +408,8 @@ internal static class SignalAuthorization
         SignalAuthorizationOutcome.NotSignedIn => "restricted signal needs an identity signed in through FlowDashboard:Authorization",
         SignalAuthorizationOutcome.MissingRole => "caller has none of the allowed roles",
         SignalAuthorizationOutcome.PolicyFailed => "caller does not satisfy the authorization policy",
-        SignalAuthorizationOutcome.Misconfigured => "the signal's restriction is malformed or names an unregistered policy",
+        SignalAuthorizationOutcome.Misconfigured => "the signal's restriction is malformed",
+        SignalAuthorizationOutcome.PolicyUnknown => "the signal's restriction names an unregistered policy",
         _ => outcome.ToString(),
     };
 
@@ -380,8 +461,7 @@ internal static class SignalAuthorization
         foreach (var (key, step) in steps)
         {
             var stepKey = prefix is null ? key : prefix + "." + key;
-            if (Read(stepKey, step) is { } requirement
-                && (!TryGetStaticSignalName(step, out var name) || string.Equals(name, signalName, StringComparison.OrdinalIgnoreCase)))
+            if (Read(stepKey, step) is { } requirement && MayWaitFor(step, signalName))
             {
                 // Case-insensitive on purpose: the in-memory and SQL Server stores match signal names that way,
                 // and a wider candidate set can only make the check stricter.
@@ -392,6 +472,28 @@ internal static class SignalAuthorization
                 Collect(scoped.Steps, signalName, stepKey, ref found);
         }
     }
+
+    private static void CollectPinned(StepCollection pinned, StepCollection? registered, string signalName, string? prefix, ref List<SignalRequirement>? found)
+    {
+        foreach (var (key, step) in pinned)
+        {
+            var stepKey = prefix is null ? key : prefix + "." + key;
+            StepMetadata? latest = null;
+            registered?.TryGetValue(key, out latest);
+            if (string.Equals(step.Type, WaitForSignalHandler.StepTypeName, StringComparison.OrdinalIgnoreCase) && MayWaitFor(step, signalName)
+                && ((latest is not null && MayWaitFor(latest, signalName) ? Read(stepKey, latest) : null) ?? Read(stepKey, step)) is { } requirement)
+            {
+                (found ??= []).Add(requirement);
+            }
+
+            if (step is IScopedStep { Steps.Count: > 0 } scoped)
+                CollectPinned(scoped.Steps, (latest as IScopedStep)?.Steps, signalName, stepKey, ref found);
+        }
+    }
+
+    /// <summary>Whether a wait can be addressed by a name; always so when its own is not static.</summary>
+    private static bool MayWaitFor(StepMetadata step, string signalName)
+        => !TryGetStaticSignalName(step, out var name) || string.Equals(name, signalName, StringComparison.OrdinalIgnoreCase);
 
     private static void CollectAll(StepCollection steps, string? prefix, ref List<SignalRequirement>? found)
     {

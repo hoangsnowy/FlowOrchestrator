@@ -42,11 +42,13 @@ internal static class SseEndpointHandler
     /// <param name="broadcaster">The shared broadcaster to subscribe against.</param>
     /// <param name="runIdFilter">Optional run-id filter parsed from the query string.</param>
     /// <param name="heartbeatInterval">Override for tests; production should use the default.</param>
+    /// <param name="view">Turns an event into what this caller may see, or <see langword="null"/> to send it as it is.</param>
     public static async Task HandleAsync(
         HttpContext http,
         SseFlowEventBroadcaster broadcaster,
         Guid? runIdFilter,
-        TimeSpan? heartbeatInterval = null)
+        TimeSpan? heartbeatInterval = null,
+        Func<FlowLifecycleEvent, FlowLifecycleEvent>? view = null)
     {
         ArgumentNullException.ThrowIfNull(http);
         ArgumentNullException.ThrowIfNull(broadcaster);
@@ -81,7 +83,7 @@ internal static class SseEndpointHandler
         // Ends both loops when either finishes, so the heartbeat never writes after this handler returned.
         using var loops = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var heartbeatTask = HeartbeatLoopAsync(response, heartbeat, writeGate, loops.Token);
-        var readerTask = ReaderLoopAsync(response, connection, writeGate, loops.Token);
+        var readerTask = ReaderLoopAsync(response, connection, writeGate, view, loops.Token);
         try
         {
             // Two cooperating loops: one drains events as they arrive, the other emits keep-alive
@@ -124,14 +126,14 @@ internal static class SseEndpointHandler
         }
     }
 
-    private static async Task ReaderLoopAsync(HttpResponse response, SseConnection connection, SemaphoreSlim writeGate, CancellationToken ct)
+    private static async Task ReaderLoopAsync(HttpResponse response, SseConnection connection, SemaphoreSlim writeGate, Func<FlowLifecycleEvent, FlowLifecycleEvent>? view, CancellationToken ct)
     {
         await foreach (var evt in connection.Reader.ReadAllAsync(ct).ConfigureAwait(false))
         {
             await writeGate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                await WriteEventAsync(response, evt, ct).ConfigureAwait(false);
+                await WriteEventAsync(response, view is null ? evt : view(evt), ct).ConfigureAwait(false);
             }
             finally
             {

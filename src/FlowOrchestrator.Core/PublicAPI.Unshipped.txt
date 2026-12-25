@@ -1,6 +1,5 @@
 #nullable enable
 FlowOrchestrator.Core.Abstractions.FlowDefinitionExtensions
-FlowOrchestrator.Core.Configuration.FlowOrchestratorBuilder.ManifestPinning.get -> FlowOrchestrator.Core.Configuration.ManifestPinningOptions!
 FlowOrchestrator.Core.Configuration.FlowOrchestratorBuilder.UseManifestPinning(System.Action<FlowOrchestrator.Core.Configuration.ManifestPinningOptions!>? configure = null) -> FlowOrchestrator.Core.Configuration.FlowOrchestratorBuilder!
 FlowOrchestrator.Core.Configuration.ManifestPinningOptions
 FlowOrchestrator.Core.Configuration.ManifestPinningOptions.Enabled.get -> bool
@@ -16,6 +15,8 @@ FlowOrchestrator.Core.Configuration.ManifestPinningOptions.Pin<TFlow>() -> FlowO
 FlowOrchestrator.Core.Configuration.ManifestPinningOptions.PinAll() -> FlowOrchestrator.Core.Configuration.ManifestPinningOptions!
 FlowOrchestrator.Core.Configuration.ManifestPinningOptions.RequireStepHandlers.get -> bool
 FlowOrchestrator.Core.Configuration.ManifestPinningOptions.RequireStepHandlers.set -> void
+FlowOrchestrator.Core.Execution.IFlowRunPinService
+FlowOrchestrator.Core.Execution.IFlowRunPinService.UnpinAsync(System.Guid runId, string! expectedManifestHash, string? requestedBy = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<FlowOrchestrator.Core.Storage.UnpinRunResult>!
 FlowOrchestrator.Core.Execution.IRunManifestResolver
 FlowOrchestrator.Core.Execution.IRunManifestResolver.ResolveAsync(System.Guid runId, System.Guid flowId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<FlowOrchestrator.Core.Execution.RunManifest!>
 FlowOrchestrator.Core.Execution.RunManifest
@@ -140,7 +141,7 @@ FlowOrchestrator.Core.Storage.FlowVersionUsage.ManifestHash.init -> void
 FlowOrchestrator.Core.Storage.IFlowManifestPinStore
 FlowOrchestrator.Core.Storage.IFlowManifestPinStore.ClearParkAsync(System.Guid runId, string! stepKey, FlowOrchestrator.Core.Storage.StepLease? lease, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 FlowOrchestrator.Core.Storage.IFlowManifestPinStore.CountPinnedRunsAsync(System.Collections.Generic.IReadOnlyCollection<System.Guid>! registeredFlowIds, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<FlowOrchestrator.Core.Storage.PinnedRunCounts!>!
-FlowOrchestrator.Core.Storage.IFlowManifestPinStore.GetBlockedRunsAsync(bool includeUnreported, int take, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<FlowOrchestrator.Core.Storage.BlockedRunPage!>!
+FlowOrchestrator.Core.Storage.IFlowManifestPinStore.GetBlockedRunsAsync(bool includeUnreported, int take, System.Guid? runId = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<FlowOrchestrator.Core.Storage.BlockedRunPage!>!
 FlowOrchestrator.Core.Storage.IFlowManifestPinStore.GetParkIdAsync(System.Guid runId, string! stepKey, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Guid?>!
 FlowOrchestrator.Core.Storage.IFlowManifestPinStore.GetRunPinAsync(System.Guid runId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<FlowOrchestrator.Core.Storage.RunPin>
 FlowOrchestrator.Core.Storage.IFlowManifestPinStore.GetVersionAsync(System.Guid flowId, string! manifestHash, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<FlowOrchestrator.Core.Storage.FlowManifestVersion?>!
@@ -152,6 +153,7 @@ FlowOrchestrator.Core.Storage.IFlowManifestPinStore.StartPinnedRunAsync(FlowOrch
 FlowOrchestrator.Core.Storage.IFlowManifestPinStore.TryClaimParkedStepAsync(System.Guid runId, string! stepKey, System.Guid parkId, string! ownerId, System.TimeSpan? leaseDuration, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<FlowOrchestrator.Core.Storage.ParkedStepClaim>!
 FlowOrchestrator.Core.Storage.IFlowManifestPinStore.TryUnpinRunAsync(System.Guid runId, string! expectedHash, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<FlowOrchestrator.Core.Storage.UnpinRunResult>!
 FlowOrchestrator.Core.Storage.IFlowManifestPinStore.WakeParksAsync(System.Guid runId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+FlowOrchestrator.Core.Storage.IFlowRunStore.TryRecordLeasedStepStartAsync(FlowOrchestrator.Core.Storage.StepLease! lease, string! stepType, string? inputJson, string? jobId, string? serverId) -> System.Threading.Tasks.Task<bool>!
 FlowOrchestrator.Core.Storage.ParkSchedule
 FlowOrchestrator.Core.Storage.ParkSchedule.<Clone>$() -> FlowOrchestrator.Core.Storage.ParkSchedule!
 FlowOrchestrator.Core.Storage.ParkSchedule.Equals(FlowOrchestrator.Core.Storage.ParkSchedule? other) -> bool
@@ -329,6 +331,14 @@ static FlowOrchestrator.Core.Storage.RunPin.operator !=(FlowOrchestrator.Core.St
 static FlowOrchestrator.Core.Storage.RunPin.operator ==(FlowOrchestrator.Core.Storage.RunPin left, FlowOrchestrator.Core.Storage.RunPin right) -> bool
 static FlowOrchestrator.Core.Storage.StepPark.operator !=(FlowOrchestrator.Core.Storage.StepPark? left, FlowOrchestrator.Core.Storage.StepPark? right) -> bool
 static FlowOrchestrator.Core.Storage.StepPark.operator ==(FlowOrchestrator.Core.Storage.StepPark? left, FlowOrchestrator.Core.Storage.StepPark? right) -> bool
+static readonly FlowOrchestrator.Core.Observability.LogEvents.HostIgnoresPins -> Microsoft.Extensions.Logging.EventId
+static readonly FlowOrchestrator.Core.Observability.LogEvents.ManifestIntegrityMismatch -> Microsoft.Extensions.Logging.EventId
+static readonly FlowOrchestrator.Core.Observability.LogEvents.OtherHostsIgnorePins -> Microsoft.Extensions.Logging.EventId
+static readonly FlowOrchestrator.Core.Observability.LogEvents.ParkTimedOut -> Microsoft.Extensions.Logging.EventId
+static readonly FlowOrchestrator.Core.Observability.LogEvents.PinnedRunsOfUnknownFlows -> Microsoft.Extensions.Logging.EventId
+static readonly FlowOrchestrator.Core.Observability.LogEvents.RunBlocked -> Microsoft.Extensions.Logging.EventId
+static readonly FlowOrchestrator.Core.Observability.LogEvents.RunUnpinned -> Microsoft.Extensions.Logging.EventId
+static readonly FlowOrchestrator.Core.Observability.LogEvents.StepParked -> Microsoft.Extensions.Logging.EventId
 ~override FlowOrchestrator.Core.Storage.ParkedStepClaim.Equals(object obj) -> bool
 ~override FlowOrchestrator.Core.Storage.ParkedStepClaim.ToString() -> string
 ~override FlowOrchestrator.Core.Storage.RunPin.Equals(object obj) -> bool

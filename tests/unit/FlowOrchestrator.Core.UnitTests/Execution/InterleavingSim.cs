@@ -3,6 +3,7 @@ using System.Reflection;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Configuration;
 using FlowOrchestrator.Core.Execution;
+using FlowOrchestrator.Core.Execution.Internal;
 using FlowOrchestrator.Core.Hosting;
 using FlowOrchestrator.Core.Hosting.Internal;
 using FlowOrchestrator.Core.Notifications;
@@ -38,6 +39,8 @@ internal sealed class InterleavingSim
     private readonly List<Task> _tasks = [];
     private readonly List<(IStepInstance Step, string MessageId)> _queue = [];
     private readonly Dictionary<string, (IStepInstance Step, string MessageId)> _lastMessage = new(StringComparer.Ordinal);
+    private readonly List<(StepInstance Step, string MessageId)> _inProgress = [];
+    private readonly List<(StepInstance Step, string MessageId)> _delivered = [];
     private int _messages;
     private readonly Dictionary<int, (FlowOrchestratorEngine Engine, IFlowDefinition Flow)> _replicas = [];
     private readonly Dictionary<string, int> _attempts = new(StringComparer.Ordinal);
@@ -45,6 +48,8 @@ internal sealed class InterleavingSim
     private readonly IFlowRunStore _runStore;
     private readonly IFlowRunRuntimeStore _runtimeStore;
     private readonly IFlowRunControlStore _controlStore;
+    private readonly IFlowManifestPinStore _pinStore;
+    private readonly Dictionary<int, PinnedManifests> _manifests = [];
     private readonly IOutputsRepository _outputs;
     private readonly IStepDispatcher _dispatcher;
     private readonly bool _yield;
@@ -73,6 +78,7 @@ internal sealed class InterleavingSim
         _runStore = YieldingProxy.Wrap<IFlowRunStore>(Store, this);
         _runtimeStore = YieldingProxy.Wrap<IFlowRunRuntimeStore>(Store, this);
         _controlStore = YieldingProxy.Wrap<IFlowRunControlStore>(Store, this);
+        _pinStore = YieldingProxy.Wrap<IFlowManifestPinStore>(Store, this);
         _outputs = YieldingProxy.Wrap<IOutputsRepository>(new InMemoryOutputsRepository(), this);
         _dispatcher = new QueueDispatcher(this);
     }
@@ -82,6 +88,47 @@ internal sealed class InterleavingSim
 
     /// <summary>Flow store the replicas sync their manifest to.</summary>
     public InMemoryFlowStore FlowStore { get; } = new();
+
+    /// <summary>
+    /// Whether reads and writes of step outputs and trigger data are yield points and can fail, too. Finds more, and takes several times as long.
+    /// </summary>
+    public bool OutputsAreRemote { get; init; }
+
+    /// <summary>What the replicas do about pinned runs. They do not honour them unless this turns it on.</summary>
+    public ManifestPinningOptions Pinning { get; init; } = new();
+
+    /// <summary>The step types a replica has no handler for.</summary>
+    public Dictionary<int, string[]> MissingTypes { get; } = [];
+
+    /// <summary>What a replica does about pins, where that is not <see cref="Pinning"/>.</summary>
+    public Dictionary<int, ManifestPinningOptions> PinningOf { get; } = [];
+
+    /// <summary>Whether the queue lives in the process, as with the in-memory runtime, and is lost when that ends.</summary>
+    public bool LosesQueue { get; set; }
+
+    /// <summary>Whether the engines count; set before a replica starts. The instruments are shared by every simulation of the process.</summary>
+    public bool EmitsMetrics { get; set; }
+
+    /// <summary>Called with the name of every store call before it is made, for a test that lets something happen just then.</summary>
+    public Action<string>? OnCall { get; set; }
+
+    /// <summary>
+    /// Decides whether a store call is to time out: asked with its name before the call, and with <see langword="true"/> once it has taken effect. The
+    /// message that made it is delivered again, if the simulation has a fault rate at all.
+    /// </summary>
+    public Func<string, bool, bool>? ShouldFail { get; set; }
+
+    /// <summary>Called by every handler with its step, before it answers.</summary>
+    public Action<IStepInstance>? OnExecute { get; set; }
+
+    /// <summary>The flow object every handler was given.</summary>
+    public List<IFlowDefinition> Flows { get; } = [];
+
+    /// <summary>The principal every handler was given.</summary>
+    public List<string?> Principals { get; } = [];
+
+    /// <summary>The input <c>v</c> of every handler invocation, for a test that tells versions apart by it.</summary>
+    public List<(string Key, object? Version)> InputVersions { get; } = [];
 
     /// <summary>Calls per store method.</summary>
     public ConcurrentDictionary<string, long> Calls { get; } = new(StringComparer.Ordinal);
@@ -131,6 +178,19 @@ internal sealed class InterleavingSim
     /// <summary>Keys queued right now, in queue order.</summary>
     public IReadOnlyList<string> QueuedKeys => _queue.ConvertAll(static m => m.Step.Key);
 
+    /// <summary>
+    /// The steps for which a check is scheduled, once for each such message. Not those of a park: of any number of them, one can start the step.
+    /// </summary>
+    public IEnumerable<string> WaitingSteps => _queue.Where(m => m.Step.Inputs.ContainsKey("__recheck") && !m.Step.Inputs.ContainsKey("__park")).Select(m => m.Step.Key);
+
+    /// <summary>
+    /// Messages that a sweep sent because a worker took more than a minute between handing a step to the queue and noting that down. The step then has two.
+    /// </summary>
+    public int Resent { get; set; }
+
+    /// <summary>Whether no call fails.</summary>
+    public bool IsFaultless => _faultRate <= 1e-6;
+
     /// <summary>Whether a worker or an operation is still suspended.</summary>
     public bool HasSuspended => _suspended.Count > 0;
 
@@ -149,7 +209,7 @@ internal sealed class InterleavingSim
         {
             Start(() => new FlowRunRecoveryHostedService(
                 _runStore, [_runtimeStore], registry, new FlowGraphPlanner(), _dispatcher, _outputs,
-                NullLogger<FlowRunRecoveryHostedService>.Instance).StartAsync(CancellationToken.None));
+                NullLogger<FlowRunRecoveryHostedService>.Instance, manifests: new RunManifestResolver(registry, _manifests[replica], _pinStore), pinStore: _pinStore).StartAsync(CancellationToken.None));
         }
     }
 
@@ -157,9 +217,9 @@ internal sealed class InterleavingSim
     public void StopReplica(int replica) => _replicas.Remove(replica);
 
     /// <summary>Triggers a run and drives the trigger alone to its end.</summary>
-    public Guid Trigger(int replica)
+    public Guid Trigger(int replica, string? principalId = null)
     {
-        var ctx = new TriggerContext { RunId = Guid.NewGuid(), Flow = _replicas[replica].Flow, Trigger = new Trigger("manual", "Manual", new { order = 1 }) };
+        var ctx = new TriggerContext { RunId = Guid.NewGuid(), PrincipalId = principalId, Flow = _replicas[replica].Flow, Trigger = new Trigger("manual", "Manual", new { order = 1 }) };
         Start(() => _replicas[replica].Engine.TriggerAsync(ctx).AsTask());
         while (_suspended.Count > 0)
         {
@@ -167,6 +227,18 @@ internal sealed class InterleavingSim
         }
 
         return ctx.RunId;
+    }
+
+    /// <summary>Triggers a run and waits for the answer.</summary>
+    public async Task<FlowTriggerResult> TriggerDirectlyAsync(int replica, Guid runId, string? idempotencyKey = null)
+    {
+        var ctx = new TriggerContext { RunId = runId, Flow = _replicas[replica].Flow, Trigger = new Trigger("manual", "Manual", new { order = 1 }) };
+        if (idempotencyKey is not null)
+        {
+            ctx.TriggerHeaders = new Dictionary<string, string> { [new FlowRunControlOptions().IdempotencyHeaderName] = idempotencyKey };
+        }
+
+        return (FlowTriggerResult)(await _replicas[replica].Engine.TriggerAsync(ctx))!;
     }
 
     /// <summary>Starts an operator action (retry, cancel) as one more concurrent operation.</summary>
@@ -185,8 +257,52 @@ internal sealed class InterleavingSim
         Worker.Value = previous;
     }
 
+    /// <summary>The queue, as the engines see it.</summary>
+    public IStepDispatcher Dispatcher => _dispatcher;
+
+    /// <summary>The outputs, as the engines see them.</summary>
+    public IOutputsRepository Outputs => _outputs;
+
+    /// <summary>Lets time pass for the store. The engine reads the system clock.</summary>
+    public void Advance(TimeSpan time) => _clock.Now += time;
+
+    /// <summary>Loses the messages queued for a step, as a broker that is reset does.</summary>
+    public void DropMessage(string key) => _queue.RemoveAll(m => m.Step.Key == key);
+
+    /// <summary>Makes every host read manifest versions from the store again, as if it had just started.</summary>
+    public void ForgetVersions()
+    {
+        foreach (var manifests in _manifests.Values)
+        {
+            Clear(manifests, "_versions");
+        }
+    }
+
+    /// <summary>Empties a dictionary that belongs to a process, for a process that has ended.</summary>
+    private static void Clear(object? owner, string field)
+    {
+        if (owner is not null)
+        {
+            ((System.Collections.IDictionary)owner.GetType().GetField(field, BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(owner)!).Clear();
+        }
+    }
+
+    /// <summary>The messages queued for a step.</summary>
+    public IReadOnlyList<IStepInstance> MessagesFor(string key) => [.. _queue.Where(m => m.Step.Key == key).Select(m => m.Step)];
+
+    /// <summary>Retries a step and waits for the answer.</summary>
+    public async Task<StepRetryResult> RetryDirectlyAsync(int replica, Guid runId, string stepKey)
+        => (StepRetryResult)(await _replicas[replica].Engine.RetryStepAsync(_replicas[replica].Flow.Id, runId, stepKey))!;
+
     /// <summary>Starts one pass of the periodic timeout and cancel sweep.</summary>
     public void Sweep(int replica) => Start(() => _replicas[replica].Engine.EnforceDueTimeoutsAsync(CancellationToken.None));
+
+    /// <summary>Starts one pass of the sweep of parked steps.</summary>
+    public void SweepParks(IFlowDefinition flow)
+    {
+        var registry = new FlowRegistry([flow]);
+        Start(() => new ParkedStepRecoverer(Store, Store, registry, _dispatcher, _outputs, NoopFlowEventNotifier.Instance, Pinning, NullLogger.Instance).RecoverAsync(CancellationToken.None));
+    }
 
     /// <summary>
     /// Queues a step once more: another message for it, as a signal or a sweep sends one, or the last message sent for it again.
@@ -196,7 +312,7 @@ internal sealed class InterleavingSim
 
     /// <summary>What a queue keeps of a step: the engine changes the inputs of the one it is handed.</summary>
     private static StepInstance Copy(IStepInstance step)
-        => new(step.Key, step.Type) { RunId = step.RunId, Inputs = new Dictionary<string, object?>(step.Inputs) };
+        => new(step.Key, step.Type) { RunId = step.RunId, PrincipalId = step.PrincipalId, Inputs = new Dictionary<string, object?>(step.Inputs) };
 
     private string NextMessageId() => $"m{++_messages}";
 
@@ -297,6 +413,7 @@ internal sealed class InterleavingSim
             _clock.Now += TimeSpan.FromHours(1);
             Start(() => new UnsentDispatchRecoverer(Store, registry, _dispatcher, _outputs, NullLogger.Instance).RecoverAsync(TimeSpan.FromMinutes(1), CancellationToken.None));
             Start(() => new ExpiredStepLeaseRecoverer(Store, registry, _dispatcher, _outputs, NullLogger.Instance).RecoverAsync(TimeSpan.FromMinutes(1), CancellationToken.None));
+            SweepParks(_replicas[replica].Flow);
         }
 
         Drain(workers);
@@ -307,6 +424,16 @@ internal sealed class InterleavingSim
     /// <param name="afterEffect">Whether the call has taken effect.</param>
     internal void MaybeFail(string call, bool afterEffect)
     {
+        if (!afterEffect)
+        {
+            OnCall?.Invoke(call);
+        }
+
+        if (ShouldFail?.Invoke(call, afterEffect) == true)
+        {
+            throw new TimeoutException($"{call} timed out.");
+        }
+
         if (_faultRate <= 0 || _faultsEnd || Worker.Value is not { } worker || _random.NextDouble() >= _faultRate / 2)
         {
             return;
@@ -361,9 +488,12 @@ internal sealed class InterleavingSim
     private async Task RunAsync(FlowOrchestratorEngine engine, IFlowDefinition flow, IStepInstance step, string messageId)
     {
         var message = Copy(step);
+        var progress = (message, messageId);
+        _inProgress.Add(progress);
+        _delivered.Add(progress);
         try
         {
-            await engine.RunStepAsync(new CoreExecutionContext { RunId = step.RunId, JobId = messageId }, flow, step);
+            await engine.RunStepAsync(new CoreExecutionContext { RunId = step.RunId, PrincipalId = step.PrincipalId, JobId = messageId }, flow, step);
         }
         catch (TimeoutException) when (_faultRate > 0)
         {
@@ -371,19 +501,55 @@ internal sealed class InterleavingSim
         }
         finally
         {
+            _inProgress.Remove(progress);
             _busyWorkers--;
+        }
+    }
+
+    /// <summary>
+    /// Every process ends where it is. A durable queue delivers the messages that were being handled again; one that lives in the process is gone.
+    /// </summary>
+    public void KillAll()
+    {
+        Trace?.Add("KILL");
+        _suspended.Clear();
+        _tasks.Clear();
+        _executing.Clear();
+        _busyWorkers = 0;
+        if (LosesQueue)
+        {
+            _queue.Clear();
+        }
+        else
+        {
+            _queue.AddRange(_inProgress.Select(m => ((IStepInstance)Copy(m.Step), m.MessageId)));
+        }
+
+        _inProgress.Clear();
+        Clear(_keeper, "_held");
+    }
+
+    /// <summary>A broker delivers a message once more, however long ago it was.</summary>
+    public void DeliverAnyMessageAgain()
+    {
+        if (_delivered.Count > 0)
+        {
+            var (step, messageId) = _delivered[_random.Next(_delivered.Count)];
+            _queue.Add((Copy(step), messageId));
         }
     }
 
     private FlowOrchestratorEngine CreateEngine(int replica, FlowRegistry registry)
     {
-        var handlers = new IStepHandlerMetadata[] { new WorkHandler("Work", this, replica), new WorkHandler("Gate", this, replica), new LoopHandler() };
+        var missing = MissingTypes.GetValueOrDefault(replica, []);
+        IStepHandlerMetadata[] handlers = [.. new[] { "Work", "Gate", "Extra" }.Except(missing).Select(type => new WorkHandler(type, this, replica)), new LoopHandler()];
+        var manifests = _manifests[replica] = new PinnedManifests(PinningOf.GetValueOrDefault(replica, Pinning), NullLogger<PinnedManifests>.Instance);
         var executor = new DefaultStepExecutor(handlers, Substitute.For<IServiceProvider>(), _outputs, _runStore);
         return new FlowOrchestratorEngine(
             _dispatcher, new FlowGraphPlanner(), executor, FlowStore, _runStore, _outputs, Substitute.For<IExecutionContextAccessor>(), registry,
-            [_runtimeStore], [_controlStore], new FlowRunControlOptions(), new FlowObservabilityOptions { EnableOpenTelemetry = false },
+            [_runtimeStore], [_controlStore], new FlowRunControlOptions(), new FlowObservabilityOptions { EnableOpenTelemetry = EmitsMetrics },
             Telemetry, NullLogger<FlowOrchestratorEngine>.Instance, NoopFlowEventNotifier.Instance,
-            leaseKeeper: _keeper);
+            leaseKeeper: _keeper, pinStore: _pinStore, manifests: manifests);
     }
 
     private sealed class LoopHandler : IStepHandlerMetadata
@@ -401,6 +567,9 @@ internal sealed class InterleavingSim
         public async ValueTask<IStepResult> ExecuteAsync(IServiceProvider sp, IExecutionContext ctx, IFlowDefinition flow, IStepInstance step)
         {
             owner.Executions.Add((replica, step.Key));
+            owner.Flows.Add(flow);
+            owner.Principals.Add(step.PrincipalId);
+            owner.InputVersions.Add((step.Key, step.Inputs.TryGetValue("v", out var version) ? version : null));
             if (!owner._executing.Add(step.Key))
             {
                 owner.Violations.Add($"{step.Key} executes twice at the same time");
@@ -408,6 +577,7 @@ internal sealed class InterleavingSim
 
             await owner.YieldAsync().ConfigureAwait(false);
             owner._executing.Remove(step.Key);
+            owner.OnExecute?.Invoke(step);
             var number = owner._attempts[step.Key] = owner._attempts.GetValueOrDefault(step.Key) + 1;
             var status = owner.Outcome(step.Key, number);
             return new StepResult
@@ -423,6 +593,8 @@ internal sealed class InterleavingSim
 
     private sealed class QueueDispatcher(InterleavingSim owner) : IStepDispatcher
     {
+        public bool LosesQueuedStepsOnRestart => owner.LosesQueue;
+
         public ValueTask<string?> EnqueueStepAsync(IExecutionContext context, IFlowDefinition flow, IStepInstance step, CancellationToken ct = default)
             => AddAsync(step, delay: null);
 
@@ -458,6 +630,8 @@ public class YieldingProxy : DispatchProxy
 {
     private static readonly MethodInfo Generic = typeof(YieldingProxy).GetMethod(nameof(InvokeAsync), BindingFlags.NonPublic | BindingFlags.Instance)!;
     private static readonly ConcurrentDictionary<Type, MethodInfo> Closed = new();
+    private static readonly MethodInfo GenericValue = typeof(YieldingProxy).GetMethod(nameof(InvokeValueAsync), BindingFlags.NonPublic | BindingFlags.Instance)!;
+    private static readonly ConcurrentDictionary<Type, MethodInfo> ClosedValue = new();
 
     private object _target = null!;
     private InterleavingSim _sim = null!;
@@ -493,7 +667,22 @@ public class YieldingProxy : DispatchProxy
             return new ValueTask(InvokePlainAsync(method, args));
         }
 
+        if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(ValueTask<>) && (_sim.OutputsAreRemote || _target is not IOutputsRepository))
+        {
+            return ClosedValue.GetOrAdd(type.GetGenericArguments()[0], static t => GenericValue.MakeGenericMethod(t)).Invoke(this, [method, args, name]);
+        }
+
         return method.Invoke(_target, args);
+    }
+
+    private async ValueTask<T> InvokeValueAsync<T>(MethodInfo method, object?[]? args, string name)
+    {
+        await _sim.YieldAsync().ConfigureAwait(false);
+        _sim.MaybeFail(name, afterEffect: false);
+        var result = await ((ValueTask<T>)method.Invoke(_target, args)!).ConfigureAwait(false);
+        _sim.Trace?.Add($"{InterleavingSim.Worker.Value} {name}({Text(args)}) -> {Text([result])}");
+        _sim.MaybeFail(name, afterEffect: true);
+        return result;
     }
 
     private async Task InvokePlainAsync(MethodInfo method, object?[]? args)
@@ -519,7 +708,12 @@ public class YieldingProxy : DispatchProxy
 
     private async Task<T> InvokeAsync<T>(MethodInfo method, object?[]? args, string name)
     {
-        await _sim.YieldAsync().ConfigureAwait(false);
+        if (name != nameof(IFlowManifestPinStore.GetVersionAsync))
+        {
+            // Several workers wait for one read of a manifest version, and .NET resumes such waiters on other threads.
+            await _sim.YieldAsync().ConfigureAwait(false);
+        }
+
         _sim.MaybeFail(name, afterEffect: false);
         var result = await ((Task<T>)method.Invoke(_target, args)!).ConfigureAwait(false);
         _sim.Trace?.Add($"{InterleavingSim.Worker.Value} {name}({Text(args)}) -> {Text([result])}");

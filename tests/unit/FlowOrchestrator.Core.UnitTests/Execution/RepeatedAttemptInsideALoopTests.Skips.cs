@@ -25,6 +25,10 @@ public sealed partial class RepeatedAttemptInsideALoopTests
             }
         };
 
+    /// <summary>Whether a store call records the start of <paramref name="stepKey"/>.</summary>
+    private static bool IsStartOf(string stepKey, string method, object?[] args)
+        => method == nameof(IFlowRunStore.TryRecordLeasedStepStartAsync) && args[0] is StepLease lease && lease.StepKey == stepKey;
+
     private static Task FailAsync() => throw new TimeoutException("The store is failing over.");
 
     /// <summary>The next attempt to record <paramref name="stepKey"/> Skipped fails.</summary>
@@ -141,7 +145,7 @@ public sealed partial class RepeatedAttemptInsideALoopTests
         Assert.Equal(["d"], rig.Keys);
         if (startFailsOnce)
         {
-            Before(rig, static (method, args) => method == nameof(IFlowRunStore.RecordStepStartAsync) && "d".Equals(args[1]), FailAsync);
+            Before(rig, static (method, args) => IsStartOf("d", method, args), FailAsync);
             await rig.RunAsync("d");
             Assert.Equal(["d"], rig.Keys);
         }
@@ -246,12 +250,12 @@ public sealed partial class RepeatedAttemptInsideALoopTests
         await rig.DeployAsync(Flow(FlowId, "1", new StepCollection { ["b"] = Work(), ["s"] = Work(), ["j"] = After("s", StepStatus.Failed) }));
         await rig.TriggerAsync();
         await rig.RunAsync("s");
-        Before(rig, static (method, args) => method == nameof(IFlowRunStore.RecordStepStartAsync) && "j".Equals(args[1]), FailAsync);
+        Before(rig, static (method, args) => IsStartOf("j", method, args), FailAsync);
         await rig.RunAsync("j");
         await rig.RetryAsync(rig.LastRunId, "s");
         Assert.Equal(["b", "j", "s"], rig.Keys.Order());
         string? rowBeforeStart = null;
-        Before(rig, static (method, args) => method == nameof(IFlowRunStore.RecordStepStartAsync) && "j".Equals(args[1]), async () =>
+        Before(rig, static (method, args) => IsStartOf("j", method, args), async () =>
         {
             RejectSkip(rig, "j");
             await rig.RunAsync("s");
@@ -619,9 +623,9 @@ public sealed partial class RepeatedAttemptInsideALoopTests
     /// does not read as due; the sweep has to find it.
     /// </summary>
     [Theory]
-    [InlineData(nameof(IFlowRunStore.RecordStepStartAsync), false)]
+    [InlineData(nameof(IFlowRunStore.TryRecordLeasedStepStartAsync), false)]
     [InlineData(nameof(IFlowRunStore.GetStepAsync), false)]
-    [InlineData(nameof(IFlowRunStore.RecordStepStartAsync), true)]
+    [InlineData(nameof(IFlowRunStore.TryRecordLeasedStepStartAsync), true)]
     public async Task StartOfAStepWithARowFailsOnce_AndTheMessageIsGone_TheStepRunsAfterAll(string failing, bool waits)
     {
         // Arrange

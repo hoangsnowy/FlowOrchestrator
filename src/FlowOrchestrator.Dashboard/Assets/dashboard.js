@@ -36,6 +36,7 @@ let selectedStepKey = null;
 let currentRunView = 'timeline'; // 'timeline' | 'dag' | 'gantt' | 'events'
 let currentRun = null; // cache of last loaded run for tab re-renders
 let currentRunManifest = null; // cached resolved manifest for DAG/Gantt
+let pinnedManifest = null; // { runId, manifest } of the last pinned run whose graph was opened
 let eventsDrawerOpen = false;
 let runsView = 'list'; // 'list' | 'detail'
 let selectedFlowDetail = null;
@@ -418,7 +419,7 @@ const FlowEventStream = (function () {
     // also be picked up by the next polling tick if we ever drop back, so
     // these handlers can fail silently without leaving the UI stale.
     try {
-      if (type === 'run.started' || type === 'run.completed') {
+      if (type === 'run.started' || type === 'run.completed' || type === 'run.blocked' || type === 'run.unpinned') {
         if (currentPage === 'overview') refresh({ silent: true });
         if (currentPage === 'runs' && runsView === 'list') refresh({ silent: true });
         if (currentPage === 'runs' && runsView === 'detail' && evt && evt.runId === selectedRunId) {
@@ -442,7 +443,7 @@ const FlowEventStream = (function () {
       // EventSource auto-reconnects; we only act if the stream stays stale long enough.
       if (sseFailedReconnects >= sseDegradedFailureThreshold) enterDegraded();
     };
-    ['run.started', 'run.completed', 'step.completed', 'step.retried'].forEach((type) => {
+    ['run.started', 'run.completed', 'run.blocked', 'run.unpinned', 'step.completed', 'step.retried'].forEach((type) => {
       es.addEventListener(type, (ev) => {
         let payload = null;
         try { payload = JSON.parse(ev.data); } catch {}
@@ -830,6 +831,19 @@ function overviewRunRow(r, showDuration) {
     +'</tr>';
 }
 
+// A run with a parked step, for "Needs attention": nothing but a deploy or an operator moves it.
+function overviewBlockedRow(b, flows) {
+  const id = String(b.runId || '');
+  const flow = flows.find(f => f.id === b.flowId);
+  return '<tr class="row-link" tabindex="0" onclick="openRun(\''+escJsAttr(id)+'\')" onkeydown="if(event.key===\'Enter\'){openRun(\''+escJsAttr(id)+'\')}">'
+    +'<td><span class="chip chip--blocked" title="'+esc(b.stepKey+': '+blockedReasonText(b))+'">Cannot run</span></td>'
+    +'<td class="cell-strong">'+esc(flow ? flow.name : 'Unknown')+'</td>'
+    +'<td class="cell-mono col-optional-sm">'+esc(id.slice(0,8))+'</td>'
+    +'<td class="cell-dim"><span title="'+esc(fmtDate(b.since))+'">'+esc(relativeTime(b.since))+'</span></td>'
+    +'<td class="cell-mono num">'+esc(duration(b.since, null)||'—')+'</td>'
+    +'</tr>';
+}
+
 async function loadOverview(opts) {
   const silent = !!(opts && opts.silent);
   const attentionEl = $('ov-attention');
@@ -841,7 +855,7 @@ async function loadOverview(opts) {
   }
   const signal = newPageController().signal;
   try {
-    const [stats, flows, runs, schedules, hourly, failed, active] = await Promise.all([
+    const [stats, flows, runs, schedules, hourly, failed, active, blocked] = await Promise.all([
       fetchJSON(BASE+'/runs/stats', { signal }),
       fetchJSON(BASE+'/flows', { signal }),
       fetchJSON(BASE+'/runs?take=10', { signal }),
@@ -850,7 +864,9 @@ async function loadOverview(opts) {
       fetchJSON(BASE+'/runs/timeseries?bucket=hour&hours=24', { signal }).catch(() => ({ buckets: [] })),
       // The two lists an operator acts on: what broke, and what is still in flight.
       fetchJSON(BASE+'/runs?status=Failed&take=8', { signal }).catch(() => []),
-      fetchJSON(BASE+'/runs/active', { signal }).catch(() => [])
+      fetchJSON(BASE+'/runs/active', { signal }).catch(() => []),
+      // Pinned runs with a step this deployment cannot run; empty where nothing is pinned.
+      fetchJSON(BASE+'/runs/blocked', { signal }).catch(() => null)
     ]);
     const activeCount = stats.activeRuns ?? 0;
     const failedToday = stats.failedToday ?? 0;
@@ -871,15 +887,20 @@ async function loadOverview(opts) {
       .slice()
       .sort((a, b) => new Date(a.startedAt || 0) - new Date(b.startedAt || 0))
       .slice(0, 8);
-    const attention = failedList.concat(activeList);
+    // One row per run, whatever the number of its steps that wait.
+    const blockedList = ((blocked && blocked.items) || []).filter((b, i, all) => all.findIndex(x => x.runId === b.runId) === i).slice(0, 8);
+    const blockedIds = new Set(blockedList.map(b => b.runId));
+    const attention = failedList.concat(activeList.filter(r => !blockedIds.has(r.id)));
+    const attentionCount = attention.length + blockedList.length;
     const summary = $('ov-attention-summary');
     if (summary) {
-      summary.textContent = attention.length === 0 ? ''
-        : failedList.length + ' recent failure' + (failedList.length !== 1 ? 's' : '') + ' · ' + activeCount + ' running';
+      summary.textContent = attentionCount === 0 ? ''
+        : (blockedList.length ? blockedList.length + ' cannot run · ' : '') + failedList.length + ' recent failure' + (failedList.length !== 1 ? 's' : '') + ' · ' + activeCount + ' running';
     }
-    attentionEl.innerHTML = attention.length === 0
+    attentionEl.innerHTML = attentionCount === 0
       ? '<div class="ov-quiet">No failed or running runs.</div>'
       : '<table class="recent-table"><thead><tr><th>Status</th><th>Flow</th><th class="col-optional-sm">Run</th><th>Started</th><th class="num">Duration</th></tr></thead><tbody>'
+        + blockedList.map(b => overviewBlockedRow(b, flows)).join('')
         + attention.map(r => overviewRunRow(r, true)).join('') + '</tbody></table>';
 
     runsTbl.innerHTML = runs.length === 0
@@ -1130,7 +1151,8 @@ function renderFlowDetail() {
     +'<tr><td class="key">Triggers</td><td>'+(m?Object.keys(m.triggers||{}).map(k => '<span class="mono">'+esc(k)+'</span>').join(', ') || '—':'—')+'</td></tr>'
     +'<tr><td class="key">Created</td><td class="mono">'+esc(fmtDate(f.createdAt))+'</td></tr>'
     +'<tr><td class="key">Updated</td><td class="mono">'+esc(fmtDate(f.updatedAt))+'</td></tr>'
-    +'</tbody></table>';
+    +'</tbody></table><div id="fd-versions"></div>';
+  loadFlowVersions(f.id);
 
   // Steps tab
   if (m && m.steps && Object.keys(m.steps).length > 0) {
@@ -1186,6 +1208,22 @@ function renderFlowDetail() {
 
   // Mermaid tab — fetched lazily from /api/flows/{id}/mermaid
   renderMermaidTab(f.id);
+}
+
+// Versions that runs were pinned to, with the runs still on them: an old step handler can go once its versions show none.
+// Nothing is shown for a flow that was never pinned.
+async function loadFlowVersions(flowId) {
+  let versions = [];
+  try { versions = await fetchJSON(BASE + '/flows/' + encodeURIComponent(flowId) + '/versions'); } catch { /* optional */ }
+  const target = $('fd-versions');
+  if (!target || !selectedFlowDetail || selectedFlowDetail.id !== flowId) return;
+  target.innerHTML = versions.length === 0 ? '' :
+    '<div class="section-label">Pinned versions</div>'
+    + '<table class="manifest-table"><thead><tr><th>Version</th><th>First pinned</th><th>Manifest</th><th>Runs in flight</th></tr></thead><tbody>'
+    + versions.map(v => '<tr><td class="mono">'+esc(v.flowVersion)+'</td><td class="mono">'+esc(fmtDate(v.createdAt))+'</td>'
+      + '<td class="mono" title="'+esc(v.manifestHash||'')+'">'+(v.manifestHash ? esc(v.manifestHash.slice(0,12)) : '—')+'</td>'
+      + '<td class="mono">'+esc(String(v.activeRuns))+'</td></tr>').join('')
+    + '</tbody></table>';
 }
 
 function renderMermaidTab(flowId) {
@@ -1729,6 +1767,15 @@ function scrollToStep(stepKey) {
 }
 
 async function resolveFlowManifest(run) {
+  // A pinned run is drawn from the version it is executed from. That never changes, so one read per run is enough.
+  if (run.pinned) {
+    if (pinnedManifest && pinnedManifest.runId === run.id) return pinnedManifest.manifest;
+    try {
+      const own = await fetchJSON(BASE + '/runs/' + encodeURIComponent(run.id) + '/manifest');
+      pinnedManifest = { runId: run.id, manifest: parseManifest(own.manifestJson) };
+      return pinnedManifest.manifest;
+    } catch { return null; } // not available on this host; the latest version would be the wrong graph
+  }
   // Try allFlows cache first
   let flow = allFlows.find(f => f.name === run.flowName || f.id === run.flowId);
   if (flow) return parseManifest(flow.manifestJson);
@@ -1752,7 +1799,10 @@ async function switchRunView(view) {
   // Lazy-fetch manifest the first time DAG or Gantt is opened.
   if ((view === 'dag' || view === 'gantt') && !currentRunManifest) {
     bodyEl.innerHTML = '<div class="loading-inline"><div class="spinner"></div><span>Loading graph…</span></div>';
-    currentRunManifest = await resolveFlowManifest(currentRun);
+    const run = currentRun;
+    const manifest = await resolveFlowManifest(run);
+    if (currentRun !== run || currentRunView !== view) return; // another run or tab meanwhile, or the run was refreshed
+    currentRunManifest = manifest;
   }
   bodyEl.innerHTML = renderActiveTab(currentRun, currentRunManifest, view);
   if (view === 'timeline' && selectedStepKey) scrollToStep(selectedStepKey);
@@ -1778,7 +1828,9 @@ function renderActiveTab(run, manifest, view) {
   switch (view) {
     case 'dag':
       return '<div class="run-dag-wrap">'
-        +renderRunDAG(steps, manifest, selectedStepKey)
+        +(!manifest && run.pinned
+          ? '<div class="empty-msg">The version of the flow that this run is pinned to is not available on the dashboard host, so its graph cannot be drawn.</div>'
+          : renderRunDAG(steps, manifest, selectedStepKey))
         +renderStepInspector(findStep(steps, selectedStepKey))
         +'</div>';
     case 'gantt':
@@ -1823,6 +1875,7 @@ function renderRunHeader(run, steps) {
   const actions = []
     .concat(isRunning ? ['<button class="btn-action danger" onclick="cancelRun(\''+runId+'\', event)">'+ICON_X+'Cancel</button>'] : [])
     .concat(failedCount > 0 ? ['<button class="btn-action" onclick="retryAllFailed(\''+runId+'\', event)">'+ICON_RETRY+'Retry failed ('+failedCount+')</button>'] : [])
+    .concat(isRunning && run.pinned && run.manifestHash ? ['<button class="btn-action" onclick="unpinRun(\''+runId+'\',\''+escJsAttr(run.manifestHash)+'\', event)" title="Let this run follow the latest version of its flow">Unpin</button>'] : [])
     .concat(['<button class="btn-action'+(isRunning ? '' : ' primary')+'" onclick="rerunAll(\''+runId+'\', event)">'+ICON_PLAY+'Re-run</button>'])
     .concat(['<button class="icon-only" onclick="copyRunLink(\''+runId+'\')" title="Copy link to this run" aria-label="Copy link to this run">'+ICON_LINK+'</button>']);
   const progress = isRunning && total > 0
@@ -1849,12 +1902,36 @@ function renderRunHeader(run, steps) {
     +  '<div><dt>Trigger</dt><dd>'+esc(run.triggerKey||'—')+'</dd></div>'
     +  '<div><dt>Started</dt><dd>'+esc(fmtDate(run.startedAt))+'</dd></div>'
     +  '<div><dt>Duration</dt><dd>'+esc(duration(run.startedAt,run.completedAt)||'—')+'</dd></div>'
+    +  (run.pinned ? '<div><dt>Version</dt><dd>'+esc(run.flowVersion||'—')+' <span class="chip" title="This run finishes on the steps it started with, whatever is deployed meanwhile">pinned</span></dd></div>' : '')
     +  (run.sourceRunId ? '<div><dt>Re-run of</dt><dd><a href="#/runs/'+encodeURIComponent(run.sourceRunId)+'">'+esc(String(run.sourceRunId).substring(0,8))+'</a></dd></div>' : '')
     +  '<div id="lineage-derived"></div>'
     +'</dl>'
     +progress
     +'</div>'
+    +renderBlockedSteps(isRunning ? run.blocked : null)
     +failures;
+}
+
+// What a parked step of a pinned run waits for: { stepKey, reason, detail, since, reported }. The detail of a missing version
+// is its hash, which only operators get.
+function blockedReasonText(b) {
+  if (b.reason === 'MissingHandler') return 'No step handler for type "' + (b.detail || '?') + '" is deployed.';
+  if (b.reason === 'IntegrityMismatch') return 'The stored version of the flow is damaged; the step is not executed.' + (b.detail ? ' ' + b.detail : '');
+  return 'The version of the flow this run is pinned to is not available.' + (b.detail ? ' ' + b.detail : '');
+}
+
+function renderBlockedSteps(blocked) {
+  if (!blocked || blocked.length === 0) return '';
+  return '<div class="run-failures run-blocked" role="status">'
+    + '<div class="run-blocked-title">'+(blocked.length === 1 ? 'A step' : blocked.length+' steps')+' of this pinned run cannot run in the current deployment. '
+    // Until it is reported this is most likely a deploy that is still going on. An unpin cannot be undone.
+    + 'The run goes on by itself once what is missing is deployed' + (blocked.some(b => b.reported) ? '; otherwise unpin or cancel it.' : '.') + '</div>'
+    + blocked.slice(0, 5).map(b =>
+        '<div class="run-failure"><span class="run-failure-key">'+esc(b.stepKey)+'</span>'
+        +'<div class="run-failure-msg">'+esc(blockedReasonText(b))+' Waiting since '+esc(fmtDate(b.since))+'.</div></div>'
+      ).join('')
+    + (blocked.length > 5 ? '<div class="run-failure-msg">and '+(blocked.length-5)+' more</div>' : '')
+    + '</div>';
 }
 
 function renderStepInspector(step) {
@@ -1897,6 +1974,24 @@ async function cancelRun(runId, ev) {
       }
       await selectRun(runId, true, selectedStepKey, currentRunView);
     } catch(e) { showError('Failed to cancel run', e.message); }
+  });
+}
+
+async function unpinRun(runId, manifestHash, ev) {
+  if (!confirm('Unpin run "'+runId+'"?\n\nFrom now on it follows the latest version of its flow. Steps and loops that version no longer has are skipped, '
+    + 'and steps it has added may run. This cannot be undone.')) return;
+  await withBusy(ev && ev.currentTarget, async () => {
+    try {
+      const res = await fetch(BASE+'/runs/'+encodeURIComponent(runId)+'/unpin', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ expectedManifestHash: manifestHash })
+      });
+      const data = await res.json();
+      if (res.ok) showSuccess('Run unpinned');
+      else showError(data.error || 'Unpin failed');
+      await selectRun(runId, true, selectedStepKey, currentRunView);
+    } catch(e) { showError('Failed to unpin run', e.message); }
   });
 }
 
@@ -2397,9 +2492,11 @@ async function selectRun(id, preserveScroll, targetStepKey, view) {
     currentRun = run;
     const steps = run.steps || [];
     if (currentRunView === 'dag' || currentRunView === 'gantt') {
-      currentRunManifest = await resolveFlowManifest(run);
+      const manifest = await resolveFlowManifest(run);
+      if (selectedRunId !== id) return; // user navigated away while the graph was loading
+      currentRunManifest = manifest;
     } else {
-      currentRunManifest = currentRunManifest || null;
+      currentRunManifest = null; // resolved when a graph is opened: this may be another run, or no longer pinned
     }
 
     $('runs-detail').innerHTML =
@@ -2478,7 +2575,8 @@ function renderSignalAction(runId, stepKey, restriction) {
     if (roles.length) parts.push((roles.length === 1 ? 'role: ' : 'one of: ') + roles.join(', '));
     if (r.policy) parts.push('policy: ' + r.policy);
   }
-  const label = restriction.flowUnregistered ? 'Flow not registered on this host'
+  const label = restriction.unavailable ? 'Cannot be checked on this host right now'
+    : restriction.flowUnregistered ? 'Flow not registered on this host'
     : restriction.misconfigured ? 'Signal restriction misconfigured'
     : 'Requires ' + parts.join(' + ');
   return '<span class="chip chip--readonly" title="'+esc(restriction.requirement || label)+'">'+esc(label)+'</span>';

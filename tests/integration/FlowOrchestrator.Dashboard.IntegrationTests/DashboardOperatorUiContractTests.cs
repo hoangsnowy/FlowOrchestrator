@@ -155,6 +155,29 @@ public sealed class DashboardOperatorUiContractTests : IDisposable
             "the approver override must come after the view-only rule that hides sendSignal buttons");
     }
 
+    [Fact]
+    public async Task A_pinned_run_shows_its_version_what_it_waits_for_and_how_to_release_it()
+    {
+        // Arrange
+        var html = await _body.Value;
+
+        // Act
+        var css = InlineCss(html);
+        var script = InlineScript(html);
+
+        // Assert - the graph comes from the run's own version, and never from the run that was open before
+        Assert.Contains("'/runs/' + encodeURIComponent(run.id) + '/manifest'", script, StringComparison.Ordinal);
+        Assert.DoesNotContain("currentRunManifest = currentRunManifest || null", script, StringComparison.Ordinal);
+        Assert.Contains("if (selectedRunId !== id) return; // user navigated away while the graph was loading", script, StringComparison.Ordinal);
+        Assert.Contains("blocked.some(b => b.reported)", script, StringComparison.Ordinal);
+        Assert.Contains("renderBlockedSteps(isRunning ? run.blocked : null)", script, StringComparison.Ordinal);
+        Assert.Contains("unpinRun(\\''+runId+'\\',\\''+escJsAttr(run.manifestHash)+'\\', event)", script, StringComparison.Ordinal);
+        Assert.Contains("JSON.stringify({ expectedManifestHash: manifestHash })", script, StringComparison.Ordinal);
+        Assert.Contains("restriction.unavailable", script, StringComparison.Ordinal);
+        Assert.Contains(".fo-readonly [onclick*=\"unpinRun(\"]", css, StringComparison.Ordinal);
+        Assert.Contains(".run-blocked{border-color:var(--fo-warn-border)", css, StringComparison.Ordinal);
+    }
+
     private static string InlineCss(string html)
     {
         var start = html.IndexOf("<style>", StringComparison.Ordinal) + "<style>".Length;

@@ -25,7 +25,7 @@ namespace FlowOrchestrator.Dashboard.Tests;
 /// <see cref="FlowDashboardAuthorizationOptions.AdditionalAuthenticationSchemes"/>, the run-detail hint the page
 /// uses, the audit log, and the startup validation.
 /// </summary>
-public sealed class SignalAuthorizationEndpointTests
+public sealed partial class SignalAuthorizationEndpointTests
 {
     private const string CookieScheme = "Test";
     private const string BearerScheme = "TestBearer";

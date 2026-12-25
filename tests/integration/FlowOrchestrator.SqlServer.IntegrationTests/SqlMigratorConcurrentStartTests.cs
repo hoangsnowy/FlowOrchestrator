@@ -71,6 +71,63 @@ public sealed class SqlMigratorConcurrentStartTests : IClassFixture<SqlServerFix
         Assert.Equal(2, await SearchIndexCountAsync(cs));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Hosts_that_find_tables_missing_at_the_same_time_all_start(bool isUpgrade)
+    {
+        // Arrange — on an upgrade the tables of 2.2 are missing, on a new installation all of them
+        const int Hosts = 6;
+        var cs = await CreateSeededDatabaseWithoutSearchIndexesAsync(seedRuns: 1);
+        var failures = new List<string>();
+        var conflicts = 0;
+
+        for (var round = 0; round < (isUpgrade ? 10 : 3); round++)
+        {
+            if (isUpgrade)
+            {
+                await using var conn = new SqlConnection(cs);
+                await conn.ExecuteAsync(
+                    """
+                    DROP TABLE FlowManifestVersions, FlowStepParks;
+                    ALTER TABLE FlowRuns DROP COLUMN ManifestHash, FlowVersion;
+                    ALTER TABLE FlowServers DROP COLUMN HonoursPins;
+                    """);
+            }
+            else
+            {
+                var name = "fo_new_" + Guid.NewGuid().ToString("N")[..12];
+                await using var conn = new SqlConnection(_serverConnectionString);
+                await conn.ExecuteAsync($"CREATE DATABASE [{name}]");
+                cs = new SqlConnectionStringBuilder(_serverConnectionString) { InitialCatalog = name }.ConnectionString;
+            }
+
+            // Act
+            var logs = Enumerable.Range(0, Hosts).Select(_ => new CapturingLogger()).ToArray();
+            var hosts = logs.Select(log => new FlowOrchestratorSqlMigrator(cs, log)).ToArray();
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var starts = hosts.Select(host => Task.Run(async () =>
+            {
+                await gate.Task;
+                await host.StartAsync(CancellationToken.None);
+                await host.BackgroundIndexBuild;
+            })).ToArray();
+            gate.SetResult();
+            failures.AddRange((await Task.WhenAll(starts.Select(OutcomeWithinBudgetAsync))).OfType<string>().Select(failure => $"round {round}: {failure}"));
+            conflicts += logs.Sum(log => log.Entries.Count(e => e.EventId == 7222));
+            foreach (var host in hosts)
+            {
+                host.Dispose();
+            }
+
+            Assert.Equal(new RunPin(), await new SqlFlowRunStore(cs).GetRunPinAsync(Guid.NewGuid()));
+        }
+
+        // Assert
+        Assert.True(failures.Count == 0, "A host's start failed: " + string.Join(" | ", failures.Take(5)));
+        Assert.True(conflicts > 0, "No host ran into another one, so the test proved nothing.");
+    }
+
     [Fact]
     public async Task Upgrade_from_2_1_beside_an_open_transaction_lets_writers_through_and_finishes_when_it_ends()
     {

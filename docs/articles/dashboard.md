@@ -114,6 +114,7 @@ Click a run to open the **run timeline**:
 - Input/output JSON for each step
 - Retry button on failed steps
 - Cancel button for running steps
+- For a [pinned](manifest-pinning.md) run: its version, what a step that cannot run is waiting for, and an Unpin button. The graph is that of the run's own version
 
 ### Scheduled
 
@@ -175,6 +176,7 @@ All endpoints are under the base path configured in `MapFlowDashboard`. Examples
 |---|---|---|
 | `GET` | `/flows/api/flows` | List all registered flows |
 | `GET` | `/flows/api/flows/{id}` | Get flow definition and manifest |
+| `GET` | `/flows/api/flows/{id}/versions` | Manifest versions that runs were [pinned](manifest-pinning.md) to: `flowVersion`, `createdAt`, `activeRuns`, and `manifestHash` for operators. Empty for a flow that was never pinned |
 | `POST` | `/flows/api/flows/{id}/trigger` | Manually trigger a flow. `200` with `runId` + `duplicate`; **`409`** with `runId: null, disabled: true` when the flow is disabled |
 | `POST` | `/flows/api/flows/{id}/enable` | Enable the flow and restore cron jobs |
 | `POST` | `/flows/api/flows/{id}/disable` | Disable the flow and remove cron jobs |
@@ -199,14 +201,17 @@ Idempotency-Key: {unique-key}    (optional — prevents duplicate runs)
 | `GET` | `/flows/api/runs/active` | List currently-running runs |
 | `GET` | `/flows/api/runs/stats` | Aggregate statistics for the dashboard overview |
 | `GET` | `/flows/api/runs/timeseries` | Bucketed run counts for the overview charts — `?bucket=hour\|day`, `?hours=` (default 24, max 720), `?days=` (default 30, max 365), `?since=`/`?until=`, `?flowId=` |
-| `GET` | `/flows/api/runs/{id}` | Run detail with trigger headers/body |
+| `GET` | `/flows/api/runs/blocked` | Steps of pinned runs that the current deployment cannot run, the oldest first (200 at most, `totalCount` says how many there are). `?all=true` adds those that have not been waiting for `ParkReportAfter` yet |
+| `GET` | `/flows/api/runs/{id}` | Run detail with trigger headers/body. For a pinned run also `pinned`, `flowVersion`, `blocked` (the steps that cannot run; `reported` once they have waited for `ParkReportAfter`) and, for operators, `manifestHash` |
+| `GET` | `/flows/api/runs/{runId}/manifest` | The manifest the run is executed from: its own version when it is pinned. **`503`** with `Retry-After` when that is not available on this host |
 | `GET` | `/flows/api/runs/{id}/steps` | All step details for a run |
 | `GET` | `/flows/api/runs/{runId}/events` | Chronological run timeline (`?skip=`/`?take=`, default 200), derived from the run and its step attempts — no option needed |
 | `GET` | `/flows/api/runs/{runId}/control` | Timeout, cancellation, idempotency state |
 | `GET` | `/flows/api/runs/{runId}/lineage` | Re-run lineage: the source run this one was re-run from, plus the runs re-run from it |
 | `POST` | `/flows/api/runs/{runId}/cancel` | Request cooperative cancellation |
 | `POST` | `/flows/api/runs/{runId}/rerun` | Re-run a finished run with its original trigger payload (the idempotency header is stripped); the new run records `sourceRunId`. **`409`** with `runId: null, disabled: true` when the flow is disabled |
-| `POST` | `/flows/api/runs/{runId}/steps/{stepKey}/retry` | Retry a failed step |
+| `POST` | `/flows/api/runs/{runId}/steps/{stepKey}/retry` | Retry a failed step. **`503`** with `Retry-After` when the run is pinned to a version that is not available on this host; nothing was changed |
+| `POST` | `/flows/api/runs/{runId}/unpin` | Let a pinned run follow the latest manifest from now on. Body `{"expectedManifestHash": "…"}` with the `manifestHash` from run detail. **`409`** when the run is over or on another version |
 
 **Run search (`?search=`)** — how the term is applied, in order:
 
@@ -246,7 +251,7 @@ migrator creates best-effort accelerate it; on SQL Server it is a scan of the wi
 | `GET` | `/flows/api/events/stream` | Server-Sent Events stream of run / step lifecycle events |
 
 The dashboard SPA subscribes to this endpoint via `EventSource`; state
-changes (`run.started`, `step.completed`, `step.retried`, `run.completed`)
+changes (`run.started`, `step.completed`, `step.retried`, `run.completed`, `run.blocked`, `run.unpinned`)
 are pushed within milliseconds of the engine recording them. Polling
 runs only as a fallback when the stream stalls (>20 s without events,
 or 3+ failed reconnects) and stops on the next live event.

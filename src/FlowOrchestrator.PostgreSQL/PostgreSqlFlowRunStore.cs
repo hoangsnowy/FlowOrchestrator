@@ -73,7 +73,19 @@ internal sealed partial class PostgreSqlFlowRunStore :
         => RecordStepStartAsync(runId, stepKey, stepType, inputJson, jobId, serverId: null);
 
     /// <inheritdoc/>
-    public async Task RecordStepStartAsync(Guid runId, string stepKey, string stepType, string? inputJson, string? jobId, string? serverId)
+    public Task RecordStepStartAsync(Guid runId, string stepKey, string stepType, string? inputJson, string? jobId, string? serverId)
+        => RecordStepStartAsync(runId, stepKey, fence: null, stepType, inputJson, jobId, serverId);
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// One transaction. The step's advisory lock and the run gate come first, as in every start; then the lease row is locked (<c>FOR UPDATE</c>), as in
+    /// <see cref="TryRecordLeasedStepCompleteAsync"/> and by a takeover, so the three serialise. No round trip more than an unconditional start.
+    /// </remarks>
+    public Task<bool> TryRecordLeasedStepStartAsync(StepLease lease, string stepType, string? inputJson, string? jobId, string? serverId)
+        => RecordStepStartAsync(lease.RunId, lease.StepKey, lease.Fence, stepType, inputJson, jobId, serverId);
+
+    /// <summary>Writes the attempt and the step row; with <paramref name="fence"/> only while that is the fence of the step's lease.</summary>
+    private async Task<bool> RecordStepStartAsync(Guid runId, string stepKey, long? fence, string stepType, string? inputJson, string? jobId, string? serverId)
     {
         await using var conn = new NpgsqlConnection(_connectionString);
         await conn.OpenAsync();
@@ -88,9 +100,20 @@ internal sealed partial class PostgreSqlFlowRunStore :
             $"SELECT pg_advisory_xact_lock(hashtextextended(@LockKey, 0)) FROM {RunGateSharedFrom}",
             new { LockKey = $"{runId:N}:{stepKey}", RunId = runId }, tx);
 
-        var attemptNo = await conn.ExecuteScalarAsync<int>(
-            "SELECT COALESCE(MAX(attempt_no), 0) + 1 FROM flow_step_attempts WHERE run_id = @RunId AND step_key = @StepKey",
-            new { RunId = runId, StepKey = stepKey }, tx);
+        // The fence, and that the step is not over (a loop is ended without its lease), are checked in the statement that is needed anyway, not in a round trip of
+        // their own: this runs once per step. The attempts it reads cannot change while it waits for a row, because every start holds the advisory lock above.
+        const string nextAttempt = "(SELECT COALESCE(MAX(attempt_no), 0) + 1 FROM flow_step_attempts WHERE run_id = @RunId AND step_key = @StepKey)";
+        var attemptNo = await conn.ExecuteScalarAsync<int?>(
+            fence is null ? "SELECT " + nextAttempt : $"""
+                WITH held AS ({LeaseHeldSql}),
+                step AS (SELECT status FROM flow_steps WHERE run_id = @RunId AND step_key = @StepKey FOR UPDATE)
+                SELECT CASE WHEN EXISTS (SELECT 1 FROM held) AND NOT EXISTS (SELECT 1 FROM step WHERE status NOT IN ('Running', 'Pending')) THEN {nextAttempt} END
+                """,
+            new { RunId = runId, StepKey = stepKey, Fence = fence }, tx);
+        if (attemptNo is null)
+        {
+            return false;
+        }
 
         await conn.ExecuteAsync(
             """
@@ -116,7 +139,16 @@ internal sealed partial class PostgreSqlFlowRunStore :
             new { RunId = runId, StepKey = stepKey, StepType = stepType, InputJson = inputJson, JobId = jobId }, tx);
 
         await tx.CommitAsync();
+        return true;
     }
+
+    /// <summary>One row while a lease is still the step's current one. The lease row stays locked until the transaction ends.</summary>
+    private const string LeaseHeldSql = """
+        SELECT 1 FROM flow_step_leases l
+        WHERE l.run_id = @RunId AND l.step_key = @StepKey AND l.fence = @Fence
+          AND EXISTS (SELECT 1 FROM flow_step_claims c WHERE c.run_id = l.run_id AND c.step_key = l.step_key)
+        FOR UPDATE OF l
+        """;
 
     public async Task RecordStepCompleteAsync(Guid runId, string stepKey, string status, string? outputJson, string? errorMessage)
     {
@@ -1301,16 +1333,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
             Terminal = status is not (nameof(StepStatus.Running) or nameof(StepStatus.Pending)),
         };
 
-        var held = await conn.ExecuteScalarAsync<int?>(
-            """
-            SELECT 1 FROM flow_step_leases l
-            WHERE l.run_id = @RunId AND l.step_key = @StepKey AND l.fence = @Fence
-              AND EXISTS (SELECT 1 FROM flow_step_claims c WHERE c.run_id = l.run_id AND c.step_key = l.step_key)
-            FOR UPDATE OF l
-            """,
-            args, tx).ConfigureAwait(false);
-
-        if (held is null)
+        if (await conn.ExecuteScalarAsync<int?>(LeaseHeldSql, args, tx).ConfigureAwait(false) is null)
         {
             await tx.RollbackAsync().ConfigureAwait(false);
             return false;

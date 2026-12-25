@@ -39,8 +39,8 @@ public sealed class ManifestPinningOptions
     public TimeSpan ParkMaxDelay { get; set; } = TimeSpan.FromMinutes(5);
 
     /// <summary>
-    /// How long a step has to be parked before it is reported: an error in the log, an event, and the run shown as blocked. Default 15 minutes, because a
-    /// short park on a host that has not been updated yet is a normal part of a rolling deploy.
+    /// How long a step has to be parked before it is reported: an error in the log, an event, and the run listed as blocked. The dashboard page of
+    /// the run itself shows a parked step at once. Default 15 minutes, because a short park on a host that has not been updated yet is a normal part of a rolling deploy.
     /// </summary>
     public TimeSpan ParkReportAfter { get; set; } = TimeSpan.FromMinutes(15);
 

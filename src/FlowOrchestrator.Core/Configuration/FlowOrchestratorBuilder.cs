@@ -63,7 +63,7 @@ public sealed class FlowOrchestratorBuilder
     }
 
     /// <summary>Options for pinning runs to the manifest they started on; see <see cref="UseManifestPinning"/>.</summary>
-    public ManifestPinningOptions ManifestPinning { get; } = new();
+    internal ManifestPinningOptions ManifestPinning { get; } = new();
 
     /// <summary>
     /// Makes this host honour pinned runs, and pins the runs of the flows named in <paramref name="configure"/>: a deploy does not change the

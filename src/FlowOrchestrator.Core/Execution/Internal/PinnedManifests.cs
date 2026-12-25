@@ -70,7 +70,8 @@ internal sealed class PinnedManifests
     public ValueTask<RunManifest> GetAsync(IFlowManifestPinStore store, IFlowDefinition registered, RunPin pin, CancellationToken cancellationToken)
     {
         var key = (registered.Id, pin.ManifestHash!, pin.FlowVersion ?? registered.Version);
-        if (_versions.TryGetValue(key, out var known) && known.Value.IsCompletedSuccessfully)
+        // Only a version that was found: when every caller gave up during the read, nobody was left to remove an answer that says it is missing.
+        if (_versions.TryGetValue(key, out var known) && known.Value.IsCompletedSuccessfully && known.Value.Result.Status == RunManifestStatus.Resolved)
         {
             return ValueTask.FromResult(known.Value.Result);
         }

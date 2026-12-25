@@ -333,7 +333,7 @@ internal sealed partial class InMemoryFlowRunStore : IFlowManifestPinStore
     }
 
     /// <inheritdoc/>
-    public Task<BlockedRunPage> GetBlockedRunsAsync(bool includeUnreported, int take, CancellationToken cancellationToken = default)
+    public Task<BlockedRunPage> GetBlockedRunsAsync(bool includeUnreported, int take, Guid? runId = null, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         lock (_parkGate)
@@ -341,7 +341,7 @@ internal sealed partial class InMemoryFlowRunStore : IFlowManifestPinStore
             var parks = _parksByRun
                 .Where(entry => _runs.TryGetValue(entry.Key, out var run) && IsRunning(run))
                 .SelectMany(entry => entry.Value.Values)
-                .Where(park => includeUnreported || park.IsReported)
+                .Where(park => (includeUnreported || park.IsReported) && (runId is null || park.Park.RunId == runId))
                 .OrderBy(park => park.FirstParkedAt).ThenBy(park => park.Park.RunId).ThenBy(park => park.Park.StepKey, StringComparer.Ordinal)
                 .ToList();
             return Task.FromResult(new BlockedRunPage

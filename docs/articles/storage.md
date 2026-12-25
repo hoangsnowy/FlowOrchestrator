@@ -46,6 +46,10 @@ builder.Services.AddFlowOrchestrator(options =>
 | `FlowIdempotencyKeys` | Trigger-time idempotency dedupe |
 | `FlowSignalWaiters` | Parked `WaitForSignal` step state (see [WaitForSignal](wait-for-signal.md)) |
 | `FlowScheduleStates` | Cron override storage (when `Scheduler.PersistOverrides = true`) |
+| `FlowLoopProgress` | How far each `ForEach` has got, so that long loops stay fast (2.0.1) |
+| `FlowServers` | One row per running host, for the dashboard's Servers page (2.0) |
+| `FlowManifestVersions` | The steps of each version that runs were [pinned](manifest-pinning.md) to (2.2). Not deleted by retention |
+| `FlowStepParks` | Steps of pinned runs that the current deployment cannot run (2.2). Normally empty |
 | `WebhookReplayNonces` | Replay-attack nonce ledger for the dashboard webhook hardening pipeline (v1.25; opt-in) |
 | `WebhookRejections` | DLQ + recent-deliveries log for the webhook pipeline (v1.25; opt-in) |
 
@@ -195,6 +199,7 @@ For full feature parity (schedule overrides, run control, retention, and concurr
 | `IFlowScheduleStateStore` | Persistent cron overrides (`Scheduler.PersistOverrides`) |
 | `IFlowRunControlStore` | Cancel, timeout, and idempotency key state. The engine checks this on every `TriggerAsync` to deduplicate runs and on every `RunStepAsync` to honour cancellation. **Required since 2.0**: the engine fails fast at construction without one. |
 | `IFlowRetentionStore` | Background retention sweep. Nothing cascades — every per-run table must be deleted explicitly, including `FlowStepDispatches` and `FlowSignalWaiters`, which carry no foreign key to `FlowRuns`. See [Observability — Retention](observability.md#data-retention) for the full table list. |
+| `IFlowManifestPinStore` | [Pinned runs](manifest-pinning.md) (2.2). Without it a host that calls `UseManifestPinning()` does not start. See [below](#pinned-runs-iflowmanifestpinstore). |
 | `IFlowSignalStore` | Parked `WaitForSignal` waiter state. Required if you want to use the [`WaitForSignal`](wait-for-signal.md) built-in step on a custom backend. |
 | `IFlowRunRuntimeStore` | Step claim/dispatch ledger per run. Implements `TryRecordDispatchAsync` (idempotent INSERT — prevents duplicate dispatch) and `TryClaimStepAsync` (claim exclusion — ensures a step is executed by at most one worker). **Required since 2.0** for every runtime: the engine, the signal dispatcher and the recovery service fail fast at construction when none is registered. |
 
@@ -203,10 +208,11 @@ Register these the same way — directly on `options.Services`.
 ### Members with default implementations — override them
 
 Some interface members ship with default implementations so that a store written against an earlier
-version still compiles. None of them will warn you. The first three keep the gaps of 2.0, the others are correct but slow:
+version still compiles. None of them will warn you. The first four keep the gaps of earlier versions, the others are correct but slow:
 
 | Member | Default | Why override |
 |---|---|---|
+| `IFlowRunStore.TryRecordLeasedStepStartAsync(lease, …)` (2.2) | Calls `RecordStepStartAsync` and checks nothing | A worker can be held up between taking a lease and this call for longer than the lease lasts. Its late start then puts a step that another worker has finished back to `Running`, and nothing finishes it again. Check the fence and that the step has no terminal status, and write the start, in one transaction. |
 | `IFlowRunStore.TryCompleteRunAsync(completion)` (2.1) | Calls `CompleteRunIfActiveAsync` and checks nothing else | The engine reads the steps, decides that the run is over, and calls this. When an operator retries a step in between, the run is completed while the step runs again. Compare the steps with `DecidedOn` and write the status in one transaction that serialises with a retry of the same run: lock the run's row first in both. |
 | `IFlowRunStore.TryRetryStepAsync(retry)` (2.1) | Calls `RetryStepAsync`, `ResetCascadeSkippedDependentsAsync` and `TryRecordDispatchAsync` one after the other | When the store or the process fails in between, the step stays `Running` with nobody to run it, or the engine has to undo the retry. Do all of it in one transaction, write the dispatch-ledger row anew without a job id, and return `ResetAndRecorded`. `LeaseUnsentDispatchesAsync` must then find a `Running` step that nobody has claimed. |
 | `IFlowRunRuntimeStore.TryRecordSkippedStepAsync(skip)` (2.1) | Claims the step, records the skip, and gives the claim back when that fails | With two writes, a step can be left claimed by nobody when the store fails in between, and a step can stay skipped because of a failure that has been retried since. Write the claim, the step row and the attempt row in one transaction, and only while `RuledOutBy` still has its status. |
@@ -218,6 +224,24 @@ The built-in SQL Server, PostgreSQL and in-memory stores override all of them.
 > [!IMPORTANT]
 > A **decorator** around a store, for example one that adds logging or metrics, must forward these members too. If it does not,
 > the engine gets the default implementation of the interface instead of the store's own.
+
+### Pinned runs: `IFlowManifestPinStore`
+
+Implement it on the class that implements `IFlowRunStore`, because its writes share transactions with the run and its steps, and register it as a singleton.
+The comments on the interface say what each member guarantees. Four things are easy to get wrong:
+
+- **The pin is part of the run's row** and is written in the insert that creates the run. A run without its pin would silently follow the latest manifest.
+- **A park belongs to a step that is waiting.** `ParkStepAsync` must refuse a step that runs or has ended, and a message whose park is over (`ParkEnded`); check
+  that under the lock that a claim of the same step takes. `TryClaimParkedStepAsync` claims the step only while the park has the given id, in one transaction.
+- **Retry deletes the step's park**, in the transaction that resets the step, and the sweeps for unsent and expired steps leave parked steps out.
+- **Retention deletes the parks** of a run with the run.
+
+`tests/shared/ManifestPinStoreContract.cs` in the repository is the test suite the built-in stores pass; run it against yours.
+
+> [!IMPORTANT]
+> **A decorator of `IFlowRunStore` or `IFlowRunRuntimeStore` does not see everything a pinned run does.** Such a run is created by `StartPinnedRunAsync`, not by `StartRunAsync`, and a parked step is
+> claimed by `TryClaimParkedStepAsync`. If your decorator does something when a run starts (an audit record, a tenant, encryption of the trigger payload), wrap `IFlowManifestPinStore` as well, or
+> it is skipped for pinned flows without a word.
 
 ---
 

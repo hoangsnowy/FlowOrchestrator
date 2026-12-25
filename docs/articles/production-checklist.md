@@ -9,7 +9,7 @@ For *changing* a flow once it is in production, see [Versioning Flows](versionin
 
 ## 1. Storage and Persistence
 
-FlowOrchestrator writes to fourteen tables. The auto-migrator
+FlowOrchestrator writes to eighteen tables. The auto-migrator
 (`FlowOrchestratorSqlMigrator`) creates them idempotently on startup.
 
 | Table | Holds |
@@ -26,6 +26,10 @@ FlowOrchestrator writes to fourteen tables. The auto-migrator
 | `FlowIdempotencyKeys` | Idempotency dedupe at trigger time. |
 | `FlowSignalWaiters` | Parked `WaitForSignal` steps. |
 | `FlowScheduleStates` | Recurring-trigger sync state. |
+| `FlowLoopProgress` | How far each `ForEach` has got, so that long loops stay fast (2.0.1). |
+| `FlowServers` | One row per running host, for the dashboard's Servers page (2.0). |
+| `FlowManifestVersions` | The steps of each version that runs were [pinned](manifest-pinning.md) to (2.2). |
+| `FlowStepParks` | Steps of pinned runs that the current deployment cannot run (2.2). Normally empty. |
 | `WebhookReplayNonces` | Seen webhook timestamp/nonce pairs for replay protection (TTL-expired). |
 | `WebhookRejections` | Webhook hardening DLQ + recent-deliveries log (rejected and accepted). |
 
@@ -146,6 +150,11 @@ A database failover or a throttled queue does not need a restart afterwards:
 - **Scheduled runs** that were due during the outage start afterwards, once each. A cron that fires every minute starts all the
   runs it missed. If you do not want that, let the first step of the flow check how late it is.
 
+### Runs that must not change when you deploy
+
+Runs in flight follow the latest manifest. If a flow's runs live long enough to see a deploy and must finish on the steps they started with, [pin
+it](manifest-pinning.md). Turning that on takes two deploys, so do it before you need it.
+
 ### Blue-green deployment
 
 1. Pause every cron trigger (dashboard → trigger pause toggle).
@@ -189,6 +198,7 @@ Enable via `options.Observability.EnableOpenTelemetry = true` and wire up via
 | `flow_step_poll_attempts` | counter | `flow_id`, `step_key` |
 | `flow_step_dispatch_duration_ms` | histogram | `runtime`, `mode`, `outcome` |
 | `flow_step_claim_lost` | counter | `flow_id`, `step_key` |
+| `flow_step_parked` | counter | `flow_id`, `reason` |
 
 The full instrument list lives in [Observability — What is emitted](observability.md#what-is-emitted).
 
@@ -198,6 +208,7 @@ The full instrument list lives in [Observability — What is emitted](observabil
 - **Failed-run rate.** `rate(flow_runs_completed{status="failed"}[5m]) > 1` — tune to your volume.
 - **Cron lag.** `now() - last_recurring_fire > 2 × schedule_interval` — Hangfire server unhealthy or paused inadvertently.
 - **Queue depth.** Hangfire's own `enqueued` counter; FlowOrchestrator inherits it.
+- **Pinned runs that cannot go on.** EventId 3043 (Error): a step of a [pinned run](manifest-pinning.md) has had no handler or no manifest version for 15 minutes. It waits for a deploy or for an operator. EventId 1022 (Error): a host ignores pins.
 - **Crashed workers.** EventId 5050 (a step whose lease expired was redelivered) and 3030 (a delivery took over an expired lease) mean an instance died or lost its database while running steps. A few around a deploy or a node loss are expected; a steady rate is not. EventId 3031 (an attempt lost its lease) means an instance was alive but could not renew for longer than `StepLeaseDuration` — a database or network stall.
 
 ### Health-check endpoint

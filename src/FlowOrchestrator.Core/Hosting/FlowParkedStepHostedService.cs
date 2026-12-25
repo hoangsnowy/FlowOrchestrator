@@ -21,6 +21,11 @@ internal sealed class FlowParkedStepHostedService : BackgroundService
     /// <summary>The time between two passes.</summary>
     internal static readonly TimeSpan SweepInterval = TimeSpan.FromSeconds(5);
 
+    /// <summary>
+    /// The interval on a host that does not honour pins. It parks nothing, and only looks after steps that were left behind when pinning was turned off too early.
+    /// </summary>
+    internal static readonly TimeSpan SweepIntervalWithoutPinning = TimeSpan.FromMinutes(1);
+
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ManifestPinningOptions _options;
     private readonly ILogger<FlowParkedStepHostedService> _logger;
@@ -47,7 +52,7 @@ internal sealed class FlowParkedStepHostedService : BackgroundService
             }
         }
 
-        using var timer = new PeriodicTimer(SweepInterval);
+        using var timer = new PeriodicTimer(_options.Enabled ? SweepInterval : SweepIntervalWithoutPinning);
         do
         {
             await SweepOnceAsync(stoppingToken).ConfigureAwait(false);

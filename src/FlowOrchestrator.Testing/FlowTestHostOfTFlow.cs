@@ -1,4 +1,6 @@
+using System.Text.Json;
 using FlowOrchestrator.Core.Abstractions;
+using FlowOrchestrator.Core.Configuration;
 using FlowOrchestrator.Core.Execution;
 using FlowOrchestrator.Core.Storage;
 using FlowOrchestrator.Testing.Internal;
@@ -69,6 +71,80 @@ public sealed class FlowTestHost<TFlow> : IAsyncDisposable where TFlow : class, 
         CancellationToken cancellationToken = default) =>
         TriggerInternalAsync(slug, triggerType: "Webhook", body, WithoutExcludedHeaders(headers), timeout, cancellationToken);
 
+    /// <summary>Starts a new run and returns at once, for a test that does something while the run is in flight.</summary>
+    /// <param name="triggerKey">Manifest trigger key (defaults to <c>"manual"</c>).</param>
+    /// <param name="body">Trigger body — accessible via <c>@triggerBody()</c> expressions.</param>
+    /// <param name="headers">Trigger headers — accessible via <c>@triggerHeaders()</c> expressions.</param>
+    /// <param name="cancellationToken">Optional cancellation token.</param>
+    /// <returns>The id of the run.</returns>
+    public Task<Guid> StartRunAsync(
+        string triggerKey = "manual",
+        object? body = null,
+        IDictionary<string, string>? headers = null,
+        CancellationToken cancellationToken = default) =>
+        StartRunInternalAsync(triggerKey, triggerType: "Manual", body, headers, cancellationToken);
+
+    /// <summary>Waits until a step of a run has the given status, e.g. <see cref="StepStatus.Pending"/> for a <c>WaitForSignal</c> step.</summary>
+    /// <param name="runId">The run.</param>
+    /// <param name="stepKey">Runtime key of the step.</param>
+    /// <param name="status">The status to wait for.</param>
+    /// <param name="timeout">Maximum wall-clock time to wait. Defaults to 30 seconds.</param>
+    /// <returns>A task that completes once the step has the status.</returns>
+    /// <exception cref="TimeoutException">The step did not get there in time; the message lists the steps of the run.</exception>
+    public async Task WaitForStepAsync(Guid runId, string stepKey, StepStatus status, TimeSpan? timeout = null)
+    {
+        ThrowIfDisposed();
+        await RunPoller.WaitForStepAsync(Services.GetRequiredService<IFlowRunStore>(), runId, stepKey, status, timeout ?? DefaultTimeout).ConfigureAwait(false);
+    }
+
+    /// <summary>Delivers a signal to a <c>WaitForSignal</c> step of a run.</summary>
+    /// <param name="runId">The run.</param>
+    /// <param name="signalName">The name the step waits for.</param>
+    /// <param name="payload">The payload, serialised to JSON; <see langword="null"/> for an empty object.</param>
+    /// <returns>What became of the signal.</returns>
+    public async Task<SignalDeliveryResult> SignalAsync(Guid runId, string signalName, object? payload = null)
+    {
+        ThrowIfDisposed();
+        using var scope = Services.CreateScope();
+        return await scope.ServiceProvider.GetRequiredService<IFlowSignalDispatcher>()
+            .DispatchAsync(runId, signalName, payload is null ? "{}" : JsonSerializer.Serialize(payload), CancellationToken.None).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Deploys another version of the flow: stops this host, and starts one that registers <typeparamref name="TNext"/> over the same stores. What was queued is
+    /// lost and sent again by startup recovery, as when a process with the in-memory runtime restarts.
+    /// </summary>
+    /// <typeparam name="TNext">The new version. Its <see cref="IFlowDefinition.Id"/> must be that of <typeparamref name="TFlow"/>.</typeparam>
+    /// <param name="configure">Configures the new host. Nothing but the stores and a frozen clock is carried over, so register the handlers again. <see cref="FlowTestHostBuilder{TFlow}.WithSystemClock"/> moves that clock on.</param>
+    /// <returns>The new host. Dispose both.</returns>
+    /// <exception cref="InvalidOperationException">The two flows have different ids, or only the new host has a frozen clock.</exception>
+    /// <remarks>
+    /// This is how to test what a deploy does to runs that are in flight, with <see cref="FlowOrchestratorBuilder.UseManifestPinning"/> and without:
+    /// <code>
+    /// await using var before = await FlowTestHost.For&lt;OrderFlowV1&gt;().WithHandler&lt;Charge&gt;("Charge").BuildAsync();
+    /// var runId = await before.StartRunAsync();
+    /// await before.WaitForStepAsync(runId, "approve", StepStatus.Pending);
+    /// await using var after = await before.DeployAsync&lt;OrderFlowV2&gt;(host => host.WithHandler&lt;Charge&gt;("Charge"));
+    /// await after.SignalAsync(runId, "approved");
+    /// var result = await after.WaitForRunAsync(runId, TimeSpan.FromSeconds(30));
+    /// </code>
+    /// </remarks>
+    public async Task<FlowTestHost<TNext>> DeployAsync<TNext>(Action<FlowTestHostBuilder<TNext>>? configure = null) where TNext : class, IFlowDefinition, new()
+    {
+        ThrowIfDisposed();
+        var (current, next) = (new TFlow().Id, new TNext().Id);
+        if (current != next)
+        {
+            throw new InvalidOperationException(
+                $"{typeof(TNext).Name} has the id {next}, and {typeof(TFlow).Name} has {current}. Two versions of one flow have the same id; with another one it is another flow.");
+        }
+
+        await _host.StopAsync().ConfigureAwait(false);
+        var builder = new FlowTestHostBuilder<TNext>();
+        configure?.Invoke(builder);
+        return await builder.BuildOverAsync(Services, _frozenTimeProvider).ConfigureAwait(false);
+    }
+
     /// <summary>
     /// Advances the frozen clock supplied via <see cref="FlowTestHostBuilder{TFlow}.WithSystemClock"/>
     /// by <paramref name="duration"/>. No-op if no frozen clock was configured.
@@ -124,13 +200,25 @@ public sealed class FlowTestHost<TFlow> : IAsyncDisposable where TFlow : class, 
         TimeSpan? timeout,
         CancellationToken cancellationToken)
     {
+        var runId = await StartRunInternalAsync(triggerKey, triggerType, body, headers, cancellationToken).ConfigureAwait(false);
+        return await RunPoller
+            .WaitForTerminalAsync(Services.GetRequiredService<IFlowRunStore>(), runId, timeout ?? DefaultTimeout, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async Task<Guid> StartRunInternalAsync(
+        string triggerKey,
+        string triggerType,
+        object? body,
+        IDictionary<string, string>? headers,
+        CancellationToken cancellationToken)
+    {
         ThrowIfDisposed();
 
         using var scope = Services.CreateScope();
         var sp = scope.ServiceProvider;
 
         var orchestrator = sp.GetRequiredService<IFlowOrchestrator>();
-        var runStore = sp.GetRequiredService<IFlowRunStore>();
         var flow = sp.GetServices<IFlowDefinition>().OfType<TFlow>().FirstOrDefault()
             ?? throw new InvalidOperationException(
                 $"Flow {typeof(TFlow).Name} is not registered. Ensure AddFlow<{typeof(TFlow).Name}>() ran in the host configuration.");
@@ -150,10 +238,7 @@ public sealed class FlowTestHost<TFlow> : IAsyncDisposable where TFlow : class, 
 
         await orchestrator.TriggerAsync(triggerContext, cancellationToken).ConfigureAwait(false);
 
-        var runId = triggerContext.RunId;
-        return await RunPoller
-            .WaitForTerminalAsync(runStore, runId, timeout ?? DefaultTimeout, cancellationToken)
-            .ConfigureAwait(false);
+        return triggerContext.RunId;
     }
 
     /// <summary>Drops the headers an HTTP trigger never captures (<see cref="TriggerHeaderPolicy"/>).</summary>

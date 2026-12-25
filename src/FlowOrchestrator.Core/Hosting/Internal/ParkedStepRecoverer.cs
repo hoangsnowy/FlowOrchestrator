@@ -121,9 +121,11 @@ internal sealed class ParkedStepRecoverer
             return;
         }
 
+        // The reason is shown to everybody who may see the run; the detail of a missing version is its hash, which is not.
+        var cause = park.Reason == RunBlockedReason.MissingHandler ? $"no handler for '{park.Detail}'" : park.Reason.ToString();
         try
         {
-            if (await _runControlStore.MarkTimedOutAsync(park.RunId, $"Step '{park.StepKey}' could not run in this deployment for {timeout}: {park.Detail ?? park.Reason.ToString()}.").ConfigureAwait(false))
+            if (await _runControlStore.MarkTimedOutAsync(park.RunId, $"Step '{park.StepKey}' could not run in this deployment for {timeout}: {cause}.").ConfigureAwait(false))
             {
                 PinningLog.ParkTimedOut(_logger, park.StepKey, park.RunId, timeout);
             }

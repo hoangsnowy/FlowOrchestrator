@@ -30,6 +30,24 @@ internal static partial class PinningLog
     [LoggerMessage(EventId = 5074, Level = LogLevel.Warning, Message = "Run {RunId} is pinned to a manifest version that is not available ({Detail}). Its queued steps are sent again, and nothing else is recovered.")]
     public static partial void RecoveryWithoutManifest(ILogger logger, Guid runId, string? detail);
 
+    [LoggerMessage(EventId = 1021, Level = LogLevel.Warning, Message = "This host pins runs, but these hosts do not honour pins and execute steps of pinned runs from their own manifest: {Hosts}. Turn UseManifestPinning() on there, and only then pin flows.")]
+    public static partial void OtherHostsIgnorePins(ILogger logger, string hosts);
+
+    [LoggerMessage(EventId = 1022, Level = LogLevel.Error, Message = "This host does not honour pinned runs, and {RunCount} pinned runs of its flows are in flight. It executes their steps from its own manifest. Turn UseManifestPinning() on, or unpin the runs from a host that has it.")]
+    public static partial void HostIgnoresPins(ILogger logger, int runCount);
+
+    [LoggerMessage(EventId = 1023, Level = LogLevel.Warning, Message = "Flow {FlowName} ({FlowId}) has runs in flight on {ManifestCount} different manifests that all call themselves version {FlowVersion}. Raise Version when the steps change, and do not let them depend on settings that differ between hosts.")]
+    public static partial void VersionsWithOneName(ILogger logger, string flowName, Guid flowId, int manifestCount, string flowVersion);
+
+    [LoggerMessage(EventId = 1024, Level = LogLevel.Warning, Message = "{RunCount} pinned runs are in flight whose flow this host does not register. If its class was removed, nobody finishes them; if another application shares the database, all is well.")]
+    public static partial void PinnedRunsOfUnknownFlows(ILogger logger, int runCount);
+
+    [LoggerMessage(EventId = 3044, Level = LogLevel.Information, Message = "Run {RunId} was released from manifest version {ManifestHash} by {RequestedBy}. It follows the latest manifest from now on.")]
+    public static partial void RunUnpinned(ILogger logger, Guid runId, string manifestHash, string requestedBy);
+
+    [LoggerMessage(EventId = 5075, Level = LogLevel.Warning, Message = "Could not check the hosts and versions of pinned runs. Trying again later.")]
+    public static partial void WatchFailed(ILogger logger, Exception ex);
+
     [LoggerMessage(EventId = 1025, Level = LogLevel.Warning, Message = "Flow {FlowName} ({FlowId}) is pinned, and this host has no step handler for: {StepTypes}. Another host has to run these steps.")]
     public static partial void HandlersMissing(ILogger logger, string flowName, Guid flowId, string stepTypes);
 

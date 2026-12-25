@@ -184,6 +184,33 @@ await using var host = await FlowTestHost.For<MyFlow>()
     .BuildAsync();
 ```
 
+### 7. A deploy while a run is in flight
+
+What does the next version of a flow do to the runs that are waiting? Start a run, stop at the step where it waits, and deploy the new version over the same stores.
+Both versions are flow classes with the same `Id`:
+
+```csharp
+await using var before = await FlowTestHost.For<OrderFlowV1>()
+    .WithHandler<ChargeHandler>("Charge")
+    .WithCustomConfiguration(o => o.UseManifestPinning(pin => pin.PinAll()))   // or without, to see what an unpinned run does
+    .BuildAsync();
+
+var runId = await before.StartRunAsync(body: new { orderId = "ord_123" });
+await before.WaitForStepAsync(runId, "approve", StepStatus.Pending);
+
+await using var after = await before.DeployAsync<OrderFlowV2>(host => host
+    .WithHandler<ChargeHandler>("Charge")
+    .WithCustomConfiguration(o => o.UseManifestPinning(pin => pin.PinAll())));
+
+await after.SignalAsync(runId, "approved", new { by = "ann" });
+var result = await after.WaitForRunAsync(runId, TimeSpan.FromSeconds(30));
+
+Assert.Equal(StepStatus.Succeeded, result.Steps["charge"].Status);
+```
+
+`DeployAsync` stops the first host, as a deploy does. Nothing but the stores and a frozen clock is carried over (`WithSystemClock` on the new host moves that clock on), so register the handlers again: leaving one out is
+how you find out what a missing handler does. `StartRunAsync`, `WaitForStepAsync` and `SignalAsync` are useful without a deploy, too.
+
 ## Anti-pattern: real `pollIntervalSeconds` in tests
 
 Don't rely on production poll intervals (10s+) in tests — they make every test slow and flaky. Always pair pollable flows with `WithFastPolling()`. If you genuinely need to assert behaviour over real time, write a separate slow-test category and tag it accordingly.

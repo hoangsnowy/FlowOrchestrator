@@ -1,6 +1,9 @@
+using System.Text.Json.Serialization;
+
 namespace FlowOrchestrator.Core.Storage;
 
 /// <summary>Why a step of a pinned run cannot run in this deployment.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<RunBlockedReason>))]
 public enum RunBlockedReason : byte
 {
     /// <summary>No handler is registered for the type the step has in the run's version.</summary>

@@ -408,23 +408,24 @@ internal sealed partial class SqlFlowRunStore : IFlowManifestPinStore
         });
 
     /// <inheritdoc/>
-    public async Task<BlockedRunPage> GetBlockedRunsAsync(bool includeUnreported, int take, CancellationToken cancellationToken = default)
+    public async Task<BlockedRunPage> GetBlockedRunsAsync(bool includeUnreported, int take, Guid? runId = null, CancellationToken cancellationToken = default)
     {
+        var ofRun = runId is null ? string.Empty : "AND p.RunId = @RunId";
         await using var conn = new SqlConnection(_connectionString);
         await using var results = await conn.QueryMultipleAsync(Command(
-            """
+            $"""
             SELECT COUNT(*) FROM FlowStepParks AS p
             INNER JOIN FlowRuns AS r ON r.Id = p.RunId AND r.Status = 'Running'
-            WHERE @All = 1 OR p.ReportedAt IS NOT NULL;
+            WHERE (@All = 1 OR p.ReportedAt IS NOT NULL) {ofRun};
 
             SELECT TOP (@Take) p.RunId, p.FlowId, p.StepKey, p.Reason, p.Detail, p.FirstParkedAt,
                    CAST(CASE WHEN p.ReportedAt IS NULL THEN 0 ELSE 1 END AS BIT) AS IsReported
             FROM FlowStepParks AS p
             INNER JOIN FlowRuns AS r ON r.Id = p.RunId AND r.Status = 'Running'
-            WHERE @All = 1 OR p.ReportedAt IS NOT NULL
+            WHERE (@All = 1 OR p.ReportedAt IS NOT NULL) {ofRun}
             ORDER BY p.FirstParkedAt, p.RunId, p.StepKey;
             """,
-            new { All = includeUnreported, Take = take }, cancellationToken)).ConfigureAwait(false);
+            new { All = includeUnreported, Take = take, RunId = runId }, cancellationToken)).ConfigureAwait(false);
         var total = await results.ReadSingleAsync<int>().ConfigureAwait(false);
         return new BlockedRunPage { TotalCount = total, Items = (await results.ReadAsync<BlockedStep>().ConfigureAwait(false)).AsList() };
     }

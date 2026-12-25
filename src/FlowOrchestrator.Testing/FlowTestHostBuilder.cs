@@ -115,8 +115,26 @@ public sealed class FlowTestHostBuilder<TFlow> where TFlow : class, IFlowDefinit
     /// Constructs the in-process host, starts hosted services, and returns a <see cref="FlowTestHost{TFlow}"/>
     /// ready to receive triggers.
     /// </summary>
-    public async Task<FlowTestHost<TFlow>> BuildAsync()
+    public Task<FlowTestHost<TFlow>> BuildAsync() => BuildOverAsync(previous: null, clock: null);
+
+    /// <summary>Builds and starts the host, over the stores of the one it replaces if there is one.</summary>
+    /// <param name="previous">Services of the host that is replaced; its stores hold the runs in flight.</param>
+    /// <param name="clock">The frozen clock of that host. It goes on, set to the time of this builder's own clock if there is one.</param>
+    /// <returns>The running host.</returns>
+    internal async Task<FlowTestHost<TFlow>> BuildOverAsync(IServiceProvider? previous, FrozenTimeProvider? clock)
     {
+        if (previous is not null && _frozenTimeProvider is { } own)
+        {
+            if (clock is null)
+            {
+                throw new InvalidOperationException("The host that is replaced runs on the system clock, and so do its stores. Call WithSystemClock on the first host too.");
+            }
+
+            // The stores were built with the clock of the first host, so it is that one which has to show the new time.
+            clock.Advance(own.GetUtcNow() - clock.GetUtcNow());
+        }
+
+        _frozenTimeProvider = clock ?? _frozenTimeProvider;
         var hostBuilder = Host.CreateDefaultBuilder()
             .ConfigureLogging(logging =>
             {
@@ -141,6 +159,11 @@ public sealed class FlowTestHostBuilder<TFlow> where TFlow : class, IFlowDefinit
                         configure(opts);
                     }
                 });
+
+                if (previous is not null)
+                {
+                    TakeOverStores(services, previous);
+                }
 
                 foreach (var configure in _serviceConfigurations)
                 {
@@ -181,5 +204,24 @@ public sealed class FlowTestHostBuilder<TFlow> where TFlow : class, IFlowDefinit
         var host = hostBuilder.Build();
         await host.StartAsync().ConfigureAwait(false);
         return new FlowTestHost<TFlow>(host, _frozenTimeProvider);
+    }
+
+    /// <summary>The stores, which outlive a process in production. Resolved by their public interfaces, so any backend will do.</summary>
+    private static readonly Type[] Stores =
+    [
+        typeof(IFlowStore), typeof(IFlowRunStore), typeof(IFlowRunRuntimeStore), typeof(IFlowRunControlStore), typeof(IFlowManifestPinStore), typeof(IOutputsRepository),
+        typeof(IFlowSignalStore), typeof(IFlowServerStore), typeof(IFlowScheduleStateStore), typeof(IFlowRetentionStore)
+    ];
+
+    private static void TakeOverStores(IServiceCollection services, IServiceProvider previous)
+    {
+        foreach (var type in Stores)
+        {
+            services.RemoveAll(type);
+            foreach (var store in previous.GetServices(type).Where(static store => store is not null))
+            {
+                services.Add(ServiceDescriptor.Singleton(type, store!));
+            }
+        }
     }
 }

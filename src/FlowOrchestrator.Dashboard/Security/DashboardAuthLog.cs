@@ -37,4 +37,7 @@ internal static partial class DashboardAuthLog
 
     [LoggerMessage(EventId = 4109, Level = LogLevel.Warning, Message = "FlowDashboard:Authorization:UnregisteredFlowSignals is OperatorRule: a signal for a run whose flow this host does not register is delivered under the operator rule, so allowedRoles / authorizationPolicy on its WaitForSignal step are not enforced over HTTP. Register the same flows on the dashboard host and use Deny (the default) where you can.")]
     public static partial void UnregisteredFlowSignalsUseOperatorRule(ILogger logger);
+
+    [LoggerMessage(EventId = 4110, Level = LogLevel.Warning, Message = "Signal '{SignalName}' for run {RunId} was answered 503: the run is pinned, and its signal restrictions cannot be checked on this host ({Reason}). Deploy what is missing, or unpin the run.")]
+    public static partial void SignalRestrictionUnavailable(ILogger logger, string signalName, Guid runId, string reason);
 }

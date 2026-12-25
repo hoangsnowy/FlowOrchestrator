@@ -97,6 +97,7 @@ public static class FlowOrchestratorServiceCollectionExtensions
         services.AddSingleton(builder.ManifestPinning);
         services.AddSingleton<PinnedManifests>();
         services.AddTransient<IRunManifestResolver, RunManifestResolver>();
+        services.AddTransient<IFlowRunPinService, FlowRunPinService>();
 
         // The one flow registry, built once from every AddFlow<T>() registration on first resolve.
         services.TryAddSingleton(sp => new FlowRegistry(sp.GetServices<IFlowDefinition>()));
@@ -126,6 +127,8 @@ public static class FlowOrchestratorServiceCollectionExtensions
         services.AddHostedService<FlowStepLeaseHostedService>();
         // Sends the parked steps of pinned runs again. No-op on a store without IFlowManifestPinStore.
         services.AddHostedService<FlowParkedStepHostedService>();
+        // Tells an operator about hosts that do not honour pinned runs. No-op on a store without IFlowManifestPinStore.
+        services.AddHostedService<PinnedRunWatchHostedService>();
         // Server registry: this process's heartbeat row for the dashboard's Servers view. No-op without an
         // IFlowServerStore (a custom storage backend) or with Servers.Enabled = false.
         services.AddHostedService<FlowServerHeartbeatHostedService>();

@@ -110,7 +110,7 @@ internal static partial class EngineLog
     [LoggerMessage(EventId = 3030, Level = LogLevel.Warning, Message = "Took over the expired execution lease of step {StepKey} (fence {Fence}); the worker that held it stopped renewing it, so the step runs again here.")]
     public static partial void StepLeaseTakenOver(ILogger logger, string stepKey, long fence);
 
-    [LoggerMessage(EventId = 3031, Level = LogLevel.Warning, Message = "Lost the execution lease of step {StepKey} (fence {Fence}) to another worker; this attempt's outcome is discarded, and the step's new owner records it.")]
+    [LoggerMessage(EventId = 3031, Level = LogLevel.Warning, Message = "Step {StepKey} does not belong to this attempt any more (fence {Fence}): another worker has taken it over, or has finished it. This attempt's outcome is discarded.")]
     public static partial void StepLeaseLost(ILogger logger, string stepKey, long fence);
 
     [LoggerMessage(EventId = 3032, Level = LogLevel.Warning, Message = "Could not pin the execution lease of loop step {StepKey} parked on its barrier; if this process stops before the loop settles, the loop step can be run again by another worker.")]

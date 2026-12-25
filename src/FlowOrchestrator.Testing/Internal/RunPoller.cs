@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Storage;
 
 namespace FlowOrchestrator.Testing.Internal;
@@ -10,6 +11,27 @@ namespace FlowOrchestrator.Testing.Internal;
 internal static class RunPoller
 {
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(25);
+
+    public static async Task WaitForStepAsync(IFlowRunStore runStore, Guid runId, string stepKey, StepStatus status, TimeSpan timeout)
+    {
+        var sw = Stopwatch.StartNew();
+        while (true)
+        {
+            var run = await runStore.GetRunDetailAsync(runId).ConfigureAwait(false);
+            if (run?.Steps?.Any(step => step.StepKey == stepKey && step.Status == status.ToString()) == true)
+            {
+                return;
+            }
+
+            if (sw.Elapsed >= timeout)
+            {
+                var steps = string.Join(", ", run?.Steps?.Select(step => $"{step.StepKey}={step.Status}") ?? []);
+                throw new TimeoutException($"Step '{stepKey}' of run {runId} was not {status} within {timeout}. The run is {run?.Status ?? "not there"}; its steps: {(steps.Length > 0 ? steps : "none")}.");
+            }
+
+            await Task.Delay(PollInterval).ConfigureAwait(false);
+        }
+    }
 
     public static async Task<FlowTestRunResult> WaitForTerminalAsync(
         IFlowRunStore runStore,

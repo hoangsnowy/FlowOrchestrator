@@ -79,7 +79,8 @@ builder.Services.AddFlowOrchestrator(options =>
 > Steps queued on the in-memory runtime live in the process (its channel and timers), so they stop with it;
 > the run state does not. On the next start, recovery re-enqueues every step that was dispatched but had not
 > started — including a `Pending` poll or a parked `WaitForSignal` whose delayed re-attempt was lost — and
-> the execution claim still runs each step once. Run **one** replica with this combination: a second replica
+> the execution claim still runs each step once. A step that could not be handled because the database did not answer is tried
+> again for about three minutes; after an outage of more than a minute, a `Pending` poll can then be checked twice as often until it ends. Run **one** replica with this combination: a second replica
 > starting while the first is alive re-enqueues the first one's queued steps too. The claim keeps that safe
 > for ordinary steps, but a `Pending` poll then ends up polled by both replicas.
 
