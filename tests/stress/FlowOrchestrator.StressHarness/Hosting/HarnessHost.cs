@@ -205,6 +205,11 @@ internal sealed class HarnessHost : IAsyncDisposable
                 fo.Signals.IndefiniteParkInterval = park;
             }
 
+            if (options.Pinned)
+            {
+                fo.UseManifestPinning(pin => pin.PinAll());
+            }
+
             fo.RunControl.IdempotencyHeaderName = "Idempotency-Key";
             fo.Retention.Enabled = false;
             foreach (var flow in profile.Flows)

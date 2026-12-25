@@ -203,11 +203,17 @@ internal static class WorkerFlows
     public const int LoopBodyItems = 100;
 
     /// <summary>Deploy-mid-run variants, in report order.</summary>
-    public static readonly string[] DeployVariants = ["append", "insert-middle", "rename", "remove", "new-runafter", "new-entry", "loop-remove", "loop-rename", "loop-replace", "wait-remove", "loop-body-entry", "loop-body-append"];
+    public static readonly string[] DeployVariants = ["append", "insert-middle", "rename", "remove", "new-runafter", "new-entry", "loop-remove", "loop-rename", "loop-replace", "wait-remove", "loop-body-entry", "loop-body-append", "handler-removed"];
+
+    /// <summary>Step type of <c>s3</c> in v1 of <c>handler-removed</c>; it does the same work as <see cref="WorkStepHandler"/>.</summary>
+    public const string RetiredTypeName = "Retired";
+
+    /// <summary>The deploy that has no handler for <see cref="RetiredTypeName"/>. The one after it has the same manifests and the handler again.</summary>
+    public const int VersionWithoutRetiredHandler = 2;
 
     /// <summary>Flows for a <c>--worker-flows</c> value at manifest generation <paramref name="version"/>.</summary>
     /// <param name="set"><c>crash</c>, <c>mixed</c>, <c>cron</c>, <c>outage</c>, <c>longwait</c> or <c>deploy</c>.</param>
-    /// <param name="version">1 = original manifest, 2 = the "deployed" change.</param>
+    /// <param name="version">1 = original manifest, 2 and later = the "deployed" change.</param>
     /// <returns>The flows.</returns>
     public static IReadOnlyList<StressFlow> For(string set, int version = 1) => set switch
     {
@@ -301,6 +307,10 @@ internal static class WorkerFlows
                 steps["s4"] = Step(WorkStepHandler.TypeName, ["each2"]);
             }
             else { steps["each"] = Step(WorkStepHandler.TypeName, ["s1"]); steps["s4"] = Step(WorkStepHandler.TypeName, ["s1"]); }
+        }
+        else if (variant == "handler-removed")
+        {
+            steps["s3"] = Step(version >= 2 ? WorkStepHandler.TypeName : RetiredTypeName, ["wait"]);
         }
         else if (version >= 2)
         {

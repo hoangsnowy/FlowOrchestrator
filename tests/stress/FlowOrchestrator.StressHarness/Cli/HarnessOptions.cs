@@ -128,6 +128,9 @@ internal sealed class HarnessOptions
     /// <summary>deploy-mid-run: start every new replica before the old ones stop (Kubernetes' default), instead of one by one.</summary>
     public bool Surge { get; private set; }
 
+    /// <summary>deploy-mid-run: the flows are pinned (<c>UseManifestPinning</c>), so every run finishes on the steps it started with.</summary>
+    public bool Pinned { get; private set; }
+
     /// <summary>crash-recovery: replica kills.</summary>
     public int Kills { get; private set; } = 6;
 
@@ -176,7 +179,7 @@ internal sealed class HarnessOptions
           crash-recovery:    --replicas 3 --scenario-runs 300 --kills 6 --hangfire-invisibility 60s   (sqlserver + hangfire)
           multi-replica-correctness: --replicas 3 --scenario-runs 1000              (sqlserver|postgresql + hangfire|servicebus)
           long-wait:         --scenario-runs 20 (per group) --park-interval 20s             (any database backend, any runtime)
-          deploy-mid-run:    --scenario-runs 10 (per variant) [--surge]                     (any database backend, any runtime)
+          deploy-mid-run:    --scenario-runs 10 (per variant) [--surge] [--pinned]          (any database backend, any runtime)
           cron-schedules:    --replicas 3                                                    (hangfire|servicebus)
           store-outage:      --replicas 3 --scenario-runs 240                                (any database backend + hangfire|servicebus)
           service bus:       --runtime servicebus --servicebus "<connection string>"; --role sb-config --out <Config.json>
@@ -242,6 +245,7 @@ internal sealed class HarnessOptions
                 case "--hangfire-invisibility": o.HangfireInvisibility = ParseDuration(flag, Next()); break;
                 case "--scenario-runs": o.ScenarioRuns = PositiveInt(flag, Next()); break;
                 case "--surge": o.Surge = true; break;
+                case "--pinned": o.Pinned = true; break;
                 case "--kills": o.Kills = NonNegativeInt(flag, Next()); break;
                 case "--role": o.Role = Next(); break;
                 case "--park-interval": o.ParkInterval = ParseDuration(flag, Next()); break;
