@@ -386,23 +386,71 @@ internal sealed partial class FlowOrchestratorEngine
         return current.View;
     }
 
-    /// <summary>Creates the run. A failure is only logged: the steps run all the same.</summary>
+    /// <summary>Creates the run. A failure here fails the trigger: the steps would run without a run that can be seen, recovered, signalled or cancelled.</summary>
+    /// <remarks>
+    /// A write that reports a failure may have gone through, and a runtime can deliver a trigger again whose run was created the first time. So the run is looked for before
+    /// the write is made once more, and after that. No more reads than before when the write succeeds.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">The id belongs to a run of another flow.</exception>
     private async Task StartUnpinnedRunAsync(ITriggerContext triggerContext, string? triggerDataJson)
     {
         try
         {
-            await _runStore.StartRunAsync(
-                triggerContext.Flow.Id,
-                triggerContext.Flow.DisplayName(),
-                triggerContext.RunId,
-                triggerContext.Trigger.Key,
-                triggerDataJson,
-                triggerContext.JobId,
-                triggerContext.SourceRunId).ConfigureAwait(false);
+            await StartAsync().ConfigureAwait(false);
+            return;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception first)
         {
-            EngineLog.RunStartTrackingFailed(_logger, ex);
+            // Any failure, cancellation included: no token was passed.
+            EngineLog.RunStartTrackingFailed(_logger, first);
+        }
+
+        if (await IsThereAsync().ConfigureAwait(false))
+        {
+            return;
+        }
+
+        try
+        {
+            await StartAsync().ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Rethrown unless the run is there.
+            if (!await IsThereAsync().ConfigureAwait(false))
+            {
+                throw;
+            }
+        }
+
+        Task StartAsync() => _runStore.StartRunAsync(
+            triggerContext.Flow.Id,
+            triggerContext.Flow.DisplayName(),
+            triggerContext.RunId,
+            triggerContext.Trigger.Key,
+            triggerDataJson,
+            triggerContext.JobId,
+            triggerContext.SourceRunId);
+
+        async Task<bool> IsThereAsync()
+        {
+            FlowRunRecord? run;
+            try
+            {
+                run = await _runStore.GetRunAsync(triggerContext.RunId).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                EngineLog.RunStartTrackingFailed(_logger, ex);
+                return false;
+            }
+
+            if (run is not null && run.FlowId != triggerContext.Flow.Id)
+            {
+                throw new InvalidOperationException($"Run {run.Id} exists already, and belongs to another flow. Nothing was started.");
+            }
+
+            return run is not null;
         }
     }
 

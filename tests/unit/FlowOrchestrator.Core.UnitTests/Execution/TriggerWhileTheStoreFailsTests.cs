@@ -1,0 +1,120 @@
+using FlowOrchestrator.Core.Abstractions;
+using FlowOrchestrator.Core.Storage;
+using static FlowOrchestrator.Core.Tests.Execution.ManifestDeployHarness;
+
+namespace FlowOrchestrator.Core.Tests.Execution;
+
+/// <summary>
+/// Starting a run of a flow that is not pinned while the store fails: the run is recorded, or the caller hears that it was not started and can send the request again.
+/// Before 2.3 the steps ran without a run, which nobody could see, recover, signal or cancel.
+/// </summary>
+public sealed class TriggerWhileTheStoreFailsTests
+{
+    private const string Key = "order-7";
+
+    private static readonly Guid FlowId = new("5f0e0000-0000-4000-8099-0000000000e1");
+
+    private static async Task<InterleavingSim> StartAsync()
+    {
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false);
+        await sim.StartReplicaAsync(0, Flow(FlowId, "1", new StepCollection { ["a"] = Work() }), recover: false);
+        return sim;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARunThatCannotBeRecordedOnce_IsStartedAllTheSame(bool afterEffect)
+    {
+        // Arrange
+        var sim = await StartAsync();
+        var writes = 0;
+        sim.ShouldFail = (call, after) => call == nameof(IFlowRunStore.StartRunAsync) && after == afterEffect && writes++ == 0;
+        var runId = Guid.NewGuid();
+
+        // Act
+        var result = await sim.TriggerDirectlyAsync(0, runId, Key);
+        sim.Drain(workers: 1);
+
+        // Assert - when only the answer was lost, the run is not written a second time.
+        Assert.Equal((runId, false), (result.RunId, result.Duplicate));
+        Assert.Equal("Succeeded", sim.RunStatus(runId));
+        Assert.Single(sim.Executions);
+    }
+
+    [Fact]
+    public async Task ARunThatCannotBeRecorded_FailsTheTrigger_NoStepRuns_AndTheSameRequestCanBeSentAgain()
+    {
+        // Arrange
+        var sim = await StartAsync();
+        sim.ShouldFail = static (call, after) => call == nameof(IFlowRunStore.StartRunAsync) && !after;
+        var runId = Guid.NewGuid();
+
+        // Act
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, runId, Key));
+        sim.ShouldFail = null;
+        sim.Drain(workers: 1);
+        var executedBefore = sim.Executions.Count;
+        var again = await sim.TriggerDirectlyAsync(0, Guid.NewGuid(), Key);
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.Equal(0, executedBefore);
+        Assert.Null(await sim.Store.GetRunAsync(runId));
+        Assert.False(again.Duplicate);
+        Assert.Equal("Succeeded", sim.RunStatus(again.RunId!.Value));
+    }
+
+    [Fact]
+    public async Task ARunWhoseWriteWasReportedAsFailedTwice_ButIsThere_GoesOn()
+    {
+        // Arrange - the write goes through each time, and so its second one finds the run; only the answers are lost.
+        var sim = await StartAsync();
+        var reads = 0;
+        sim.ShouldFail = (call, after) => call == nameof(IFlowRunStore.StartRunAsync) ? after : call == nameof(IFlowRunStore.GetRunAsync) && !after && reads++ == 0;
+        var runId = Guid.NewGuid();
+
+        // Act
+        var result = await sim.TriggerDirectlyAsync(0, runId);
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.Equal(runId, result.RunId);
+        Assert.Equal("Succeeded", sim.RunStatus(runId));
+        Assert.Single(sim.Executions);
+    }
+
+    [Fact]
+    public async Task AStoreThatFailsAltogether_ReportsWhatTheWriteSaid()
+    {
+        // Arrange
+        var sim = await StartAsync();
+        sim.ShouldFail = static (call, _) => call is nameof(IFlowRunStore.StartRunAsync) or nameof(IFlowRunStore.GetRunAsync);
+
+        // Act
+        var failure = await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, Guid.NewGuid()));
+
+        // Assert
+        Assert.Contains(nameof(IFlowRunStore.StartRunAsync), failure.Message, StringComparison.Ordinal);
+        Assert.Empty(sim.Executions);
+    }
+
+    [Fact]
+    public async Task AnIdThatBelongsToARunOfAnotherFlow_FailsTheTrigger_AndThatRunIsLeftAlone()
+    {
+        // Arrange - a database refuses the id; the in-memory store does not, so the refusal is simulated.
+        var sim = await StartAsync();
+        var runId = Guid.NewGuid();
+        await sim.Store.StartRunAsync(Guid.NewGuid(), "Other", runId, "manual", null, null);
+        sim.ShouldFail = static (call, after) => call == nameof(IFlowRunStore.StartRunAsync) && !after;
+
+        // Act
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => sim.TriggerDirectlyAsync(0, runId));
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.Contains(runId.ToString(), failure.Message, StringComparison.Ordinal);
+        Assert.Equal(("Running", "Other"), ((await sim.Store.GetRunAsync(runId))!.Status, (await sim.Store.GetRunAsync(runId))!.FlowName));
+        Assert.Empty(sim.Executions);
+    }
+}

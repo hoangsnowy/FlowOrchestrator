@@ -137,7 +137,7 @@ public sealed class PinnedRunFuzzTests
 
         bad.AddRange(sim.Executions.Where(e => flows[0].Manifest.Steps.FindStep(e.Key) is null).Select(e => $"{e.Key} ran, which is not in the run's version"));
         bad.AddRange(sim.InputVersions.Where(i => i.Version is not 1L).Select(i => $"{i.Key} ran with the inputs of version {i.Version ?? "?"}"));
-        bad.AddRange(sim.Violations.Where(v => !v.Contains(nameof(TimeoutException), StringComparison.Ordinal) && !(stalls && v.Contains("executes twice", StringComparison.Ordinal))));
+        bad.AddRange(sim.Violations.Where(v => !v.Contains(nameof(SimulatedOutage), StringComparison.Ordinal) && !(stalls && v.Contains("executes twice", StringComparison.Ordinal))));
         return bad;
     }
 

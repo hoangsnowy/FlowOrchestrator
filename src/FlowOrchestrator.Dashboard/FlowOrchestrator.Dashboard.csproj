@@ -24,6 +24,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- One definition of what a storage outage is; the packages do not share internals. -->
+    <Compile Include="..\FlowOrchestrator.Core\Storage\StorageOutage.cs" Link="StorageOutage.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- Exposes internal seams (e.g. WebhookSecurityPipeline.ResolveClientIp) to the test suite. -->
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
       <_Parameter1>FlowOrchestrator.Dashboard.IntegrationTests</_Parameter1>

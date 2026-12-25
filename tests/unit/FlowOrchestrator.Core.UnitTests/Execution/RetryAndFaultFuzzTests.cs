@@ -100,7 +100,7 @@ public sealed class RetryAndFaultFuzzTests
         }
 
         // A retry that could not be sent throws to the operator; that is no violation.
-        bad.AddRange(sim.Violations.Where(v => !v.Contains(nameof(TimeoutException), StringComparison.Ordinal)));
+        bad.AddRange(sim.Violations.Where(v => !v.Contains(nameof(SimulatedOutage), StringComparison.Ordinal)));
         return bad;
     }
 

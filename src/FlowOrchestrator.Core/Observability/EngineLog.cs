@@ -16,7 +16,7 @@ namespace FlowOrchestrator.Core.Observability;
 /// </remarks>
 internal static partial class EngineLog
 {
-    [LoggerMessage(EventId = 1003, Level = LogLevel.Warning, Message = "Failed to track flow run start.")]
+    [LoggerMessage(EventId = 1003, Level = LogLevel.Warning, Message = "Failed to record the start of a flow run. The trigger fails unless the run turns out to be there, or a second try records it.")]
     public static partial void RunStartTrackingFailed(ILogger logger, Exception ex);
 
     [LoggerMessage(EventId = 2002, Level = LogLevel.Error, Message = "Step execution failed for {StepKey}")]
@@ -25,7 +25,7 @@ internal static partial class EngineLog
     [LoggerMessage(EventId = 2005, Level = LogLevel.Error, Message = "When-clause evaluation failed for step {StepKey}; treating as failure.")]
     public static partial void WhenEvaluationFailed(ILogger logger, Exception ex, string stepKey);
 
-    [LoggerMessage(EventId = 2006, Level = LogLevel.Warning, Message = "Failed to track step start.")]
+    [LoggerMessage(EventId = 2006, Level = LogLevel.Warning, Message = "The storage failed before the handler of a step ran. The step is sent again.")]
     public static partial void StepStartTrackingFailed(ILogger logger, Exception ex);
 
     [LoggerMessage(EventId = 2007, Level = LogLevel.Warning, Message = "Failed to track step completion.")]
@@ -107,7 +107,7 @@ internal static partial class EngineLog
     [LoggerMessage(EventId = 3028, Level = LogLevel.Warning, Message = "Step {StepKey} of run {RunId} is to run again on an operator's request, but could not be handed to the runtime; the unsent-dispatch sweep sends it.")]
     public static partial void RetrySentLater(ILogger logger, Exception ex, string stepKey, Guid runId);
 
-    [LoggerMessage(EventId = 3030, Level = LogLevel.Warning, Message = "Took over the expired execution lease of step {StepKey} (fence {Fence}); the worker that held it stopped renewing it, so the step runs again here.")]
+    [LoggerMessage(EventId = 3030, Level = LogLevel.Warning, Message = "Step {StepKey} runs again here (fence {Fence}): the attempt before this one did not end. Its worker died, stopped renewing the lease, or lost the storage before the handler ran.")]
     public static partial void StepLeaseTakenOver(ILogger logger, string stepKey, long fence);
 
     [LoggerMessage(EventId = 3031, Level = LogLevel.Warning, Message = "Step {StepKey} does not belong to this attempt any more (fence {Fence}): another worker has taken it over, or has finished it. This attempt's outcome is discarded.")]

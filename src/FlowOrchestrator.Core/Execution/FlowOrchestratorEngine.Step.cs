@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Execution.Internal;
 using FlowOrchestrator.Core.Notifications;
@@ -244,9 +245,11 @@ internal sealed partial class FlowOrchestratorEngine
             var stepExecutionStart = Stopwatch.GetTimestamp();
             IStepResult result;
             Exception? handlerException = null;
+            var hasRun = false;
             try
             {
                 result = await _stepExecutor.ExecuteAsync(ctx, flow, step).ConfigureAwait(false);
+                hasRun = true;
 
                 // A renewal already found the lease taken over: the step's new owner writes its output. The
                 // fenced completion below rejects this attempt in any case; skipping the output write keeps
@@ -261,7 +264,22 @@ internal sealed partial class FlowOrchestratorEngine
                 var output = result.Status == StepStatus.Running
                     ? await KeepMixedLoopVersionAsync(ctx.RunId, step.Key, result).ConfigureAwait(false)
                     : result;
-                await _outputsRepository.SaveStepOutputAsync(ctx, flow, step, output).ConfigureAwait(false);
+                await SaveOutputAsync(ctx, flow, step, output).ConfigureAwait(false);
+            }
+            catch (StepNotRunException ex)
+            {
+                // As when the start could not be recorded, a moment ago: the runtime delivers the message again, or else the sweep of unsent dispatches sends the step.
+                EngineLog.StepStartTrackingFailed(_logger, ex.Cause);
+                await ReleaseAfterFailedStartAsync(ctx.RunId, step.Key, lease, isToBeSentAgain: true, isParked: false).ConfigureAwait(false);
+                ExceptionDispatchInfo.Throw(ex.Cause);
+                throw;
+            }
+            catch (Exception ex) when (hasRun && lease is not null && StorageOutage.IsTransient(ex))
+            {
+                // The handler has done its work, and only the storage failed: that is no reason to fail the step and skip what follows. As when the completion below cannot be
+                // recorded, the step runs again once its lease has expired. Without leases nobody would run it, and it is recorded as failed.
+                EngineLog.StepCompletionTrackingFailed(_logger, ex);
+                return null;
             }
             // Handler boundary: any exception (including OperationCanceledException) is captured
             // and converted to a Failed StepResult. Step execution must never propagate exceptions
@@ -1046,6 +1064,20 @@ internal sealed partial class FlowOrchestratorEngine
     /// </summary>
     private bool IsSweptUpAfter(StepLease? lease)
         => lease is { Fence: > 1 } && _runControlOptions.UnsentDispatchTimeout > TimeSpan.Zero;
+
+    /// <summary>Stores what the handler returned, a second time when the storage fails for the moment: a pooled connection may just have been broken, and the handler would have to run again.</summary>
+    private async ValueTask SaveOutputAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, IStepResult output)
+    {
+        try
+        {
+            await _outputsRepository.SaveStepOutputAsync(ctx, flow, step, output).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (StorageOutage.IsTransient(ex))
+        {
+            EngineLog.StepCompletionTrackingFailed(_logger, ex);
+            await _outputsRepository.SaveStepOutputAsync(ctx, flow, step, output).ConfigureAwait(false);
+        }
+    }
 
     /// <summary>
     /// Best-effort release of the execution claim and the dispatch-ledger row of a step whose start

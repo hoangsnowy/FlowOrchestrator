@@ -28,7 +28,7 @@ public sealed class PinnedRunTriggerTests
         var runId = Guid.NewGuid();
 
         // Act
-        await Assert.ThrowsAsync<TimeoutException>(() => sim.TriggerDirectlyAsync(0, runId, Key));
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, runId, Key));
         var runExists = (await sim.Store.GetRunPinAsync(runId)).RunExists;
         sim.ShouldFail = null;
         var second = await sim.TriggerDirectlyAsync(0, Guid.NewGuid(), Key);
@@ -73,7 +73,7 @@ public sealed class PinnedRunTriggerTests
         var runId = Guid.NewGuid();
 
         // Act
-        await Assert.ThrowsAsync<TimeoutException>(() => sim.TriggerDirectlyAsync(0, runId, Key));
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, runId, Key));
         sim.ShouldFail = null;
         var left = await sim.Store.GetRunAsync(runId);
         var second = await sim.TriggerDirectlyAsync(0, Guid.NewGuid(), Key);

@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using FlowOrchestrator.Core.Abstractions;
+using FlowOrchestrator.Core.Configuration;
 using FlowOrchestrator.Core.Execution.Internal;
 using FlowOrchestrator.Core.Expressions;
 using FlowOrchestrator.Core.Storage;
@@ -67,6 +68,7 @@ internal sealed class DefaultStepExecutor : IStepExecutor, IStepHandlerLookup
     /// then invokes the handler registered for <paramref name="step"/>'s type.
     /// Returns <see cref="StepStatus.Skipped"/> if the step metadata or its handler cannot be found.
     /// </summary>
+    /// <exception cref="StepNotRunException">The storage failed for the moment, and the step has done nothing yet.</exception>
     /// <param name="context">The execution context for the current run.</param>
     /// <param name="flow">The flow definition that owns this step.</param>
     /// <param name="step">The step instance with pre-resolved inputs.</param>
@@ -83,6 +85,40 @@ internal sealed class DefaultStepExecutor : IStepExecutor, IStepHandlerLookup
             };
         }
 
+        try
+        {
+            await ResolveInputsAsync(context, flow, step, metadata).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (StorageOutage.IsTransient(ex))
+        {
+            throw new StepNotRunException(ex);
+        }
+
+        _handlersByType.TryGetValue(metadata.Type, out var handler);
+        if (handler is null)
+        {
+            return new StepResult
+            {
+                Key = step.Key,
+                Status = StepStatus.Skipped,
+                FailedReason = $"No handler registered for type '{metadata.Type}'."
+            };
+        }
+
+        try
+        {
+            return await handler.ExecuteAsync(_serviceProvider, context, flow, step).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (handler is StepHandlerMetadata<WaitForSignalHandler> && StorageOutage.IsTransient(ex))
+        {
+            // Only reads its waiter, or registers it, which it does not do twice. A handler of the user may have done anything before its own database failed.
+            throw new StepNotRunException(ex);
+        }
+    }
+
+    /// <summary>Evaluates the input expressions, adds what the step gets from the loop around it, and stores the result.</summary>
+    private async ValueTask ResolveInputsAsync(IExecutionContext context, IFlowDefinition flow, IStepInstance step, StepMetadata metadata)
+    {
         // Resolve @triggerBody(), @triggerHeaders() and @steps('key').output|status|error in ONE
         // walk. Each leaf is classified once from the manifest's own text; a substituted value is
         // data and is never scanned again — neither a trigger value that reads like @steps(), nor a
@@ -120,18 +156,5 @@ internal sealed class DefaultStepExecutor : IStepExecutor, IStepHandlerLookup
         }
 
         await _outputsRepository.SaveStepInputAsync(context, flow, step).ConfigureAwait(false);
-
-        _handlersByType.TryGetValue(metadata.Type, out var handler);
-        if (handler is null)
-        {
-            return new StepResult
-            {
-                Key = step.Key,
-                Status = StepStatus.Skipped,
-                FailedReason = $"No handler registered for type '{metadata.Type}'."
-            };
-        }
-
-        return await handler.ExecuteAsync(_serviceProvider, context, flow, step).ConfigureAwait(false);
     }
 }

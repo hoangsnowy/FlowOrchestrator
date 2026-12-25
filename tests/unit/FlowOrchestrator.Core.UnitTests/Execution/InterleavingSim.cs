@@ -140,6 +140,9 @@ internal sealed class InterleavingSim
     /// </summary>
     public Func<string, bool, bool>? ShouldFail { get; set; }
 
+    /// <summary>What a call that <see cref="ShouldFail"/> picks ends with; an outage unless a test says otherwise.</summary>
+    public Func<string, Exception> FailureOf { get; set; } = static call => new SimulatedOutage(call);
+
     /// <summary>Called by every handler with its step, before it answers.</summary>
     public Action<IStepInstance>? OnExecute { get; set; }
 
@@ -298,7 +301,7 @@ internal sealed class InterleavingSim
                         return;
                     }
                 }
-                catch (TimeoutException)
+                catch (SimulatedOutage)
                 {
                     // Sent again.
                 }
@@ -483,7 +486,7 @@ internal sealed class InterleavingSim
 
         if (ShouldFail?.Invoke(call, afterEffect) == true)
         {
-            throw new TimeoutException($"{call} timed out.");
+            throw FailureOf(call);
         }
 
         if (_faultRate <= 0 || _faultsEnd || Worker.Value is not { } worker || _random.NextDouble() >= _faultRate / 2)
@@ -494,7 +497,7 @@ internal sealed class InterleavingSim
         var key = worker[(worker.IndexOf(':') + 1)..worker.IndexOf('#')];
         Faults[key] = Faults.GetValueOrDefault(key) + 1;
         Trace?.Add($"{worker} FAULT {(afterEffect ? "after" : "before")} {call}");
-        throw new TimeoutException($"{call} timed out.");
+        throw new SimulatedOutage(call);
     }
 
     /// <summary>The run's status.</summary>
@@ -547,7 +550,7 @@ internal sealed class InterleavingSim
         {
             await engine.RunStepAsync(new CoreExecutionContext { RunId = step.RunId, PrincipalId = step.PrincipalId, JobId = messageId }, flow, step);
         }
-        catch (TimeoutException) when (_faultRate > 0)
+        catch (SimulatedOutage) when (_faultRate > 0)
         {
             _queue.Add((message, messageId));
         }
@@ -623,7 +626,15 @@ internal sealed class InterleavingSim
         {
             owner.Executions.Add((replica, step.Key));
             var typed = new TypedSignalStep(step, new WaitForSignalInput { SignalName = "go", TimeoutSeconds = owner.SignalTimeoutSeconds });
-            return (IStepResult)(await new WaitForSignalHandler(owner.SignalStore, owner.SignalClock).ExecuteAsync(ctx, flow, typed))!;
+            try
+            {
+                return (IStepResult)(await new WaitForSignalHandler(owner.SignalStore, owner.SignalClock).ExecuteAsync(ctx, flow, typed))!;
+            }
+            catch (SimulatedOutage ex)
+            {
+                // As DefaultStepExecutor does for the registered handler.
+                throw new StepNotRunException(ex);
+            }
         }
     }
 
