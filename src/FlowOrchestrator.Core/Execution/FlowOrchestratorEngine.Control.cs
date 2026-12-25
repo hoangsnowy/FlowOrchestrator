@@ -152,13 +152,14 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="flow">The flow of the step.</param>
     /// <param name="step">The step, with the marks of its message.</param>
     /// <param name="delay">When to deliver it.</param>
+    /// <param name="runsTheStep">Whether the message is to run the step when it is delivered. One that only goes on from it does not stand for its dispatch.</param>
     /// <remarks>
     /// This host does not know which dispatch the row is about. When it is held up, another one can have run the step from this very message, it can have failed and
     /// been retried, and the row is that of a retry which the queue may have refused. So it looks at the step first, and notes that the step was sent only while that
     /// has not begun or waits: whoever recorded the row may have died before it could, and the unsent-dispatch sweep would send the step once more. One keyed read
     /// and one keyed write per message that goes back.
     /// </remarks>
-    private async Task PutBackAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, TimeSpan delay)
+    private async Task PutBackAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, TimeSpan delay, bool runsTheStep = true)
     {
         string? jobId;
         try
@@ -179,6 +180,11 @@ internal sealed partial class FlowOrchestratorEngine
             }
 
             throw;
+        }
+
+        if (!runsTheStep)
+        {
+            return;
         }
 
         try

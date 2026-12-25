@@ -226,7 +226,8 @@ internal sealed partial class InMemoryFlowRunStore : IFlowManifestPinStore
                 parks.TryRemove(stepKey, out _);
                 if (isRunOver && !hasRow && _stepKeysByRun.TryGetValue(runId, out var rows) && !rows.IsEmpty)
                 {
-                    _ = ReleaseDispatchAsync(runId, stepKey);
+                    // Not by ReleaseDispatchAsync: it takes the run gate, which comes before the two locks held here, and is another one when the run has been removed.
+                    RemoveDispatch(runId, stepKey);
                 }
 
                 continue;

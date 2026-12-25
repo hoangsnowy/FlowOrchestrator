@@ -16,13 +16,15 @@ public sealed class RetryRunByAPollMessageTests
     private static readonly Guid FlowId = new("5f0e0000-0000-4000-8099-0000000000af");
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task TheMessageOfACheck_ThatRunsARetriedStep_FinishesWhatTheAttemptBeforeLeft(bool waitsAgain)
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public async Task TheMessageOfACheck_ThatRunsARetriedStep_FinishesWhatTheAttemptBeforeLeft(bool waitsAgain, bool hasLeases)
     {
         // Arrange - b waits once and fails. c is skipped by its clause, whatever b does, so the retry leaves it alone; e runs after the skip, and is not sent.
         // In a loop, because nobody looks at the whole graph again before the loop has ended.
-        var sim = new InterleavingSim(seed: 1, yieldInStores: false, faultRate: 1e-9);
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false, faultRate: hasLeases ? 1e-9 : 0);
         var c = Work("b");
         c.RunAfter["b"] = new RunAfterCondition { Statuses = [StepStatus.Succeeded, StepStatus.Failed], When = "1 == 2" };
         var e = Work("c");
@@ -45,6 +47,12 @@ public sealed class RetryRunByAPollMessageTests
         sim.OnCall = name => isSkipped |= name == nameof(IFlowRunRuntimeStore.TryRecordSkippedStepAsync);
         sim.ShouldFail = (call, after) => isSkipped && !after && call == nameof(IFlowRunStore.TryRecordDispatchAsync);
         sim.RunAlone(0, B);
+        if (!hasLeases)
+        {
+            // Without a fault rate, the simulation does not deliver a failed message again by itself.
+            sim.Redeliver(runId, B, sameMessage: true);
+        }
+
         sim.ShouldFail = static (call, _) => call == "Enqueue";
         sim.Retry(0, runId, B);
         sim.ShouldFail = null;

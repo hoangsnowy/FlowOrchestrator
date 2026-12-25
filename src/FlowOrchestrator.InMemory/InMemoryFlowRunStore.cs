@@ -1003,14 +1003,19 @@ internal sealed partial class InMemoryFlowRunStore :
     {
         lock (RunGate(runId))
         {
-            if (_stepDispatches.TryRemove((runId, stepKey), out _)
-                && _dispatchesByRun.TryGetValue(runId, out var set))
-            {
-                set.TryRemove(stepKey, out _);
-            }
+            RemoveDispatch(runId, stepKey);
         }
 
         return Task.CompletedTask;
+    }
+
+    /// <summary>Removes a ledger entry and its key in the per-run index. The caller holds the run gate.</summary>
+    private void RemoveDispatch(Guid runId, string stepKey)
+    {
+        if (_stepDispatches.TryRemove((runId, stepKey), out _) && _dispatchesByRun.TryGetValue(runId, out var set))
+        {
+            set.TryRemove(stepKey, out _);
+        }
     }
 
     public Task<IReadOnlySet<string>> GetDispatchedStepKeysAsync(Guid runId)

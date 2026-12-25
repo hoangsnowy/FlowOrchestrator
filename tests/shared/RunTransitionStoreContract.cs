@@ -434,6 +434,30 @@ public abstract class RunTransitionStoreContract
         Assert.All(gaps, count => Assert.Equal(0, count));
     }
 
+    [Fact]
+    public async Task ARenewal_WhereThereIsNoRecordYet_AndAFirstDispatchAtOnce_LeaveTheRecordOfTheRenewal()
+    {
+        // Arrange
+        var stores = CreateStores();
+        var runId = await StartWithFailedStepAsync(stores);
+        for (var i = 0; i < Repetitions; i++)
+        {
+            var key = $"s{i}";
+            var token = Guid.NewGuid();
+
+            // Act - either order is right, and neither may fail
+            var others = Enumerable.Range(0, 3).Select(_ => Task.Run(() => stores.Run.TryRecordDispatchAsync(runId, key, Guid.NewGuid(), default))).ToList();
+            var renewal = Task.Run(() => stores.Run.RenewDispatchAsync(runId, key, token, default));
+            var first = await Task.WhenAll(others);
+
+            // Assert
+            Assert.True(await renewal);
+            Assert.True(first.Count(won => won) <= 1);
+            await stores.Run.ReleaseDispatchAsync(runId, key, token, default);
+            Assert.False(await stores.Run.IsStepDispatchedAsync(runId, key));
+        }
+    }
+
     /// <summary>The run's row that the sweep finds, and leases.</summary>
     private static async Task<UnsentDispatch?> UnsentAsync(FrontierStores stores, Guid runId)
         => (await stores.Run.LeaseUnsentDispatchesAsync(TimeSpan.Zero, 10_000, TestContext.Current.CancellationToken)).SingleOrDefault(row => row.RunId == runId);

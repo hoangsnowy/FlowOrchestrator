@@ -245,6 +245,75 @@ public sealed class ParkedStepTests
         Assert.DoesNotContain("__park", Assert.Single(sim.MessagesFor("each.0.a")).Inputs.Keys);
     }
 
+    [Fact]
+    public async Task ALateMessage_ThatIsPutBack_IsNotTakenForTheNextCheckOfItsStep()
+    {
+        // Arrange - the retry of a was parked, and two messages were sent for the park. The first runs a, which waits; the queue refuses its next check, and the runtime
+        // gives the message up. The version is gone when the second one comes.
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false, faultRate: 1e-9) { Pinning = new ManifestPinningOptions { Enabled = true }.PinAll() };
+        sim.Outcome = static (_, attempt) => attempt switch { 1 => StepStatus.Failed, 2 => StepStatus.Pending, _ => StepStatus.Succeeded };
+        sim.MissingTypes[0] = ["Extra"];
+        var flow = Flow(FlowId, "1", new StepCollection { ["a"] = Extra() });
+        await sim.StartReplicaAsync(0, flow, recover: false);
+        await sim.StartReplicaAsync(1, flow, recover: false);
+        var runId = sim.Trigger(1);
+        sim.RunAlone(1, "a");
+        sim.Retry(1, runId, "a");
+        sim.RunAlone(0, "a");
+        Sweep(sim, flow);
+        Sweep(sim, flow);
+        sim.ShouldFail = static (call, after) => call == "Enqueue" && !after;
+        sim.RunIndexAlone(1, 0);
+        sim.ShouldFail = null;
+        RetryAndFaultFuzzTests.Field<List<(IStepInstance Step, string MessageId)>>(sim, "_queue").RemoveAt(1);
+        var before = (sim.Statuses(runId)["a"], Assert.Single(sim.MessagesFor("a")).Inputs.ContainsKey("__park"));
+        var stored = await RemoveVersionAsync(sim, runId);
+
+        // Act
+        sim.RunAlone(1, "a");
+        var isKept = sim.QueuedKeys.Count == 1;
+        ReplaceVersion(sim.Store, stored, stored);
+        sim.StopReplica(0);
+        sim.RecoverWithoutRestart(1, workers: 1);
+
+        // Assert - it goes on from the step, but does not run it; the sweep has to
+        Assert.Equal((StepStatus.Pending, true), before);
+        Assert.True(isKept);
+        Assert.Equal("Succeeded", sim.RunStatus(runId));
+    }
+
+    [Fact]
+    public async Task ALateMessage_ThatWasKept_StartsNoSecondChainOfPolls_WhenItsStepIsRetriedMeanwhile()
+    {
+        // Arrange - the first message has run a, which failed; the second has waited for the version. b keeps the run open.
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false, faultRate: 1e-9) { Pinning = new ManifestPinningOptions { Enabled = true }.PinAll() };
+        sim.Outcome = static (key, attempt) => key == "a" && attempt == 1 ? StepStatus.Failed : StepStatus.Pending;
+        sim.MissingTypes[0] = ["Extra"];
+        var flow = Flow(FlowId, "1", new StepCollection { ["a"] = Extra(), ["b"] = Work() });
+        await sim.StartReplicaAsync(0, flow, recover: false);
+        await sim.StartReplicaAsync(1, flow, recover: false);
+        var runId = sim.Trigger(0);
+        sim.RunAlone(0, "a");
+        sim.RunAlone(0, "b");
+        Sweep(sim, flow);
+        Sweep(sim, flow);
+        sim.RunAlone(1, "a");
+        var before = sim.Statuses(runId)["a"];
+        var stored = await RemoveVersionAsync(sim, runId);
+        sim.RunAlone(1, "a");
+        var kept = sim.MessagesFor("a").Count;
+        ReplaceVersion(sim.Store, stored, stored);
+
+        // Act - it comes before the message of the retry
+        sim.Retry(1, runId, "a");
+        sim.RunAlone(1, "a");
+        sim.RunAlone(1, "a");
+
+        // Assert
+        Assert.Equal((StepStatus.Failed, 1), (before, kept));
+        Assert.Single(sim.WaitingSteps, "a");
+    }
+
     /// <summary>A run with a loop of one iteration whose step a was parked, and two messages of the sweep on their way to host 1, which can run it.</summary>
     private static async Task<(InterleavingSim Sim, Guid RunId)> StartWithTwoMessagesOfAParkAsync(StepCollection steps)
     {

@@ -299,7 +299,7 @@ internal sealed partial class FlowOrchestratorEngine
             message.Step.Inputs[ReservedInputs.Park] = id.ToString();
         }
 
-        await PutBackAsync(ctx, _flows.Find(message.Flow.Id) ?? message.Flow, message.Step, delay).ConfigureAwait(false);
+        await PutBackAsync(ctx, _flows.Find(message.Flow.Id) ?? message.Flow, message.Step, delay, runsTheStep: endedPark is null).ConfigureAwait(false);
     }
 
     /// <summary>The inputs of a message with the marks that were taken out of it.</summary>
