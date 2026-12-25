@@ -382,6 +382,9 @@ The nudge is dispatched with `CancellationToken.None`, never the caller's token.
 
 No configuration is required, and `SchedulePollingInterval` no longer gates signal resume. If you lowered it purely to speed up `WaitForSignal`, you can put it back — note that it is a global setting affecting every delayed job in your app (step retries, `ForEach` delays, every polling step) and costs one scheduled-set query per server per tick.
 
+The name `WaitForSignal` belongs to the built-in handler. The engine takes every waiting step of that type for one with a waiter in the signal store, and looks again after 10 seconds when there is none. Register a handler of
+your own under another name.
+
 ### When the nudge fails
 
 A stored signal wakes its step, whatever happens to the nudge. In the transaction that stores the signal, the store also marks the step's dispatch record as *not sent yet*. The nudge notes there that it
