@@ -144,6 +144,162 @@ public sealed partial class RepeatedAttemptInsideALoopTests
     }
 
     /// <summary>
+    /// As above, but the skipped step is one that a deploy has added to the body and that follows from a step which was over before. The worker whose step ends finds it missing, and is refused when it records the skip.
+    /// </summary>
+    /// <param name="hasWhen">Whether a <c>When</c> clause rules the step out, and not the status of the step before it.</param>
+    /// <param name="iteration">The iteration: the one of the step that ends, or one that had ended before the deploy.</param>
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(true, 1)]
+    [InlineData(false, 0)]
+    [InlineData(true, 0)]
+    public async Task ChangedBody_AnotherWorkerRecordsTheSkipFirst_TheLoopStillGoesOn(bool hasWhen, int iteration)
+    {
+        // Arrange
+        var rig = new Rig();
+        await rig.DeployAsync(LoopFlow("1", 4, 1, new StepCollection { ["a"] = Work(), ["x"] = Work() }));
+        var runId = await rig.TriggerAsync();
+        foreach (var key in new[] { "each", "each.0.a", "each.0.x", "each.1.a" })
+        {
+            await rig.RunAsync(key);
+        }
+
+        await rig.DeployAsync(LoopFlow("2", 4, 1, new StepCollection { ["a"] = Work(), ["c"] = RuledOut(hasWhen), ["x"] = Work() }));
+        var recorded = 0;
+        rig.BeforeCall = async (_, args) =>
+        {
+            if (args is [StepSkip skip] && skip.StepKey == $"each.{iteration}.c")
+            {
+                rig.BeforeCall = null;
+                Assert.True(await rig.Store.TryRecordSkippedStepAsync(new StepSkip(runId, skip.StepKey, "Work", StepSkipReasons.PrerequisitesUnmet)));
+                recorded++;
+            }
+        };
+
+        // Act
+        await rig.RunAsync("each.1.x");
+        var afterTheSkip = rig.Keys;
+        for (var i = 0; i < 50 && rig.Queue.Count > 0; i++)
+        {
+            await rig.RunAsync(rig.Queue[0].Key);
+        }
+
+        // Assert
+        Assert.Equal(1, recorded);
+        Assert.Equal(["each.2.a", "each.2.x"], afterTheSkip);
+        Assert.Equal("Succeeded", await rig.Store.GetRunStatusAsync(runId));
+        Assert.Equal(rig.Executed.Count, rig.Executed.Distinct().Count());
+
+        static StepMetadata RuledOut(bool hasWhen)
+        {
+            var step = Work("a");
+            step.RunAfter["a"] = hasWhen ? new RunAfterCondition { Statuses = [StepStatus.Succeeded], When = "1 == 2" } : new RunAfterCondition { Statuses = [StepStatus.Failed] };
+            return step;
+        }
+    }
+
+    /// <summary>
+    /// As above, but the other worker recorded two skips in a row and stopped before the third.
+    /// </summary>
+    [Fact]
+    public async Task AnotherWorkerStoppedAfterTwoSkips_TheStepThatEndsRecordsTheThird()
+    {
+        // Arrange - c, d and e follow from each other, and c is ruled out by m
+        var rig = new Rig { Outcome = static (key, _) => key == "each.0.m" ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(LoopFlow("1", 2, 1, new StepCollection { ["m"] = Work(), ["c"] = Work("m"), ["d"] = Work("c"), ["e"] = Work("d") }));
+        var runId = await rig.TriggerAsync();
+        await rig.RunAsync("each");
+        rig.InHandler = async _ =>
+        {
+            rig.InHandler = null;
+            foreach (var skipped in new[] { "each.0.c", "each.0.d" })
+            {
+                Assert.True(await rig.Store.TryRecordSkippedStepAsync(new StepSkip(runId, skipped, "Work", StepSkipReasons.PrerequisitesUnmet)));
+            }
+        };
+
+        // Act
+        await rig.RunAsync("each.0.m");
+
+        // Assert
+        Assert.Equal(StepStatus.Skipped, (await rig.Store.GetStepStatusesAsync(runId))["each.0.e"]);
+        Assert.Equal(["each.1.m"], rig.Keys);
+    }
+
+    /// <summary>A step that a deploy removed leads to skips in an outer and an inner loop at once, both of which are still open. The row of the inner loop belongs to both.</summary>
+    [Fact]
+    public async Task RemovedStep_LeadsToSkipsInAnOuterAndAnInnerLoop_BothGoOn()
+    {
+        // Arrange - y and c are new and ruled out; nobody has looked at them
+        var rig = new Rig();
+        static StepMetadata AfterFailure(string key) => new() { Type = "Work", RunAfter = new RunAfterCollection { [key] = [StepStatus.Failed] } };
+        static StepCollection Steps(StepCollection inner, params (string Key, StepMetadata Step)[] more)
+        {
+            var body = new StepCollection { ["m"] = Work(), ["in"] = Items(1, Loop(1, inner)) };
+            foreach (var (key, step) in more)
+            {
+                body[key] = step;
+            }
+
+            return new StepCollection { ["each"] = Items(2, Loop(1, body)) };
+        }
+
+        var first = Steps(new StepCollection { ["a"] = Work(), ["b"] = Work() });
+        first["r"] = Work();
+        await rig.DeployAsync(Flow(FlowId, "1", first));
+        var runId = await rig.TriggerAsync();
+        foreach (var key in new[] { "each", "each.0.m", "each.0.in", "each.0.in.0.a" })
+        {
+            await rig.RunAsync(key);
+        }
+
+        await rig.DeployAsync(Flow(FlowId, "2", Steps(new StepCollection { ["a"] = Work(), ["b"] = Work(), ["y"] = AfterFailure("a") }, ("c", AfterFailure("m")), ("n", AfterFailure("c")))));
+
+        // Act
+        await rig.RunAsync("r");
+        var rows = await rig.Store.GetStepStatusesAsync(runId);
+        for (var i = 0; i < 50 && rig.Queue.Count > 0; i++)
+        {
+            await rig.RunAsync(rig.Queue[0].Key);
+        }
+
+        // Assert
+        Assert.Equal((StepStatus.Skipped, StepStatus.Skipped, StepStatus.Skipped), (rows["each.0.in.0.y"], rows["each.0.c"], rows["each.0.n"]));
+        Assert.Equal("Succeeded", await rig.Store.GetRunStatusAsync(runId));
+        Assert.Equal(rig.Executed.Count, rig.Executed.Distinct().Count());
+    }
+
+    /// <summary>
+    /// A step of the iteration was skipped long before its last step ends, in the ordinary way. The slot of the iteration is this worker's to give away, although iterations from before a deploy
+    /// still miss a step.
+    /// </summary>
+    [Fact]
+    public async Task ChangedBody_AStepWasSkippedEarly_TheIterationStillHandsItsSlotOn()
+    {
+        // Arrange - f fails, so d is skipped before x ends; b is new, and missing in the iterations that are over
+        var rig = new Rig { Outcome = static (key, _) => key.EndsWith(".f", StringComparison.Ordinal) ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(LoopFlow("1", 8, 2, new StepCollection { ["f"] = Work(), ["x"] = Work(), ["d"] = Work("f", "x") }));
+        var runId = await rig.TriggerAsync();
+        foreach (var key in new[] { "each", "each.0.f", "each.0.x", "each.1.f", "each.1.x" })
+        {
+            await rig.RunAsync(key);
+        }
+
+        var b = Work("x");
+        b.RunAfter["x"] = new RunAfterCondition { Statuses = [StepStatus.Failed] };
+        await rig.DeployAsync(LoopFlow("2", 8, 2, new StepCollection { ["f"] = Work(), ["x"] = Work(), ["d"] = Work("f", "x"), ["b"] = b }));
+        await rig.RunAsync("each.2.f");
+        var before = await rig.Store.GetStepStatusesAsync(runId);
+
+        // Act
+        await rig.RunAsync("each.2.x");
+
+        // Assert
+        Assert.Equal(StepStatus.Skipped, before["each.2.d"]);
+        Assert.Equal(["each.3.f", "each.3.x", "each.4.f", "each.4.x"], rig.Keys.Order());
+    }
+
+    /// <summary>
     /// A retried step goes to sleep, and its worker finishes what the attempt before left undone. That fails, and the message of the next look has been and gone in the meantime.
     /// </summary>
     /// <param name="isOldCheck">Whether a check from before the retry runs it, whose message does not say that the step was retried.</param>

@@ -136,7 +136,8 @@ and accepts the signal from then on.
 
 During a rolling deploy that changes a flow, a host can record a step of an iteration as skipped just while the step before it ends on another host. When the first host then failed before it had gone on, its message
 could be delivered to a host whose version of the flow does not have the loop, and the second host left the rest to the first: the next iteration never started, and the loop stayed `Running`. The step that ends now
-goes on from a skip that it finds recorded already, as it did from one that it was about to record itself. This affected 2.1.0 and before, and was found by simulation.
+goes on from a skip that it finds recorded already, as it did from one that it was about to record itself. The same holds for the steps that a deploy adds to an iteration that is under way. This affected 2.1.0 and
+before, and was found by simulation and review.
 
 ### Fixed — a loop could stay Running after the retry of a step that polls
 
