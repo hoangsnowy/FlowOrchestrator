@@ -270,6 +270,89 @@ public sealed partial class RepeatedAttemptInsideALoopTests
     }
 
     /// <summary>
+    /// Two workers go through iterations that were over before the deploy and miss a new step. Where one finds that the other was first with a skip, it keeps the slot of the iteration it has ended itself.
+    /// </summary>
+    [Fact]
+    public async Task ChangedBody_AnotherWorkerSkipsInAnOldIteration_TheSlotOfTheOwnOneIsStillUsed()
+    {
+        // Arrange - c follows from a failure of a: it is ruled out in iteration 0, and due in 1 to 5; 6 and 7 are under way
+        var rig = new Rig { Outcome = static (key, _) => key is "each.1.a" or "each.2.a" or "each.3.a" or "each.4.a" or "each.5.a" ? StepStatus.Failed : StepStatus.Succeeded };
+        await rig.DeployAsync(LoopFlow("1", 8, 2, new StepCollection { ["a"] = Work(), ["x"] = Work() }));
+        var runId = await rig.TriggerAsync();
+        await rig.RunAsync("each");
+        for (var i = 0; i < 6; i++)
+        {
+            await rig.RunAsync($"each.{i}.a");
+            await rig.RunAsync($"each.{i}.x");
+        }
+
+        await rig.RunAsync("each.6.a");
+        var c = Work("a");
+        c.RunAfter["a"] = new RunAfterCondition { Statuses = [StepStatus.Failed] };
+        await rig.DeployAsync(LoopFlow("2", 8, 2, new StepCollection { ["a"] = Work(), ["c"] = c, ["x"] = Work() }));
+        await rig.RunAsync("each.7.a");
+        rig.BeforeCall = async (_, args) =>
+        {
+            if (args is [StepSkip { StepKey: "each.0.c" } skip])
+            {
+                // The worker that ended 7 is first, and gives its own slot to 1.
+                rig.BeforeCall = null;
+                Assert.True(await rig.Store.TryRecordSkippedStepAsync(new StepSkip(runId, skip.StepKey, "Work", StepSkipReasons.PrerequisitesUnmet)));
+                Assert.True(await rig.Store.TryRecordDispatchAsync(runId, "each.1.c"));
+                rig.Queue.Clear();
+                rig.Queue.Add(new StepInstance("each.1.c", "Work") { RunId = runId });
+            }
+        };
+
+        // Act
+        await rig.Store.RecordStepStartAsync(runId, "each.7.x", "Work", null, "other");
+        await rig.Store.RecordStepCompleteAsync(runId, "each.7.x", nameof(StepStatus.Succeeded), null, null);
+        await rig.RunAsync("each.6.x");
+
+        // Assert
+        Assert.Equal(["each.1.c", "each.2.c"], rig.Keys);
+    }
+
+    /// <summary>As above, and the other worker is first every time: the whole run must not be read again for each of those iterations.</summary>
+    [Fact]
+    public async Task ChangedBody_TwoWorkersSkipInManyOldIterations_TheRunIsNotReadForEach()
+    {
+        // Arrange
+        const int old = 60;
+        var rig = new Rig();
+        await rig.DeployAsync(LoopFlow("1", old + 2, 1, new StepCollection { ["a"] = Work(), ["x"] = Work() }));
+        var runId = await rig.TriggerAsync();
+        await rig.RunAsync("each");
+        for (var i = 0; i < old; i++)
+        {
+            await rig.RunAsync($"each.{i}.a");
+            await rig.RunAsync($"each.{i}.x");
+        }
+
+        await rig.RunAsync($"each.{old}.a");
+        var c = Work("a");
+        c.RunAfter["a"] = new RunAfterCondition { Statuses = [StepStatus.Failed] };
+        await rig.DeployAsync(LoopFlow("2", old + 2, 1, new StepCollection { ["a"] = Work(), ["c"] = c, ["x"] = Work() }));
+        var (fullReads, refused) = (0, 0);
+        rig.BeforeCall = async (method, args) =>
+        {
+            fullReads += method == nameof(IFlowRunRuntimeStore.GetStepStatusesAsync) && args.Length == 1 ? 1 : 0;
+            if (args is [StepSkip skip] && skip.StepKey != $"each.{old}.c" && await rig.Store.TryRecordSkippedStepAsync(new StepSkip(runId, skip.StepKey, "Work", StepSkipReasons.PrerequisitesUnmet)))
+            {
+                refused++;
+            }
+        };
+
+        // Act
+        await rig.RunAsync($"each.{old}.x");
+
+        // Assert
+        Assert.Equal(old, refused);
+        Assert.InRange(fullReads, 1, 5);
+        Assert.Equal([$"each.{old + 1}.a", $"each.{old + 1}.x"], rig.Keys);
+    }
+
+    /// <summary>
     /// A step of the iteration was skipped long before its last step ends, in the ordinary way. The slot of the iteration is this worker's to give away, although iterations from before a deploy
     /// still miss a step.
     /// </summary>

@@ -182,6 +182,10 @@ internal sealed partial class FlowOrchestratorEngine
                 open = [.. open.Where(touchedIterations.Contains), .. open.Where(index => !touchedIterations.Contains(index))];
             }
 
+            // Another worker goes through the same iterations: it was first with a skip, and may have started the step after that. So
+            // nothing is started before the rows are read again. The skips in the iterations after that are recorded all the same;
+            // otherwise two workers could make each other read the whole run once for every iteration.
+            var isMetByAnother = false;
             foreach (var index in open.Where(index => !atWork.Contains(index)))
             {
                 if (used >= slots || atWork.Count >= limit)
@@ -189,19 +193,25 @@ internal sealed partial class FlowOrchestratorEngine
                     break;
                 }
 
-                var resumed = await ResumeIterationAsync(ctx, flow, EvaluateIteration(flow, loopKey, scoped, index, statuses), frontier: null, redelivered).ConfigureAwait(false);
+                var resumed = await ResumeIterationAsync(
+                    ctx, flow, EvaluateIteration(flow, loopKey, scoped, index, statuses), frontier: null, redelivered, startsSteps: !isMetByAnother).ConfigureAwait(false);
                 admitted += resumed.Dispatched;
                 skippedHere |= resumed.Skipped is not null;
                 used += resumed.Dispatched > 0 ? 1 : 0;
-                if (resumed.IsSkippedByOthers && touchedIterations is not null)
+                isMetByAnother |= resumed.IsSkippedByOthers;
+                if (resumed.IsSkippedByOthers && touchedIterations?.Contains(index) == true)
                 {
-                    // The other worker may have ended the iteration with it, and goes on from there as well unless it failed.
+                    // The other worker may have ended the iteration that this one came from, and goes on from there as well unless it failed.
                     (repeated, slotMayBeGone, freedSlots) = (true, true, Math.Min(freedSlots, 1));
                 }
 
-                if (resumed.Dispatched > 0 || resumed.TakenByAnotherWorker || resumed.IsSkippedByOthers)
+                if (resumed.HasStepToStart)
                 {
-                    // Also after a skip of another worker, until the rows are read again: it may have started the step after that.
+                    break;
+                }
+
+                if (resumed.Dispatched > 0 || resumed.TakenByAnotherWorker)
+                {
                     atWork.Add(index);
                 }
             }
@@ -246,13 +256,14 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="due">The iteration's steps without a row, classified.</param>
     /// <param name="frontier">Steps to leave alone because the same pass evaluates them, or <see langword="null"/>.</param>
     /// <param name="redelivered">See <see cref="TryRecordSkipAsync"/>.</param>
+    /// <param name="startsSteps">Whether to dispatch the steps that will run. If not, they are only reported.</param>
     /// <returns>What was dispatched and skipped.</returns>
     /// <remarks>
     /// All skips come before the first dispatch. A dispatched step can be over before this method returns; its continuation
     /// must find every row this call writes, or it leaves the iteration to a worker that considers it handed over.
     /// </remarks>
     private async Task<ResumedIteration> ResumeIterationAsync(
-        IExecutionContext ctx, IFlowDefinition flow, FlowGraphEvaluation due, HashSet<string>? frontier, bool redelivered)
+        IExecutionContext ctx, IFlowDefinition flow, FlowGraphEvaluation due, HashSet<string>? frontier, bool redelivered, bool startsSteps = true)
     {
         List<string>? skipped = null;
         List<string>? refused = null;
@@ -313,7 +324,7 @@ internal sealed partial class FlowOrchestratorEngine
         }
 
         var dispatched = 0;
-        foreach (var key in runnable ?? [])
+        foreach (var key in startsSteps ? runnable ?? [] : [])
         {
             var metadata = flow.Manifest.Steps.FindStep(key)!;
             var step = new StepInstance(key, metadata.Type)
@@ -337,7 +348,7 @@ internal sealed partial class FlowOrchestratorEngine
             }
         }
 
-        return new ResumedIteration(dispatched, skipped, takenByAnotherWorker, isSkippedByOthers);
+        return new ResumedIteration(dispatched, skipped, takenByAnotherWorker, isSkippedByOthers, HasStepToStart: !startsSteps && runnable is not null);
 
         bool IsOurs(string key) => frontier is null || !frontier.Contains(key);
     }
@@ -374,5 +385,6 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="Skipped">Due steps that are recorded Skipped now, or <see langword="null"/>.</param>
     /// <param name="TakenByAnotherWorker">Whether another worker had enqueued or claimed a due step first.</param>
     /// <param name="IsSkippedByOthers">Whether another worker had recorded one of the skips first.</param>
-    private readonly record struct ResumedIteration(int Dispatched, List<string>? Skipped, bool TakenByAnotherWorker, bool IsSkippedByOthers);
+    /// <param name="HasStepToStart">Whether a step is due that this call was not to dispatch.</param>
+    private readonly record struct ResumedIteration(int Dispatched, List<string>? Skipped, bool TakenByAnotherWorker, bool IsSkippedByOthers, bool HasStepToStart);
 }

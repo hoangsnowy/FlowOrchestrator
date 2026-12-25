@@ -652,7 +652,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// the dependents — no term in the run's status rows. The full-map fallback is taken for the trigger path
     /// (entry rows only), and for a key that does not resolve to a step or that a nested step names by a
     /// literal dotted <c>RunAfter</c> key — a manifest shape whose dependents exist once per scope instance and
-    /// so cannot be listed by key.
+    /// so cannot be listed by key. It finds every step that is due, but not a skip that ended the iteration since the loop was looked at.
     /// </remarks>
     private async Task<(FlowGraphEvaluation Evaluation, List<string>? SkippedByOthers)> EvaluateChangesAsync(
         IFlowDefinition flow, Guid runId, List<string> changed, bool evaluateFully, IReadOnlyDictionary<string, StepStatus>? openRows)
