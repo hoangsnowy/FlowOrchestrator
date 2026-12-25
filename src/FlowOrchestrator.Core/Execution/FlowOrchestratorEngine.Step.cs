@@ -157,7 +157,7 @@ internal sealed partial class FlowOrchestratorEngine
             catch (Exception)
             {
                 // Catch-all-and-rethrow: never swallowed, cancellation included.
-                await ReleaseAfterFailedStartAsync(ctx.RunId, step.Key, lease, isToBeSentAgain: isRetry || isRecheck || lease is { Fence: > 1 }, isParked: message.ParkId is not null).ConfigureAwait(false);
+                await ReleaseAfterFailedStartAsync(ctx.RunId, step.Key, lease, isToBeSentAgain: isRetry || isRecheck || IsSweptUpAfter(lease), isParked: message.ParkId is not null).ConfigureAwait(false);
                 throw;
             }
 
@@ -224,7 +224,7 @@ internal sealed partial class FlowOrchestratorEngine
                 // Catch-all-and-rethrow, as above: logged, released, never swallowed.
                 EngineLog.StepStartTrackingFailed(_logger, ex);
                 await ReleaseAfterFailedStartAsync(
-                    ctx.RunId, step.Key, lease, isToBeSentAgain: hasStarted || isRetry || isRecheck || lease is { Fence: > 1 }, isParked: message.ParkId is not null && !hasStarted).ConfigureAwait(false);
+                    ctx.RunId, step.Key, lease, isToBeSentAgain: hasStarted || isRetry || isRecheck || IsSweptUpAfter(lease), isParked: message.ParkId is not null && !hasStarted).ConfigureAwait(false);
                 throw;
             }
 
@@ -1015,6 +1015,13 @@ internal sealed partial class FlowOrchestratorEngine
     /// <returns>A task that completes once the release is durable.</returns>
     private Task ReleaseClaimAsync(Guid runId, string stepKey, StepLease? lease)
         => lease is null ? _runtimeStore.ReleaseStepClaimAsync(runId, stepKey) : _runtimeStore.ReleaseStepLeaseAsync(lease);
+
+    /// <summary>
+    /// Whether a step that somebody had before is left to the sweep of unsent dispatches when it cannot start. It may have a status row, and startup recovery only sends steps without one. With the
+    /// sweep turned off it is left to startup recovery all the same, which takes a step in the ledger for one that is on its way.
+    /// </summary>
+    private bool IsSweptUpAfter(StepLease? lease)
+        => lease is { Fence: > 1 } && _runControlOptions.UnsentDispatchTimeout > TimeSpan.Zero;
 
     /// <summary>
     /// Best-effort release of the execution claim and the dispatch-ledger row of a step whose start

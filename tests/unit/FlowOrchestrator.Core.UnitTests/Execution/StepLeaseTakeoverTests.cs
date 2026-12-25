@@ -88,8 +88,9 @@ public sealed class StepLeaseTakeoverTests
     }
 
     private FlowOrchestratorEngine CreateEngine(
-        StepLeaseKeeper? keeper, ILogger<FlowOrchestratorEngine>? logger = null, IFlowRunStore? runStore = null, IFlowRunControlStore? controlStore = null) => new(
-        Substitute.For<IStepDispatcher>(),
+        StepLeaseKeeper? keeper, ILogger<FlowOrchestratorEngine>? logger = null, IFlowRunStore? runStore = null, IFlowRunControlStore? controlStore = null, bool hasSweep = true,
+        IStepDispatcher? dispatcher = null) => new(
+        dispatcher ?? Substitute.For<IStepDispatcher>(),
         new FlowGraphPlanner(),
         _executor,
         Substitute.For<IFlowStore>(),
@@ -99,7 +100,7 @@ public sealed class StepLeaseTakeoverTests
         new FlowRegistry([_flow]),
         [_store],
         [controlStore ?? _store],
-        new FlowRunControlOptions(),
+        hasSweep ? new FlowRunControlOptions() : new FlowRunControlOptions { UnsentDispatchTimeout = null },
         new FlowObservabilityOptions { EnableOpenTelemetry = false },
         new FlowOrchestratorTelemetry(),
         logger ?? Substitute.For<ILogger<FlowOrchestratorEngine>>(),
@@ -205,6 +206,50 @@ public sealed class StepLeaseTakeoverTests
         Assert.IsType<TimeoutException>(failure);
         Assert.Equal(0, _executor.Calls);
         Assert.Equal(["work"], unsent.Select(row => row.StepKey).Concat(expired.Select(row => row.StepKey)));
+    }
+
+    /// <summary>The attempt before may have left work undone. Whoever ends the step has to know, also when it waits first.</summary>
+    [Fact]
+    public async Task StepTakenOverFromAnUnfinishedAttempt_ThatGoesToSleep_IsSentWithTheMarkOfARetry()
+    {
+        // Arrange
+        await _store.TryAcquireStepLeaseAsync(_runId, "work", "earlier", LeaseDuration);
+        await _store.RecordStepStartAsync(_runId, "work", "Work", null, null);
+        _clock.Advance(LeaseDuration + TimeSpan.FromSeconds(1));
+        _executor.ReleaseFirst(new StepResult { Key = "work", Status = StepStatus.Pending, DelayNextStep = TimeSpan.FromMinutes(1) });
+        var dispatcher = Substitute.For<IStepDispatcher>();
+
+        // Act
+        await RunAsync(CreateEngine(NewKeeper(), dispatcher: dispatcher));
+
+        // Assert
+        await dispatcher.Received(1).ScheduleStepAsync(
+            Arg.Any<IExecutionContext>(), _flow,
+            Arg.Is<IStepInstance>(step => step!.Inputs.ContainsKey(FlowOrchestratorEngine.RetryInput) && step.Inputs.ContainsKey(FlowOrchestratorEngine.RecheckInput)),
+            Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>());
+    }
+
+    /// <summary>Without the sweep, only startup recovery can send the step again, and it takes a step in the ledger for one that is on its way.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StepThatNeverStarted_IsLeftToTheSweep_OrToStartupRecoveryWhenThereIsNone(bool hasSweep)
+    {
+        // Arrange — the start fails twice; the second attempt has fence 2, and there is still no status row
+        await _store.TryRecordDispatchAsync(_runId, "work", Guid.NewGuid(), CancellationToken.None);
+        var runStore = new FaultInjectingRunStore(_store);
+        var engine = CreateEngine(NewKeeper(), runStore: runStore, hasSweep: hasSweep);
+
+        // Act
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            runStore.FailNextStepStart("work", new TimeoutException("start"));
+            Assert.IsType<TimeoutException>(await Record.ExceptionAsync(() => RunAsync(engine)));
+        }
+
+        // Assert
+        Assert.Equal(hasSweep, await _store.IsStepDispatchedAsync(_runId, "work"));
+        Assert.False(await _store.IsStepClaimedAsync(_runId, "work"));
     }
 
     [Fact]
