@@ -314,9 +314,9 @@ internal sealed partial class FlowOrchestratorEngine
         {
             return await MayHaveExecutedAsync(ctx, stepKey).ConfigureAwait(false);
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            // Catch-all: the message must go back whatever is wrong with the store.
+            // The message must go back whatever is wrong with the store.
             return true;
         }
     }

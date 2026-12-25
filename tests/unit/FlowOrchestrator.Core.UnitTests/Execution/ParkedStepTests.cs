@@ -375,7 +375,7 @@ public sealed class ParkedStepTests
     public async Task AVersionThatIsMissingOrDamaged_IsNotExecuted_AndTheRunGoesOnWhenItIsBack(bool damaged, RunBlockedReason expected)
     {
         // Arrange
-        var (sim, flow, runId) = await StartAsync(new StepCollection { ["a"] = Work(), ["b"] = Work("a") });
+        var (sim, _, runId) = await StartAsync(new StepCollection { ["a"] = Work(), ["b"] = Work("a") });
         var hash = (await sim.Store.GetRunPinAsync(runId)).ManifestHash!;
         var stored = (await sim.Store.GetVersionAsync(FlowId, hash))!;
         ReplaceVersion(sim.Store, stored, damaged ? stored with { SnapshotJson = stored.SnapshotJson.Replace("Work", "Gate", StringComparison.Ordinal) } : null);

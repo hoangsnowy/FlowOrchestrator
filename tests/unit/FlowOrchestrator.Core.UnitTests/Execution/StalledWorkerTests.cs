@@ -123,9 +123,13 @@ public sealed class StalledWorkerTests
                 sim.Store.ReleaseDispatchAsync(runId, "a").GetAwaiter().GetResult();
             }
         };
-        sim.ShouldFail = (call, after) => (after && call == nameof(IFlowRunStore.TryRetryStepAsync))
-            || (!after && call == nameof(IFlowRunStore.TryRecordLeasedStepStartAsync))
-            || (isTakenBack && call == nameof(IFlowRunRuntimeStore.GetStepStatusesAsync));
+        sim.ShouldFail = (call, after) => call switch
+        {
+            nameof(IFlowRunStore.TryRetryStepAsync) => after,
+            nameof(IFlowRunStore.TryRecordLeasedStepStartAsync) => !after,
+            nameof(IFlowRunRuntimeStore.GetStepStatusesAsync) => isTakenBack,
+            _ => false,
+        };
         sim.Retry(0, runId, "a");
         sim.OnCall = null;
         sim.ShouldFail = null;

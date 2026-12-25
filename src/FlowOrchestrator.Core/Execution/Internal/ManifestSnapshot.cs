@@ -291,8 +291,8 @@ internal sealed class ManifestSnapshot
 
         return number switch
         {
-            double real when real == Math.Truncate(real) && real is >= -longRange and < longRange => (long)real,
-            decimal exact when exact == decimal.Truncate(exact) && exact is >= long.MinValue and <= long.MaxValue => (long)exact,
+            double real when double.IsInteger(real) && real is >= -longRange and < longRange => (long)real,
+            decimal exact when decimal.IsInteger(exact) && exact is >= long.MinValue and <= long.MaxValue => (long)exact,
             _ => number!
         };
     }

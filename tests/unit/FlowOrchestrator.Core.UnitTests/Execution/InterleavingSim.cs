@@ -522,7 +522,10 @@ internal sealed class InterleavingSim
         }
         else
         {
-            _queue.AddRange(_inProgress.Select(m => ((IStepInstance)Copy(m.Step), m.MessageId)));
+            foreach (var m in _inProgress)
+            {
+                _queue.Add((Copy(m.Step), m.MessageId));
+            }
         }
 
         _inProgress.Clear();

@@ -146,7 +146,8 @@ internal sealed class PinnedRunWatchHostedService : BackgroundService
         var usage = await store.GetVersionUsageAsync(flow.Id, cancellationToken).ConfigureAwait(false);
         foreach (var version in usage.Where(version => version.ActiveRuns > 0).GroupBy(version => version.FlowVersion, StringComparer.Ordinal).Where(group => group.Count() > 1))
         {
-            if (_versionsReported.Add($"{flow.Id}:{version.Key}"))
+            var isNew = _versionsReported.Add($"{flow.Id}:{version.Key}");
+            if (isNew)
             {
                 PinningLog.VersionsWithOneName(_logger, flow.DisplayName(), flow.Id, version.Count(), version.Key);
             }

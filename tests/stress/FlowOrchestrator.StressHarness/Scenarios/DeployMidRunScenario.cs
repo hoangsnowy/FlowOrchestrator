@@ -178,7 +178,8 @@ internal sealed class DeployMidRunScenario : IScenario
                 // Each iteration of a v1 loop waits for a signal of its own.
                 foreach (var id in new[] { "loop-remove", "loop-rename", "loop-replace" }.SelectMany(variant => runs[variant]))
                 {
-                    if ((await runStore.GetRunAsync(id).ConfigureAwait(false))?.Status == "Running")
+                    var run = await runStore.GetRunAsync(id).ConfigureAwait(false);
+                    if (run?.Status == "Running")
                     {
                         await set.PostAsync($"flows/api/runs/{id}/signals/{StressFlows.SignalName}", "{}").ConfigureAwait(false);
                     }
