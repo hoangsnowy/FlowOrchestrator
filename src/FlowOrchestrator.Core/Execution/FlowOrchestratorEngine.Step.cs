@@ -113,11 +113,6 @@ internal sealed partial class FlowOrchestratorEngine
 
             // Renewed until this attempt is over — the handler, its completion write and the continuation.
             using var leaseHandle = lease is null ? null : _leaseKeeper!.Track(lease);
-            if (lease is { Fence: > 1 })
-            {
-                activity?.SetTag("flow.step.lease_taken_over", true);
-                EngineLog.StepLeaseTakenOver(_logger, step.Key, lease.Fence);
-            }
 
             // From here until the start write succeeds the step is claimed with no status row. A failure
             // in that window must not leave it so: every later attempt would lose the claim and exit, and
@@ -142,6 +137,22 @@ internal sealed partial class FlowOrchestratorEngine
                     // the worker of the last check died or could not write that down. So the attempt is not prepared like that of a retry, with a new deadline and wait.
                     (isRecheck, isRetry) = (false, true);
                 }
+                else if (lease is { Fence: > 1 } && !isRecheck && !isRetry && await IsRunningAsync(ctx.RunId, step.Key).ConfigureAwait(false))
+                {
+                    // The attempt before this one has not ended: its worker died, or an operator has retried the step and the message of the failed attempt comes first. A step that
+                    // polls or waits has had an attempt before as well, but one that ended in good order. As above, this message finishes what the attempt before left undone, also
+                    // when the step goes to sleep first: the mark goes with it. One point read, only for a message that a sweep, startup recovery or the queue has sent once more.
+                    isRetry = true;
+                    activity?.SetTag("flow.step.lease_taken_over", true);
+                    EngineLog.StepLeaseTakenOver(_logger, step.Key, lease.Fence);
+                }
+                else if (isRecheck && !isRetry && lease is { Fence: > 2 } && string.Equals(step.Type, WaitForSignalHandler.StepTypeName, StringComparison.OrdinalIgnoreCase))
+                {
+                    // The message of a signal is made from the manifest and has no mark of a retry. A step that was not retried has had one attempt when its signal comes. More than that, and
+                    // it may have been retried: whatever the attempt before left undone is finished with this one. Once too often does no harm. In a loop, that reads the rows of the
+                    // iterations started so far, O(n) for each such end: after a retry, and for a wait that was looked at before its signal came, which is once in IndefiniteParkInterval.
+                    isRetry = true;
+                }
 
                 controlStatus = await ResolveTerminationStatusAsync(ctx.RunId).ConfigureAwait(false);
                 if (controlStatus is null && message.Admission == Admission.EndOnly)
@@ -153,7 +164,7 @@ internal sealed partial class FlowOrchestratorEngine
             catch (Exception)
             {
                 // Catch-all-and-rethrow: never swallowed, cancellation included.
-                await ReleaseAfterFailedStartAsync(ctx.RunId, step.Key, lease, isToBeSentAgain: isRetry || isRecheck, isParked: message.ParkId is not null).ConfigureAwait(false);
+                await ReleaseAfterFailedStartAsync(ctx.RunId, step.Key, lease, isToBeSentAgain: isRetry || isRecheck || IsSweptUpAfter(lease), isParked: message.ParkId is not null).ConfigureAwait(false);
                 throw;
             }
 
@@ -220,7 +231,7 @@ internal sealed partial class FlowOrchestratorEngine
                 // Catch-all-and-rethrow, as above: logged, released, never swallowed.
                 EngineLog.StepStartTrackingFailed(_logger, ex);
                 await ReleaseAfterFailedStartAsync(
-                    ctx.RunId, step.Key, lease, isToBeSentAgain: hasStarted || isRetry || isRecheck, isParked: message.ParkId is not null && !hasStarted).ConfigureAwait(false);
+                    ctx.RunId, step.Key, lease, isToBeSentAgain: hasStarted || isRetry || isRecheck || IsSweptUpAfter(lease), isParked: message.ParkId is not null && !hasStarted).ConfigureAwait(false);
                 throw;
             }
 
@@ -368,7 +379,7 @@ internal sealed partial class FlowOrchestratorEngine
             // Pending / Running are non-terminal — only publish step.completed for terminal statuses.
             if (result.Status is not (StepStatus.Pending or StepStatus.Running))
             {
-                await PublishEventSafelyAsync(new StepCompletedEvent
+                await _announcer.PublishAsync(new StepCompletedEvent
                 {
                     RunId = ctx.RunId,
                     StepKey = step.Key,
@@ -501,7 +512,8 @@ internal sealed partial class FlowOrchestratorEngine
                     }
 
                     // Refused, the step keeps its row for the sweep, which may be sending it already when the queue took minutes over it.
-                    await DispatchReservedStepAsync(ctx, flow, step, retryDelay, reserved ? dispatchToken : null, keepsReservation: true).ConfigureAwait(false);
+                    var (next, delay) = await NextLookAsync(ctx, flow, step, retryDelay).ConfigureAwait(false);
+                    await DispatchReservedStepAsync(ctx, flow, next, delay, reserved ? dispatchToken : null, keepsReservation: true).ConfigureAwait(false);
                 }
                 catch (Exception)
                 {
@@ -511,7 +523,6 @@ internal sealed partial class FlowOrchestratorEngine
                     throw;
                 }
 
-                await ResumeIfSignalLandedWhileClaimedAsync(ctx, flow, step).ConfigureAwait(false);
                 if (isRetry && !isRecheck)
                 {
                     try
@@ -520,8 +531,25 @@ internal sealed partial class FlowOrchestratorEngine
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        // Not worth another poll: the message just scheduled carries the mark, and does it when it arrives.
+                        // Not worth another poll: the message just scheduled carries the mark, and does it when it arrives. Unless it has been and gone, and left it to this one.
                         EngineLog.FinishEarlierAttemptFailed(_logger, ex, step.Key, ctx.RunId);
+                        if (await HasEndedSinceAsync(ctx.RunId, step.Key).ConfigureAwait(false))
+                        {
+                            if (message is not { IsRecheck: true, IsRetry: false })
+                            {
+                                throw;
+                            }
+
+                            // A check from before the retry. It would come back as one, with nothing to finish: another message has to say so. With the inputs of the
+                            // manifest: when an operator has retried the step once more by then, it may be the one that runs it. Lost when the queue refuses it as well.
+                            var toFinish = new StepInstance(step.Key, step.Type)
+                            {
+                                RunId = ctx.RunId,
+                                ScheduledTime = DateTimeOffset.UtcNow,
+                                Inputs = new Dictionary<string, object?>(flow.Manifest.Steps.FindStep(step.Key)?.Inputs ?? new Dictionary<string, object?>()) { [RetryInput] = true }
+                            };
+                            await HandOverAsync(ctx, flow, toFinish, delay: null).ConfigureAwait(false);
+                        }
                     }
                 }
 
@@ -714,7 +742,7 @@ internal sealed partial class FlowOrchestratorEngine
                 new KeyValuePair<string, object?>("step_key", MetricStepKey.For(stepKey)));
         }
 
-        await PublishEventSafelyAsync(new StepRetriedEvent
+        await _announcer.PublishAsync(new StepRetriedEvent
         {
             RunId = runId,
             StepKey = stepKey
@@ -1013,6 +1041,13 @@ internal sealed partial class FlowOrchestratorEngine
         => lease is null ? _runtimeStore.ReleaseStepClaimAsync(runId, stepKey) : _runtimeStore.ReleaseStepLeaseAsync(lease);
 
     /// <summary>
+    /// Whether a step that somebody had before is left to the sweep of unsent dispatches when it cannot start. It may have a status row, and startup recovery only sends steps without one. With the
+    /// sweep turned off it is left to startup recovery all the same, which takes a step in the ledger for one that is on its way.
+    /// </summary>
+    private bool IsSweptUpAfter(StepLease? lease)
+        => lease is { Fence: > 1 } && _runControlOptions.UnsentDispatchTimeout > TimeSpan.Zero;
+
+    /// <summary>
     /// Best-effort release of the execution claim and the dispatch-ledger row of a step whose start
     /// (run-control read or start write) threw after the claim was won, so the step is neither claimed
     /// nor reserved while it has no status row. O(1): two or three point calls, on the failure path only.
@@ -1020,7 +1055,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="runId">The run owning the step.</param>
     /// <param name="stepKey">The step whose start failed.</param>
     /// <param name="lease">The attempt's lease; <see langword="null"/> when leases are off.</param>
-    /// <param name="isToBeSentAgain">Whether the unsent-dispatch sweep has to find the step, because it has a status row: it was retried, or waits.</param>
+    /// <param name="isToBeSentAgain">Whether the unsent-dispatch sweep has to find the step, because it has, or may have, a status row: it was retried, waits, or somebody had it before.</param>
     /// <param name="isParked">
     /// Whether the step is still parked. Its park brings it back then, and its ledger row keeps the run open until it does.
     /// </param>
@@ -1078,13 +1113,14 @@ internal sealed partial class FlowOrchestratorEngine
     }
 
     /// <summary>
-    /// After a <see cref="StepStatus.Pending"/> invocation has released its execution claim, re-reads
-    /// the step's signal waiter and enqueues an immediate resume when a payload has already landed.
-    /// O(1): one point read per Pending result, plus one dispatch in the rare hit case.
+    /// What to hand to the runtime for the next look at a step that goes on waiting, and when: a <c>WaitForSignal</c> whose signal has come while this invocation had the step is
+    /// sent again at once. O(1): one point read for each time such a step goes to sleep.
     /// </summary>
-    /// <param name="ctx">Execution context of the invocation that just parked.</param>
+    /// <param name="ctx">Execution context of the invocation that parks the step.</param>
     /// <param name="flow">Flow definition owning the step.</param>
-    /// <param name="step">The step that just parked.</param>
+    /// <param name="step">The step, with the marks of the message.</param>
+    /// <param name="delay">When the handler wants to look again.</param>
+    /// <returns>The step to send, and its delay; <see langword="null"/> for at once.</returns>
     /// <remarks>
     /// <para>
     /// Closes #190 race 1 by construction. <c>FlowSignalDispatcher</c> wakes a parked step with a
@@ -1096,12 +1132,14 @@ internal sealed partial class FlowOrchestratorEngine
     /// the stranding window is gone rather than narrowed.
     /// </para>
     /// <para>
+    /// The read comes <em>before</em> the hand-off because of what the step's dispatch record says. Until this invocation notes its message there, the record is "not sent yet", and the sweep of
+    /// unsent dispatches sends the step when the process ends here. A delivery that comes after the read has marked the record as its own, and this invocation's note does not
+    /// touch it. Up to 2.1 the step was put to sleep first, and noted as sent; a process that ended just then left it asleep although its signal had come.
+    /// </para>
+    /// <para>
     /// A duplicate resume (both this and the dispatcher's nudge) is harmless: the claim admits one,
-    /// and <c>WaitForSignalHandler</c> returns the same result for a delivered waiter every time.
-    /// Best-effort — the reschedule already succeeded, so a storage or dispatch fault here is logged
-    /// rather than thrown. An <see cref="OperationCanceledException"/> is the exception: the resume is
-    /// dispatched with <see cref="CancellationToken.None"/>, so one means a faulty runtime adapter, and
-    /// it propagates exactly as it does from <c>FlowSignalDispatcher</c>.
+    /// and <c>WaitForSignalHandler</c> returns the same result for a delivered waiter every time. When the waiter cannot be read, the step looks again shortly: the
+    /// signal may have come.
     /// </para>
     /// <para>
     /// Gated to the built-in <c>WaitForSignal</c> step type: a custom handler that parks while a
@@ -1110,50 +1148,63 @@ internal sealed partial class FlowOrchestratorEngine
     /// spares every polling step the point read.
     /// </para>
     /// </remarks>
-    private async Task ResumeIfSignalLandedWhileClaimedAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step)
+    private async Task<(IStepInstance Step, TimeSpan? Delay)> NextLookAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, TimeSpan delay)
     {
         if (_signalStore is null
             || !string.Equals(step.Type, WaitForSignalHandler.StepTypeName, StringComparison.OrdinalIgnoreCase))
         {
-            return;
+            return (step, delay);
         }
 
         try
         {
             var waiter = await _signalStore.GetWaiterAsync(ctx.RunId, step.Key).ConfigureAwait(false);
-            if (waiter is not { DeliveredAt: not null })
+            if (waiter is null)
             {
-                return;
+                // The handler has found one, or registered it. An operator's retry has removed it since, together with the deadline of the attempt before, and no signal is accepted
+                // without one. The next look registers it again.
+                return (step, delay < SignalRecheckDelay ? delay : SignalRecheckDelay);
             }
 
-            // A fresh instance rather than the parked one: a runtime that holds on to the scheduled
-            // safety-net attempt (the InMemory dispatcher captures it until its delay elapses) must
-            // not see its ScheduledTime rewritten underneath it. Inputs come from the manifest
-            // template, as FlowSignalDispatcher and RetryStepAsync build theirs: the parked instance
-            // carries inputs DefaultStepExecutor already resolved, and resolving those a second time
-            // would turn a payload string that merely looks like an expression into a live one.
-            var template = flow.Manifest.Steps.FindStep(step.Key);
-            var resume = new StepInstance(step.Key, step.Type)
+            if (waiter.DeliveredAt is null)
             {
-                RunId = ctx.RunId,
-                PrincipalId = ctx.PrincipalId,
-                TriggerData = ctx.TriggerData,
-                TriggerHeaders = ctx.TriggerHeaders,
-                ScheduledTime = DateTimeOffset.UtcNow,
-                Index = step.Index,
-                Inputs = new Dictionary<string, object?>(template?.Inputs ?? step.Inputs) { [RecheckInput] = true }
-            };
-
-            // CancellationToken.None: the resume must outlive whatever invoked this attempt.
-            ReservedInputs.Stamp(flow, resume);
-            await _dispatcher.EnqueueStepAsync(ctx, flow, resume, CancellationToken.None).ConfigureAwait(false);
-            EngineLog.ResumedSignalDeliveredWhileClaimed(_logger, step.Key);
+                return (step, delay);
+            }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not null)
         {
-            EngineLog.SignalRecheckFailed(_logger, ex, step.Key);
+            // Any failure. No token was passed, so a cancellation is the store's own timeout.
+            var soon = delay < SignalRecheckDelay ? delay : SignalRecheckDelay;
+            EngineLog.SignalRecheckFailed(_logger, ex, step.Key, soon.TotalSeconds);
+            return (step, soon);
         }
+
+        // A fresh instance rather than the parked one. Inputs come from the manifest
+        // template, as FlowSignalDispatcher and RetryStepAsync build theirs: the parked instance
+        // carries inputs DefaultStepExecutor already resolved, and resolving those a second time
+        // would turn a payload string that merely looks like an expression into a live one.
+        var template = flow.Manifest.Steps.FindStep(step.Key);
+        var resume = new StepInstance(step.Key, step.Type)
+        {
+            RunId = ctx.RunId,
+            PrincipalId = ctx.PrincipalId,
+            TriggerData = ctx.TriggerData,
+            TriggerHeaders = ctx.TriggerHeaders,
+            ScheduledTime = DateTimeOffset.UtcNow,
+            Index = step.Index,
+            Inputs = new Dictionary<string, object?>(template?.Inputs ?? step.Inputs) { [RecheckInput] = true }
+        };
+        if (step.Inputs.ContainsKey(RetryInput))
+        {
+            resume.Inputs[RetryInput] = true;
+        }
+
+        EngineLog.ResumedSignalDeliveredWhileClaimed(_logger, step.Key);
+        return (resume, null);
     }
+
+    /// <summary>When a step looks again whose signal may have come but could not be read, or whose waiter is gone.</summary>
+    private static readonly TimeSpan SignalRecheckDelay = TimeSpan.FromSeconds(10);
 
     /// <summary>
     /// Marks every loop step enclosing <paramref name="step"/> that is still parked on its
@@ -1363,6 +1414,23 @@ internal sealed partial class FlowOrchestratorEngine
                 Index = step.Index,
                 Inputs = new Dictionary<string, object?>(metadata.Inputs)
             };
+
+    /// <summary>
+    /// <see cref="IsRecordedTerminalAsync"/> after a failure that the next message of the step makes good as long as the step is not over. When the store does not answer either, that is taken
+    /// for granted: a message that came back to a step that waits would start a second chain of checks.
+    /// </summary>
+    private async Task<bool> HasEndedSinceAsync(Guid runId, string stepKey)
+    {
+        try
+        {
+            return await IsRecordedTerminalAsync(runId, stepKey).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not null)
+        {
+            // Any failure. The one before it has been logged.
+            return false;
+        }
+    }
 
     /// <summary>Whether the store has a terminal status for a step. One keyed read of one row, after a failed or refused write only.</summary>
     private async Task<bool> IsRecordedTerminalAsync(Guid runId, string stepKey)

@@ -34,6 +34,8 @@
     <Compile Include="..\..\shared\StoreEngineRig.cs" Link="Shared\StoreEngineRig.cs" />
     <Compile Include="..\..\shared\FrontierStoreContract.cs" Link="Shared\FrontierStoreContract.cs" />
     <Compile Include="..\..\shared\RunTransitionStoreContract.cs" Link="Shared\RunTransitionStoreContract.cs" />
+    <Compile Include="..\..\shared\RunTransitionStoreContract.Signals.cs" Link="Shared\RunTransitionStoreContract.Signals.cs" />
+    <Compile Include="..\..\shared\RunTransitionStoreContract.Sweeps.cs" Link="Shared\RunTransitionStoreContract.Sweeps.cs" />
     <Compile Include="..\..\shared\ManifestPinStoreContract.cs" Link="Shared\ManifestPinStoreContract.cs" />
   </ItemGroup>
 

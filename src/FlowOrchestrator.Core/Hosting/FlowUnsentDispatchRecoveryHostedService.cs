@@ -19,7 +19,7 @@ namespace FlowOrchestrator.Core.Hosting;
 /// The engine records the ledger row first and annotates it with the runtime's job/message id once the
 /// runtime accepts the step. A row still without an id after
 /// <see cref="FlowRunControlOptions.UnsentDispatchTimeout"/> is leased through
-/// <see cref="IFlowRunStore.LeaseUnsentDispatchesAsync"/> and the step is enqueued again. Startup recovery
+/// <see cref="IFlowRunStore.LeaseUnsentDispatchesAsync(TimeSpan, int, CancellationToken)"/> and the step is enqueued again. Startup recovery
 /// (<see cref="FlowRunRecoveryHostedService"/>) cannot do this: it skips every ledgered key, and it runs
 /// only when a host starts, possibly before the row is old enough to be judged.
 /// </para>

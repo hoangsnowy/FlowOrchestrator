@@ -207,11 +207,10 @@ public sealed class PendingPathClaimOrderingTests
         // Act
         var ex = await Record.ExceptionAsync(() => RunStepAsync(engine));
 
-        // Assert — the failure propagates (so the runtime retries the job), the ledger is re-asserted
-        // after it, and the signal re-check is not attempted on a reschedule that never happened.
+        // Assert — the failure propagates (so the runtime retries the job), and the ledger is re-asserted
+        // after it.
         Assert.IsType<InvalidOperationException>(ex);
         Assert.Equal("record-dispatch", _calls[^1]);
-        Assert.DoesNotContain("read-waiter", _calls);
     }
 
     [Fact]
@@ -272,6 +271,9 @@ public sealed class PendingPathClaimOrderingTests
             });
         IStepInstance? resumed = null;
         CancellationToken resumeToken = default;
+        Guid renewed = default, noted = default;
+        _runStore.When(store => store.RenewDispatchAsync(Arg.Any<Guid>(), StepKey, Arg.Any<Guid>(), Arg.Any<CancellationToken>())).Do(call => renewed = call.ArgAt<Guid>(2));
+        _runStore.When(store => store.AnnotateDispatchAsync(Arg.Any<Guid>(), StepKey, Arg.Any<Guid>(), "job-2", Arg.Any<CancellationToken>())).Do(call => noted = call.ArgAt<Guid>(2));
         _dispatcher.EnqueueStepAsync(
                 Arg.Any<IExecutionContext>(), Arg.Any<IFlowDefinition>(),
                 Arg.Do<IStepInstance>(s => resumed = s), Arg.Do<CancellationToken>(t => resumeToken = t))
@@ -287,9 +289,12 @@ public sealed class PendingPathClaimOrderingTests
         await RunStepAsync(engine);
 
         // Assert — the waiter is read only after the claim is released (so it observes any delivery
-        // that saw the claim held), and the resume is a fresh instance due now, not the parked one.
+        // that saw the claim held), and before the step counts as sent: a process that ends in between leaves
+        // it to the sweep. The resume is a fresh instance due now, not the parked one, and takes the place of the daily look.
         var tail = _calls.SkipWhile(c => c != "release-claim").ToList();
-        Assert.Equal(["release-claim", "schedule", "read-waiter", "enqueue"], tail);
+        Assert.Equal(["release-claim", "read-waiter", "enqueue"], tail);
+        Assert.NotEqual(Guid.Empty, noted);
+        Assert.Equal(renewed, noted);
         Assert.NotNull(resumed);
         Assert.NotSame(_parkedInstance, resumed);
         Assert.Equal(StepKey, resumed!.Key);
@@ -325,12 +330,40 @@ public sealed class PendingPathClaimOrderingTests
         Assert.DoesNotContain("enqueue", _calls);
     }
 
+    /// <summary>
+    /// The message of the failed attempt has taken a step that an operator retries, and has found the waiter of that attempt. The retry removes it right after. Without a waiter no signal is
+    /// accepted; the next look registers a new one.
+    /// </summary>
     [Fact]
-    public async Task A_failing_waiter_re_check_is_logged_and_does_not_fail_the_step()
+    public async Task A_step_whose_waiter_is_gone_looks_again_soon()
     {
-        // Arrange — the reschedule already succeeded; the re-check is best-effort.
+        // Arrange
         _signalStore.GetWaiterAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
-            .ThrowsAsync(new InvalidOperationException("storage down"));
+            .Returns(new ValueTask<FlowSignalWaiter?>((FlowSignalWaiter?)null));
+        var delay = TimeSpan.Zero;
+        _dispatcher.When(d => d.ScheduleStepAsync(
+                Arg.Any<IExecutionContext>(), Arg.Any<IFlowDefinition>(), Arg.Any<IStepInstance>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>()))
+            .Do(call => delay = call.ArgAt<TimeSpan>(3));
+
+        // Act
+        await RunStepAsync(CreateEngine(withSignalStore: true));
+
+        // Assert
+        Assert.Equal(TimeSpan.FromSeconds(10), delay);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_failing_waiter_re_check_does_not_fail_the_step_which_looks_again_soon(bool isTimeoutOfTheClient)
+    {
+        // Arrange — the signal may have come while this invocation held the claim, and the handler wants to sleep for a day.
+        _signalStore.GetWaiterAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .ThrowsAsync(isTimeoutOfTheClient ? new TaskCanceledException("timeout of the client") : new InvalidOperationException("storage down"));
+        var delay = TimeSpan.Zero;
+        _dispatcher.When(d => d.ScheduleStepAsync(
+                Arg.Any<IExecutionContext>(), Arg.Any<IFlowDefinition>(), Arg.Any<IStepInstance>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>()))
+            .Do(call => delay = call.ArgAt<TimeSpan>(3));
         var engine = CreateEngine(withSignalStore: true);
 
         // Act
@@ -339,6 +372,7 @@ public sealed class PendingPathClaimOrderingTests
         // Assert
         Assert.Null(ex);
         Assert.Contains("schedule", _calls);
+        Assert.Equal(TimeSpan.FromSeconds(10), delay);
         Assert.DoesNotContain("enqueue", _calls);
         Assert.Contains(_logger.ReceivedCalls(), c =>
             c.GetMethodInfo().Name == nameof(ILogger.Log)

@@ -2,7 +2,7 @@ namespace FlowOrchestrator.Core.Storage;
 
 /// <summary>
 /// A dispatch-ledger row whose hand-off to the runtime never completed, leased to the caller by
-/// <see cref="IFlowRunStore.LeaseUnsentDispatchesAsync"/> so it can be re-delivered.
+/// <see cref="IFlowRunStore.LeaseUnsentDispatchesAsync(TimeSpan, int, CancellationToken)"/> so it can be re-delivered.
 /// </summary>
 /// <param name="RunId">The run the step belongs to.</param>
 /// <param name="FlowId">The flow the run executes; used to resolve the definition from the registry.</param>

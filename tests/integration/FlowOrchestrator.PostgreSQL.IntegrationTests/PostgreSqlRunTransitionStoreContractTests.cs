@@ -12,7 +12,7 @@ public sealed class PostgreSqlRunTransitionStoreContractTests(PostgreSqlFixture 
     internal override FrontierStores CreateStores()
     {
         var store = new PostgreSqlFlowRunStore(fixture.ConnectionString);
-        return new FrontierStores(store, store, store, new PostgreSqlOutputsRepository(fixture.ConnectionString));
+        return new FrontierStores(store, store, store, new PostgreSqlOutputsRepository(fixture.ConnectionString)) { Signals = new PostgreSqlFlowSignalStore(fixture.ConnectionString) };
     }
 
     /// <summary>

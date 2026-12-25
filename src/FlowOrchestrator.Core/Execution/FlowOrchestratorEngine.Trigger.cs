@@ -178,7 +178,7 @@ internal sealed partial class FlowOrchestratorEngine
                     new KeyValuePair<string, object?>("trigger_key", triggerContext.Trigger.Key));
             }
 
-            await PublishEventSafelyAsync(new RunStartedEvent
+            await _announcer.PublishAsync(new RunStartedEvent
             {
                 RunId = triggerContext.RunId,
                 FlowId = triggerContext.Flow.Id,

@@ -39,6 +39,10 @@ public interface IFlowSignalDispatcher
 /// which parks the job in the Scheduled set until the next <c>DelayedJobScheduler</c> tick
 /// (<c>BackgroundJobServerOptions.SchedulePollingInterval</c>, 15 seconds by default). Always delaying
 /// therefore turned a 500 ms intent into up to 15 seconds of observed resume latency.
+/// <para>
+/// A signal that was delivered wakes its step, whatever fails afterwards: the delivery marks the step's dispatch record as not sent yet, the nudge is noted there, and the sweep of
+/// unsent dispatches (<see cref="Hosting.FlowUnsentDispatchRecoveryHostedService"/>) sends the step when there is no such note after a minute.
+/// </para>
 /// </remarks>
 internal sealed class FlowSignalDispatcher : IFlowSignalDispatcher
 {
@@ -107,80 +111,107 @@ internal sealed class FlowSignalDispatcher : IFlowSignalDispatcher
         // threw before the resume nudge below — the step stayed parked until its timeout and every retry of
         // the signal was answered "already delivered". The stress harness measured 51 of 630 runs stranded
         // that way on SQL Server (0 on PostgreSQL). Cancellation is honoured nowhere after this point.
-        var result = await _signalStore.DeliverSignalAsync(runId, signalName.Trim(), payloadJson, CancellationToken.None).ConfigureAwait(false);
-        if (result.Status != SignalDeliveryStatus.Delivered || result.StepKey is null)
+        var token = Guid.NewGuid();
+        var result = await _signalStore.DeliverSignalAsync(runId, signalName.Trim(), payloadJson, token, CancellationToken.None).ConfigureAwait(false);
+        if (result.Status != SignalDeliveryStatus.Delivered || result.StepKey is not { } stepKey)
         {
             return result;
         }
 
-        // Header only — the sole field read below is run.FlowId. GetRunDetailAsync would issue three
-        // queries and pull every step and attempt row with their unbounded JSON columns, on a path
-        // that runs once per signal delivery.
-        var run = await _runStore.GetRunAsync(runId).ConfigureAwait(false);
-        if (run is null)
+        var isRecorded = result.IsDispatchRecorded || await TryRecordDispatchAsync(runId, stepKey, token).ConfigureAwait(false);
+        FlowRunRecord? run;
+        try
         {
-            return new SignalDeliveryResult(SignalDeliveryStatus.NotFound, null, null);
-        }
-
-        // Record the parked-step wait time: from waiter registration to signal delivery.
-        // GetWaiterAsync returns the persisted row including CreatedAt; DeliveredAt is set
-        // by DeliverSignalAsync above. Skip silently if telemetry was not registered.
-        if (_telemetry is not null && result.DeliveredAt is { } deliveredAt)
-        {
-            // CancellationToken.None: the signal is already durably delivered (line above), and `ct` is
-            // the HTTP request's RequestAborted. A SQL/PostgreSQL store honours it, so a client that
-            // disconnects here would throw before the resume dispatch below and strand the parked step
-            // until its timeout — the v1.26.1 / #188 failure class, reached through the telemetry read.
-            var waiter = await _signalStore.GetWaiterAsync(runId, result.StepKey, CancellationToken.None).ConfigureAwait(false);
-            if (waiter is not null)
+            // Header only — the sole field read below is run.FlowId. GetRunDetailAsync would issue three
+            // queries and pull every step and attempt row with their unbounded JSON columns, on a path
+            // that runs once per signal delivery.
+            run = await _runStore.GetRunAsync(runId).ConfigureAwait(false);
+            if (run is null)
             {
-                var waitMs = Math.Max(0, (deliveredAt - waiter.CreatedAt).TotalMilliseconds);
-                _telemetry.SignalWaitMs.Record(
-                    waitMs,
-                    new KeyValuePair<string, object?>("flow_id", run.FlowId.ToString()),
-                    new KeyValuePair<string, object?>("step_key", MetricStepKey.For(result.StepKey)),
-                    new KeyValuePair<string, object?>("signal_name", signalName));
+                return new SignalDeliveryResult(SignalDeliveryStatus.NotFound, null, null);
             }
+
+            await WakeAsync(run, stepKey, token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (isRecorded)
+        {
+            // The step's dispatch record says that it is to be sent, and the sweep of unsent dispatches does so. Up to 2.1 the caller got the exception, sent the
+            // signal again and was told that it had been delivered already, and nobody woke the step.
+            SignalLog.ResumeDispatchFailed(_logger, ex, runId, stepKey);
+            return result;
         }
 
+        await RecordWaitAsync(run, stepKey, signalName, result.DeliveredAt).ConfigureAwait(false);
+        return result;
+    }
+
+    /// <summary>Records the dispatch for a signal store that only delivers.</summary>
+    /// <param name="runId">The run.</param>
+    /// <param name="stepKey">The step whose signal has come.</param>
+    /// <param name="token">Tells this dispatch from every other one of the step.</param>
+    /// <returns><see langword="false"/> when the store has failed. The step can still be woken, but nobody will when that fails as well.</returns>
+    private async Task<bool> TryRecordDispatchAsync(Guid runId, string stepKey, Guid token)
+    {
+        try
+        {
+            // Whatever it answers: when somebody else has recorded the step in between, they send it.
+            _ = await _runStore.RenewDispatchAsync(runId, stepKey, token, CancellationToken.None).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex) when (ex is not null)
+        {
+            // Any failure. No token was passed, so a cancellation is the store's own timeout.
+            SignalLog.DispatchNotRecorded(_logger, ex, runId, stepKey);
+            return false;
+        }
+    }
+
+    /// <summary>Sends the step whose signal has come to the runtime, and notes that.</summary>
+    /// <param name="run">The run.</param>
+    /// <param name="stepKey">The step.</param>
+    /// <param name="token">The token its dispatch was recorded with.</param>
+    /// <remarks>
+    /// Whatever fails here, or is left out because this host does not know the flow, leaves the record as it is: not sent, for the sweep of unsent dispatches.
+    /// </remarks>
+    private async Task WakeAsync(FlowRunRecord run, string stepKey, Guid token)
+    {
         if (!_flows.TryGetFlow(run.FlowId, out var flow))
         {
-            return result;
+            return;
         }
 
         string stepType;
         IDictionary<string, object?> inputs;
-        if (flow.Manifest.Steps.FindStep(result.StepKey) is { } stepMeta)
+        if (flow.Manifest.Steps.FindStep(stepKey) is { } stepMeta)
         {
             stepType = stepMeta.Type;
             inputs = new Dictionary<string, object?>(stepMeta.Inputs);
         }
-        else if (await _runStore.GetStepAsync(runId, result.StepKey).ConfigureAwait(false) is { } parked)
+        else if (await _runStore.GetStepAsync(run.Id, stepKey).ConfigureAwait(false) is { } parked)
         {
             // This replica's manifest does not have the step: a deploy removed it, or this replica has not been
             // restarted yet. Wake it anyway, rebuilt from its own row, which holds what the parked message holds.
             // RunStepAsync then decides: a removed step is recorded Skipped and the run moves on, an unknown one is
-            // handed to a replica that has it. Without the nudge the accepted signal changes nothing until the step's
-            // safety-net delivery, up to 24 hours later.
+            // handed to a replica that has it.
             stepType = parked.StepType;
             inputs = StepInputsJson.Read(parked.InputJson);
         }
         else
         {
-            return result;
+            return;
         }
 
-        var ctx = new ExecutionContext { RunId = runId };
-        ctx.TriggerData = await _outputsRepository.GetTriggerDataAsync(runId).ConfigureAwait(false);
-        ctx.TriggerHeaders = await _outputsRepository.GetTriggerHeadersAsync(runId).ConfigureAwait(false);
+        var ctx = new ExecutionContext { RunId = run.Id };
+        ctx.TriggerData = await _outputsRepository.GetTriggerDataAsync(run.Id).ConfigureAwait(false);
+        ctx.TriggerHeaders = await _outputsRepository.GetTriggerHeadersAsync(run.Id).ConfigureAwait(false);
 
         // The step's own scheduled check is still under way, and a second nudge may follow: the ones that come too late end at once.
         inputs[FlowOrchestratorEngine.RecheckInput] = true;
-        var mustDelay = await RequiresDelayedResumeAsync(runId, result.StepKey).ConfigureAwait(false);
+        var mustDelay = await RequiresDelayedResumeAsync(run.Id, stepKey).ConfigureAwait(false);
 
-        var step = new StepInstance(result.StepKey, stepType)
+        var step = new StepInstance(stepKey, stepType)
         {
-            RunId = runId,
+            RunId = run.Id,
             ScheduledTime = mustDelay ? DateTimeOffset.UtcNow + ResumeDelay : DateTimeOffset.UtcNow,
             Inputs = inputs
         };
@@ -191,31 +222,52 @@ internal sealed class FlowSignalDispatcher : IFlowSignalDispatcher
         // the moment the caller disconnects or the response flushes. InMemoryStepDispatcher drops the
         // token inside ScheduleStepAsync for exactly this reason (the v1.26.1 "WaitForSignal never
         // resumes" regression), but EnqueueStepAsync honours it — a cancelled token there fails the
-        // channel write and strands the step until its safety-net invocation, up to 24 hours away
-        // when the step declares no timeout. Dropping the token here covers every dispatcher.
-        try
+        // channel write and strands the step until somebody else wakes it. Dropping the token here covers every dispatcher.
+        if (mustDelay)
         {
-            if (mustDelay)
-            {
-                await _dispatcher.ScheduleStepAsync(ctx, flow, step, ResumeDelay, CancellationToken.None).ConfigureAwait(false);
-            }
-            else
-            {
-                await _dispatcher.EnqueueStepAsync(ctx, flow, step, CancellationToken.None).ConfigureAwait(false);
-            }
-        }
-        // Filtered rather than a bare catch-all: the nudge is dispatched with CancellationToken.None,
-        // so an OperationCanceledException here is not a caller walking away — it is a genuine fault
-        // in the runtime adapter, and swallowing it would hide the one case worth surfacing.
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            // Best-effort: the delivery itself succeeded, so the caller is told Delivered either way.
-            // Log loudly — the blast radius of a lost nudge is a step parked until its safety net,
-            // which is 24 hours when no timeoutSeconds is configured.
-            SignalLog.ResumeDispatchFailed(_logger, ex, runId, result.StepKey, mustDelay);
+            // Not noted as sent. The invocation that has the step can keep it for longer than the delay, and this message then comes too early. That invocation looks
+            // for the signal itself once it lets go of the step (FlowOrchestratorEngine.NextLookAsync); when it ends before that, the sweep sends the step.
+            await _dispatcher.ScheduleStepAsync(ctx, flow, step, ResumeDelay, CancellationToken.None).ConfigureAwait(false);
+            return;
         }
 
-        return result;
+        var jobId = await _dispatcher.EnqueueStepAsync(ctx, flow, step, CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            await _runStore.AnnotateDispatchAsync(run.Id, stepKey, token, DispatchLedgerMarker.For(jobId), CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not null)
+        {
+            // Any failure: the step is on its way. Should it still wait after a minute, it is sent once more, and one of the two ends at once.
+            SignalLog.DispatchNotNoted(_logger, ex, run.Id, stepKey);
+        }
+    }
+
+    /// <summary>Measures how long the step has waited, from the registration of its waiter to the delivery. Nothing depends on it.</summary>
+    private async Task RecordWaitAsync(FlowRunRecord run, string stepKey, string signalName, DateTimeOffset? deliveredAt)
+    {
+        if (_telemetry is null || deliveredAt is not { } delivered)
+        {
+            return;
+        }
+
+        try
+        {
+            var waiter = await _signalStore.GetWaiterAsync(run.Id, stepKey, CancellationToken.None).ConfigureAwait(false);
+            if (waiter is not null)
+            {
+                _telemetry.SignalWaitMs.Record(
+                    Math.Max(0, (delivered - waiter.CreatedAt).TotalMilliseconds),
+                    new KeyValuePair<string, object?>("flow_id", run.FlowId.ToString()),
+                    new KeyValuePair<string, object?>("step_key", MetricStepKey.For(stepKey)),
+                    new KeyValuePair<string, object?>("signal_name", signalName));
+            }
+        }
+        catch (Exception ex) when (ex is not null)
+        {
+            // Any failure: the signal is delivered and the step is on its way, and the caller is to be told so.
+            SignalLog.WaitNotMeasured(_logger, ex, run.Id, stepKey);
+        }
     }
 
     /// <summary>
@@ -231,9 +283,8 @@ internal sealed class FlowSignalDispatcher : IFlowSignalDispatcher
     /// The step registers its waiter — which is what makes a delivery possible at all — a few
     /// milliseconds before the engine releases the execution claim on the Pending path. A resume
     /// enqueued inside that window loses <see cref="IFlowRunRuntimeStore.TryClaimStepAsync"/> and is
-    /// dropped silently, stranding the step until its parked safety-net invocation fires. Detecting
-    /// the window costs one claim read and lets every other delivery — the overwhelming majority,
-    /// where the step has been parked for seconds or longer — resume immediately.
+    /// dropped silently. Detecting the window costs one claim read and lets every other delivery — the
+    /// overwhelming majority, where the step has been parked for seconds or longer — resume immediately.
     /// </remarks>
     private async ValueTask<bool> RequiresDelayedResumeAsync(Guid runId, string stepKey)
     {
@@ -243,11 +294,9 @@ internal sealed class FlowSignalDispatcher : IFlowSignalDispatcher
             // the run's claim set grows with every executed step and would be O(n) per delivery.
             return await _runtimeStore.IsStepClaimedAsync(runId, stepKey).ConfigureAwait(false);
         }
-        // Filtered for the same reason as the dispatch catch above: this read takes no cancellation
-        // token, so an OperationCanceledException would signal a fault worth propagating rather than
-        // a caller that gave up.
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not null)
         {
+            // Any failure. No token was passed, so a cancellation is the store's own timeout.
             // Unreadable claim state is not worth racing over, so take the safe path — but say so.
             // A persistently failing claim store would otherwise silently reinstate the very latency
             // this class exists to remove, indistinguishable from the original bug.

@@ -6,8 +6,9 @@ namespace FlowOrchestrator.Core.Storage;
 /// <param name="RunId">The run owning the step.</param>
 /// <param name="StepKey">The claimed step.</param>
 /// <param name="Fence">
-/// Monotonic token of this acquisition: <c>1</c> for the first claim of the step, raised by one every time an
-/// expired lease is taken over. Every write made on the lease's behalf is accepted only while the stored fence
+/// Monotonic token of this acquisition: <c>1</c> for the first claim of the step, raised by one with every later
+/// one: another look at a step that waits, an operator's retry, or an expired lease that is taken over. Every write
+/// made on the lease's behalf is accepted only while the stored fence
 /// still equals this value, so a worker whose lease was taken over cannot overwrite the new owner's work.
 /// </param>
 /// <remarks>

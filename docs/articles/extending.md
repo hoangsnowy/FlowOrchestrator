@@ -27,6 +27,8 @@ What the engine relies on, whatever the database:
   Otherwise a worker that is late can mark a retry as sent that the queue refused. Implement all of these or none.
 - **A step that waits always has a record** (`RenewDispatchAsync`, since 2.2): one write puts the record of its next check in the place of the last one. Whoever finds no
   record sends the step as well.
+- **A signal and the record that its step is to be sent are one write** (`IFlowSignalStore.DeliverSignalAsync` with a `dispatchToken`, since 2.2), if the signals are in the same
+  database. Otherwise a process that ends in between leaves a step asleep whose signal has come.
 - **Step leases (`TryAcquireStepLeaseAsync`) and claims (`TryClaimStepAsync`) are exclusive.** At most one
   worker executes a step at a time; a lease that is not renewed expires, so another worker can take a step
   whose worker died. This is what makes "execute once" hold.

@@ -58,11 +58,11 @@ internal static partial class EngineLog
     [LoggerMessage(EventId = 3007, Level = LogLevel.Information, Message = "Pending reschedule for step {StepKey} found its dispatch-ledger row already recorded by another party; dispatching the next attempt anyway (the execution claim absorbs a duplicate).")]
     public static partial void PendingRescheduleLedgerTaken(ILogger logger, string stepKey);
 
-    [LoggerMessage(EventId = 3008, Level = LogLevel.Information, Message = "Step {StepKey} received its signal while this invocation held the execution claim; enqueued an immediate resume.")]
+    [LoggerMessage(EventId = 3008, Level = LogLevel.Information, Message = "Step {StepKey} received its signal while this invocation held the execution claim; it is sent again at once.")]
     public static partial void ResumedSignalDeliveredWhileClaimed(ILogger logger, string stepKey);
 
-    [LoggerMessage(EventId = 3009, Level = LogLevel.Warning, Message = "Could not re-check the signal waiter for parked step {StepKey}; a signal delivered while it held its claim will wake it at its safety-net invocation instead.")]
-    public static partial void SignalRecheckFailed(ILogger logger, Exception ex, string stepKey);
+    [LoggerMessage(EventId = 3009, Level = LogLevel.Warning, Message = "Could not re-check the signal waiter for parked step {StepKey}; a signal may have been delivered while it held its claim. The step looks again in {DelaySeconds} s.")]
+    public static partial void SignalRecheckFailed(ILogger logger, Exception ex, string stepKey, double delaySeconds);
 
     [LoggerMessage(EventId = 3010, Level = LogLevel.Warning, Message = "Could not release the execution claim on step {StepKey} after its Pending hand-off failed; the step stays claimed until the run timeout sweep closes the run.")]
     public static partial void ClaimReleaseAfterFailedHandOffFailed(ILogger logger, Exception ex, string stepKey);

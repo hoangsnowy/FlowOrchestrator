@@ -1068,7 +1068,9 @@ public static partial class DashboardServiceCollectionExtensions
                 }
             }
 
-            if (!closedImmediately)
+            if (closedImmediately)
+                await RunCompletionAnnouncement.PublishAsync(services, runId, "Cancelled");
+            else
                 await WakeParksAsync(http, runId);
 
             await WriteJsonAsync(http.Response,new

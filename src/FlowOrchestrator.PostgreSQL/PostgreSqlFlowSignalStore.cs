@@ -11,7 +11,7 @@ namespace FlowOrchestrator.PostgreSQL;
 internal sealed class PostgreSqlFlowSignalStore : IFlowSignalStore
 {
     /// <summary>
-    /// Upper bound on update / re-read rounds in <see cref="DeliverSignalAsync"/>. Each extra round only
+    /// Upper bound on update / re-read rounds in <see cref="DeliverSignalAsync(Guid, string, string, CancellationToken)"/>. Each extra round only
     /// happens when a concurrent delivery took the oldest waiter first, so it is bounded by the number of
     /// waiters registered for one signal name on one run.
     /// </summary>
@@ -51,14 +51,61 @@ internal sealed class PostgreSqlFlowSignalStore : IFlowSignalStore
                 cancellationToken: ct)).ConfigureAwait(false);
     }
 
-    public async ValueTask<SignalDeliveryResult> DeliverSignalAsync(
-        Guid runId,
-        string signalName,
-        string payloadJson,
-        CancellationToken ct = default)
+    /// <inheritdoc/>
+    public ValueTask<SignalDeliveryResult> DeliverSignalAsync(Guid runId, string signalName, string payloadJson, CancellationToken ct = default)
+        => DeliverAsync(runId, signalName, payloadJson, dispatchToken: null, ct);
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// One statement, which changes the waiter and the step's row in <c>flow_step_dispatches</c>. A row that is only committed while the statement runs is not seen, and the result says that nothing
+    /// was recorded.
+    /// </remarks>
+    public ValueTask<SignalDeliveryResult> DeliverSignalAsync(Guid runId, string signalName, string payloadJson, Guid dispatchToken, CancellationToken ct)
+        => DeliverAsync(runId, signalName, payloadJson, dispatchToken, ct);
+
+    private const string DeliveredSql = """
+        target AS (
+            SELECT run_id, step_key
+            FROM flow_signal_waiters
+            WHERE run_id = @RunId
+              AND lower(signal_name) = lower(@SignalName)
+              AND delivered_at IS NULL
+              AND (expires_at IS NULL OR expires_at > NOW())
+            ORDER BY created_at
+            LIMIT 1
+            FOR UPDATE
+        ),
+        delivered AS (
+            UPDATE flow_signal_waiters w
+            SET delivered_at = NOW(),
+                payload_json = @PayloadJson
+            FROM target
+            WHERE w.run_id = target.run_id AND w.step_key = target.step_key
+            RETURNING w.step_key, w.delivered_at
+        )
+        """;
+
+    private const string DeliverSql = $"""
+        WITH {DeliveredSql}
+        SELECT step_key AS StepKey, delivered_at AS DeliveredAt, FALSE AS IsDispatchRecorded FROM delivered;
+        """;
+
+    private const string DeliverAndRecordSql = $"""
+        WITH {DeliveredSql},
+        recorded AS (
+            UPDATE flow_step_dispatches d
+            SET dispatched_at = NOW(), dispatch_job_id = NULL, dispatch_token = @DispatchToken
+            FROM delivered
+            WHERE d.run_id = @RunId AND d.step_key = delivered.step_key
+            RETURNING d.step_key
+        )
+        SELECT step_key AS StepKey, delivered_at AS DeliveredAt, EXISTS (SELECT 1 FROM recorded) AS IsDispatchRecorded FROM delivered;
+        """;
+
+    private async ValueTask<SignalDeliveryResult> DeliverAsync(Guid runId, string signalName, string payloadJson, Guid? dispatchToken, CancellationToken ct)
     {
         await using var conn = new NpgsqlConnection(_connectionString);
-        var args = new { RunId = runId, SignalName = signalName, PayloadJson = payloadJson };
+        var args = new { RunId = runId, SignalName = signalName, PayloadJson = payloadJson, DispatchToken = dispatchToken };
 
         // Signal names match case-insensitively, like InMemoryFlowSignalStore (OrdinalIgnoreCase) and
         // SQL Server (case-insensitive collation). lower() on the column cannot seek
@@ -79,32 +126,11 @@ internal sealed class PostgreSqlFlowSignalStore : IFlowSignalStore
             // deadline. Before it, a signal landing between the deadline and the step's safety-net invocation
             // resumed the step past its timeout.
             var delivered = await conn.QueryFirstOrDefaultAsync<DeliveryRow>(
-                new CommandDefinition(
-                    """
-                    WITH target AS (
-                        SELECT run_id, step_key
-                        FROM flow_signal_waiters
-                        WHERE run_id = @RunId
-                          AND lower(signal_name) = lower(@SignalName)
-                          AND delivered_at IS NULL
-                          AND (expires_at IS NULL OR expires_at > NOW())
-                        ORDER BY created_at
-                        LIMIT 1
-                        FOR UPDATE
-                    )
-                    UPDATE flow_signal_waiters w
-                    SET delivered_at = NOW(),
-                        payload_json = @PayloadJson
-                    FROM target
-                    WHERE w.run_id = target.run_id AND w.step_key = target.step_key
-                    RETURNING w.step_key AS StepKey, w.delivered_at AS DeliveredAt;
-                    """,
-                    args,
-                    cancellationToken: ct)).ConfigureAwait(false);
+                new CommandDefinition(dispatchToken is null ? DeliverSql : DeliverAndRecordSql, args, cancellationToken: ct)).ConfigureAwait(false);
 
             if (delivered is { StepKey: { } key, DeliveredAt: { } deliveredAt })
             {
-                return new SignalDeliveryResult(SignalDeliveryStatus.Delivered, key, deliveredAt);
+                return new SignalDeliveryResult(SignalDeliveryStatus.Delivered, key, deliveredAt) { IsDispatchRecorded = delivered.IsDispatchRecorded };
             }
 
             // No update happened — classify what is there. Ranked live-undelivered, expired-undelivered,
@@ -185,6 +211,7 @@ internal sealed class PostgreSqlFlowSignalStore : IFlowSignalStore
     {
         public string? StepKey { get; set; }
         public DateTimeOffset? DeliveredAt { get; set; }
+        public bool IsDispatchRecorded { get; set; }
     }
 
     private sealed class ClassifyRow

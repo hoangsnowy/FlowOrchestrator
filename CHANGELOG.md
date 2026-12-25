@@ -73,6 +73,72 @@ start of the step failed in the database. Each dispatch has a token of its own n
 - **If you wrote your own store,** it goes on working as before. To get the fix, override the overloads of `TryRecordDispatchAsync`, `AnnotateDispatchAsync` and `ReleaseDispatchAsync`
   that take a token, keep `StepRetry.DispatchToken`, and return the token of each row you lease in `UnsentDispatch.DispatchToken`. All or none of them. **If you wrap a built-in store,** forward them.
 
+### Fixed — a signal could be accepted and not wake its step
+
+A signal is stored first, and then the waiting step is sent to the queue. When the database or the queue failed between the two, or the process ended, the `WaitForSignal` step slept on: until its timeout, or for 24
+hours without one. Sending the signal again did not help, because the answer was that it had been delivered already. Now the step's dispatch record is marked as "not sent yet" in the transaction that
+stores the signal, and the sweep of unsent dispatches wakes the step after about a minute if nobody else has. That also covers a host that takes the signal and does not know the flow. This affected 2.1.0
+and before on every runtime and store. In a simulation in which calls fail or processes die, 1 to 2.5 % of the runs slept.
+
+- **`IFlowSignalDispatcher.DispatchAsync` no longer throws once the signal is stored.** It answers `Delivered`, and the step wakes. When it does throw, send the signal again.
+- As long as hosts of 2.1 take signals, this can still happen.
+- **If you wrote your own signal store,** it goes on working, with a smaller gap: only a process that ends right after the delivery leaves the step asleep. To close it, override
+  `IFlowSignalStore.DeliverSignalAsync` with the `dispatchToken`. **If you wrap a built-in store,** forward it.
+
+### Fixed — a host without the flow delayed the recovery of its steps
+
+Every host sweeps for steps that were never sent, and for those whose worker has died. A host that did not know the flow, such as one that only serves the dashboard, took such a step as well, could not send it, and
+kept it from the others for a minute, again and again. In a simulation of one host with the flow and one without it, half of the steps waited more than 2 minutes, and the worst of 400 waited 7. With three hosts
+without the flow, the worst waited 12. A host now only sweeps for the flows it has registered. This affected 2.0 and 2.1 on every store, and it goes on for as long as a host with one of these versions, and without
+the flow, is running.
+
+- **If you wrote your own store,** override `IFlowRunStore.LeaseUnsentDispatchesAsync` and `IFlowRunRuntimeStore.LeaseExpiredStepLeasesAsync` with `registeredFlowIds`. **If you wrap a built-in store,** forward them.
+
+### Fixed — on SQL Server, two sweeps read far more than they had to
+
+Twice a minute, every host looks for steps that were never sent, and for those whose worker has died. Both looks are meant to read a small index that is nearly always empty. SQL Server has no statistics of an empty
+index of that kind, and read every active run or the whole history of steps instead: with a million steps up to 16,000 pages and 0.2 seconds of CPU time for each look. It now reads 3 pages, however long the
+history is. This affected 2.0 and 2.1 on SQL Server.
+
+- **The indexes `IX_FlowStepDispatches_Unsent` and `IX_FlowStepLeases_Live` have to exist, and under these names.** The sweeps fail without them. A host that starts creates them again when somebody has dropped them,
+  for example because they looked unused. If you manage the schema yourself, check both before you upgrade.
+
+### Fixed — a step taken over from a dead worker could be left alone
+
+When the database failed just as another worker took the step over, and the queue then gave its message up, nobody had the step any more, and the run stayed `Running`. The sweep for unsent steps now sends it
+again after about a minute. This affected 2.0 and 2.1, and was found by reading the code.
+
+### Fixed — a warning that a worker had died, for every look at a waiting step
+
+Each look at a step that polls, each wake-up by a signal and each retry logged warning 3030, that the worker of the step had stopped renewing its lease, and set the tag `flow.step.lease_taken_over`. No worker had
+died. Both now come only when a step has really been taken over. This affected 2.0 and 2.1.
+
+### Fixed — the end of some runs was not announced
+
+`run.completed` and the counter `flow_runs_completed` were missing for runs that startup recovery completes, and for those that *Cancel* on the dashboard ends at once because nobody works on them. A custom
+`IFlowEventNotifier` that waits for the end of a run never heard of it. `step.completed` was missing for a loop that startup recovery ends. This affected 2.1.0 and before.
+
+### Fixed — a ForEach could lose one of the steps that an iteration begins with
+
+This needs a loop body with two or more steps without `RunAfter`. When the queue failed between two of them, the message that was to send the rest could be replaced by that of an operator's retry, and nobody sent the
+missing step: the loop stayed `Running`. The next step of the iteration that ends now sends it. This affected 2.1.0 and before, and was found by simulation, once in about 100,000 runs.
+
+### Fixed — a run could stay Running after the retry of a step that waits
+
+When the attempt that an operator retries has failed half way through what follows from it, the retry finishes that. Twice it did not. A `WaitForSignal` step that was woken by its signal did not know that it had been
+retried. And when finishing failed because of the database, the worker counted on the next look at the step, which could have been over by then. This affected 2.1.0 and before, and was found by simulation, each once in
+100,000 runs or less in which calls fail.
+
+A retried `WaitForSignal` could also wait for up to 24 hours without accepting its signal, answered as "not found", when a late message of the failed attempt ran it at the same moment. It now looks again after 10 seconds
+and accepts the signal from then on.
+
+### Fixed — a ForEach could stop when a skipped step had been recorded by another host
+
+During a rolling deploy that changes a flow, a host can record a step of an iteration as skipped just while the step before it ends on another host. When the first host then failed before it had gone on, its message
+could be delivered to a host whose version of the flow does not have the loop, and the second host left the rest to the first: the next iteration never started, and the loop stayed `Running`. The step that ends now
+goes on from a skip that it finds recorded already, as it did from one that it was about to record itself. The same holds for the steps that a deploy adds to an iteration that is under way. This affected 2.1.0 and
+before, and was found by simulation and review.
+
 ### Fixed — a loop could stay Running after the retry of a step that polls
 
 A step that polls failed inside a `ForEach`, and the database failed as well before everything that follows from the failure had been sent. When an operator then retried the step, and the

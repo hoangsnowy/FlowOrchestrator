@@ -4,7 +4,7 @@ using FlowOrchestrator.InMemory;
 namespace FlowOrchestrator.InMemory.Tests;
 
 /// <summary>
-/// <see cref="InMemoryFlowRunStore.LeaseUnsentDispatchesAsync"/>: which dispatch-ledger rows count as a
+/// <see cref="InMemoryFlowRunStore.LeaseUnsentDispatchesAsync(TimeSpan, int, CancellationToken)"/>: which dispatch-ledger rows count as a
 /// hand-off that never returned, and that a lease is handed out once per timeout window.
 /// </summary>
 public sealed class InMemoryFlowRunStoreUnsentDispatchLeaseTests

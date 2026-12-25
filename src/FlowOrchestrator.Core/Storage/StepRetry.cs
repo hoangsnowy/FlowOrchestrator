@@ -29,7 +29,7 @@ public enum StepRetryReset
 
     /// <summary>
     /// The step was reset, and that it is to be sent was recorded in the same transaction: when the caller does not hand it to the
-    /// runtime, <see cref="IFlowRunStore.LeaseUnsentDispatchesAsync"/> finds it.
+    /// runtime, <see cref="IFlowRunStore.LeaseUnsentDispatchesAsync(TimeSpan, int, CancellationToken)"/> finds it.
     /// </summary>
     ResetAndRecorded
 }

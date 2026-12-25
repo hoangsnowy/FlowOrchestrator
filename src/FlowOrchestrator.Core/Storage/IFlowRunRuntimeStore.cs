@@ -242,6 +242,20 @@ public interface IFlowRunRuntimeStore
     Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeasesAsync(TimeSpan redeliveryBackoff, int maxCount);
 
     /// <summary>
+    /// <see cref="LeaseExpiredStepLeasesAsync(TimeSpan, int)"/> for the runs of some flows: those the caller can send.
+    /// </summary>
+    /// <param name="registeredFlowIds">The flows that are registered at the caller. None: nothing is selected.</param>
+    /// <param name="redeliveryBackoff">Minimum time between two redeliveries of the same expired lease.</param>
+    /// <param name="maxCount">Upper bound on the rows returned.</param>
+    /// <returns>The steps to hand to the runtime again.</returns>
+    /// <remarks>
+    /// As <see cref="IFlowRunStore.LeaseUnsentDispatchesAsync(IReadOnlyCollection{Guid}, TimeSpan, int, CancellationToken)"/>: a host that does not know the flow would only keep the step from one
+    /// that does. The default implementation selects the steps of every flow, as before 2.2.
+    /// </remarks>
+    Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeasesAsync(IReadOnlyCollection<Guid> registeredFlowIds, TimeSpan redeliveryBackoff, int maxCount)
+        => LeaseExpiredStepLeasesAsync(redeliveryBackoff, maxCount);
+
+    /// <summary>
     /// Atomically deletes every claim of <paramref name="runId"/> that has no step status row and was taken
     /// at least <paramref name="minimumAge"/> ago, together with the same keys' dispatch-ledger rows, and
     /// returns the keys it released.

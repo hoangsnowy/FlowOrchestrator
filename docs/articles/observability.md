@@ -202,8 +202,8 @@ LogEvents.StepSkipped                = 2003
 LogEvents.WhenEvaluationFailed       = 2005
 LogEvents.DispatchEnqueued           = 3000
 LogEvents.PendingRescheduleLedgerTaken       = 3007   // Pending reschedule found its ledger row taken; dispatched anyway (v1.33+)
-LogEvents.ResumedSignalDeliveredWhileClaimed = 3008   // signal found by the post-release re-check; resume enqueued (v1.33+)
-LogEvents.SignalRecheckFailed                = 3009   // post-release waiter re-check failed; step falls back to its safety net (v1.33+)
+LogEvents.ResumedSignalDeliveredWhileClaimed = 3008   // signal found by the post-release re-check; the step is sent again at once (v1.33+)
+LogEvents.SignalRecheckFailed                = 3009   // post-release waiter re-check failed; the step looks again after 10 s (v1.33+, before 2.2 at its safety net)
 // 3130 / 3132 = in-memory runtime: a step could not be handled and was given up until the next start (error) / is delivered again (warning, 2.2).
 LogEvents.StepLeaseTakenOver                 = 3030   // a delivery took over a step whose worker stopped renewing its lease (2.0) — warning
 LogEvents.StepLeaseLost                      = 3031   // an attempt found its lease taken over; its outcome was discarded (2.0) — warning
@@ -232,6 +232,12 @@ LogEvents.ParkTimedOut                       = 3049   // a run is ended because 
 // 7210 = SQL Server migration pass chosen as a deadlock victim (another host migrating or building an index
 //        online); the idempotent pass is retried, up to 5 times (2.0.1) — warning.
 //        These are emitted by internal source-generated loggers; filter on EventId.Id.
+
+// Signals (category FlowOrchestrator.Core.Execution.FlowSignalDispatcher): 4001 a signal was stored, but its step could not be woken now; the sweep of
+//        unsent dispatches sends it. 4002 the claim state was unreadable, the nudge is delayed. 4401 the store of the signals does not record
+//        that the step is to be sent, and doing so failed (2.2). 4402 the step was sent, but that could not be noted; it may be sent twice (2.2).
+//        4403 the wait is missing from the metrics (2.2) — debug.
+// 4300 = the dashboard completed a run itself (Cancel), and the event notifier threw when it was told (2.2) — warning.
 
 // Webhook hardening pipeline EventIds (4000–4099 reserved, v1.25+). These are emitted by the internal
 // FlowOrchestrator.Dashboard.Webhooks.Logging.WebhookLog — there is no public constant class, so filter

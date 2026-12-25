@@ -495,7 +495,7 @@ public interface IFlowRunStore
     /// <remarks>
     /// <para>
     /// The dispatch-ledger row is written anew, without a job id, instead of deleted. When the caller goes away before it has sent
-    /// the step, <see cref="LeaseUnsentDispatchesAsync"/> finds that row, and a sweep sends the step. It therefore has to accept a
+    /// the step, <see cref="LeaseUnsentDispatchesAsync(TimeSpan, int, CancellationToken)"/> finds that row, and a sweep sends the step. It therefore has to accept a
     /// step that is <c>Running</c> and that nobody has claimed: only a retry leaves a step like that.
     /// </para>
     /// <para>
@@ -641,7 +641,7 @@ public interface IFlowRunStore
     /// <param name="token">The token the dispatch was recorded with.</param>
     /// <param name="ct">Honoured before the record is removed; never after.</param>
     /// <remarks>
-    /// The runtime can take minutes to refuse a step. A sweep has sent it by then (<see cref="LeaseUnsentDispatchesAsync"/>), under the same token. The default
+    /// The runtime can take minutes to refuse a step. A sweep has sent it by then (<see cref="LeaseUnsentDispatchesAsync(TimeSpan, int, CancellationToken)"/>), under the same token. The default
     /// implementation ignores the token and always removes the record.
     /// </remarks>
     Task ReleaseDispatchAsync(Guid runId, string stepKey, Guid token, CancellationToken ct)
@@ -712,4 +712,19 @@ public interface IFlowRunStore
     /// </para>
     /// </remarks>
     Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(TimeSpan minimumAge, int maxCount, CancellationToken ct = default);
+
+    /// <summary>
+    /// <see cref="LeaseUnsentDispatchesAsync(TimeSpan, int, CancellationToken)"/> for the runs of some flows: those the caller can send.
+    /// </summary>
+    /// <param name="registeredFlowIds">The flows that are registered at the caller. None: nothing is leased.</param>
+    /// <param name="minimumAge">How long a row must have gone without a runtime job id to qualify.</param>
+    /// <param name="maxCount">Upper bound on the rows returned by one call.</param>
+    /// <param name="ct">Honoured before the lease is written; never after.</param>
+    /// <returns>The leased rows; empty when nothing qualifies.</returns>
+    /// <remarks>
+    /// The row of another flow stays as it is. Leased by a host that does not know the flow, it is stamped and not sent, and a host that does know it has to wait for the next window, in which
+    /// the first can be faster again. The default implementation leases the rows of every flow, as before 2.2.
+    /// </remarks>
+    Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(IReadOnlyCollection<Guid> registeredFlowIds, TimeSpan minimumAge, int maxCount, CancellationToken ct)
+        => LeaseUnsentDispatchesAsync(minimumAge, maxCount, ct);
 }

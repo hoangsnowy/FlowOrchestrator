@@ -16,6 +16,9 @@ internal sealed record FrontierStores(IFlowRunStore Run, IFlowRunRuntimeStore Ru
 {
     /// <summary>The run store in its role for pinned runs; every built-in one has it.</summary>
     public IFlowManifestPinStore Pins => (IFlowManifestPinStore)Run;
+
+    /// <summary>The signals that steps of the same database wait for; only set for the contracts that use them.</summary>
+    public IFlowSignalStore Signals { get; init; } = null!;
 }
 
 /// <summary>

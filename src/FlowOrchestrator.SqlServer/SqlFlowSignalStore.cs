@@ -11,7 +11,7 @@ namespace FlowOrchestrator.SqlServer;
 internal sealed class SqlFlowSignalStore : IFlowSignalStore
 {
     /// <summary>
-    /// Upper bound on update / re-read rounds in <see cref="DeliverSignalAsync"/>, as in the PostgreSQL store.
+    /// Upper bound on update / re-read rounds in <see cref="DeliverSignalAsync(Guid, string, string, CancellationToken)"/>, as in the PostgreSQL store.
     /// An extra round only happens when the follow-up read finds a live undelivered waiter the update did
     /// not take — a concurrent delivery or registration in between — so it is bounded by the number of
     /// waiters registered for one signal name on one run.
@@ -57,14 +57,63 @@ internal sealed class SqlFlowSignalStore : IFlowSignalStore
                 cancellationToken: ct)).ConfigureAwait(false);
     }
 
-    public async ValueTask<SignalDeliveryResult> DeliverSignalAsync(
-        Guid runId,
-        string signalName,
-        string payloadJson,
-        CancellationToken ct = default)
+    /// <inheritdoc/>
+    public ValueTask<SignalDeliveryResult> DeliverSignalAsync(Guid runId, string signalName, string payloadJson, CancellationToken ct = default)
+        => DeliverAsync(runId, signalName, payloadJson, dispatchToken: null, ct);
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// One round trip and one transaction, which changes the waiter and then the step's row in <c>FlowStepDispatches</c>. Repeated when it ends as a deadlock victim: nothing is delivered then.
+    /// </remarks>
+    public ValueTask<SignalDeliveryResult> DeliverSignalAsync(Guid runId, string signalName, string payloadJson, Guid dispatchToken, CancellationToken ct)
+        => DeliverAsync(runId, signalName, payloadJson, dispatchToken, ct);
+
+    private const string OldestWaiterSql = """
+        ;WITH target AS (
+            SELECT TOP (1) *
+            FROM [FlowSignalWaiters]
+            WHERE RunId = @RunId AND SignalName = @SignalName
+              AND DeliveredAt IS NULL
+              AND (ExpiresAt IS NULL OR ExpiresAt > SYSDATETIMEOFFSET())
+            ORDER BY CreatedAt
+        )
+        UPDATE target
+        """;
+
+    private const string DeliverSql = $"""
+        {OldestWaiterSql}
+        SET DeliveredAt = SYSDATETIMEOFFSET(),
+            PayloadJson = @PayloadJson
+        OUTPUT inserted.StepKey, inserted.DeliveredAt;
+        """;
+
+    // Variables, and not OUTPUT INTO a table variable: every call would create one in tempdb. With 64 senders at a time, that took 25 ms for the first signal and 36 ms for each one after it.
+    private const string DeliverAndRecordSql = $"""
+        SET XACT_ABORT ON;
+        DECLARE @StepKey NVARCHAR(256), @DeliveredAt DATETIMEOFFSET, @Recorded BIT = 0;
+        BEGIN TRANSACTION;
+
+        {OldestWaiterSql}
+        SET @StepKey = StepKey,
+            @DeliveredAt = DeliveredAt = SYSDATETIMEOFFSET(),
+            PayloadJson = @PayloadJson;
+
+        IF @StepKey IS NOT NULL
+        BEGIN
+            UPDATE FlowStepDispatches
+            SET DispatchedAt = SYSDATETIMEOFFSET(), DispatchJobId = NULL, DispatchToken = @DispatchToken
+            WHERE RunId = @RunId AND StepKey = @StepKey;
+            SET @Recorded = CASE WHEN @@ROWCOUNT > 0 THEN 1 ELSE 0 END;
+        END
+
+        COMMIT TRANSACTION;
+        SELECT @StepKey AS StepKey, @DeliveredAt AS DeliveredAt, @Recorded AS IsDispatchRecorded WHERE @StepKey IS NOT NULL;
+        """;
+
+    private async ValueTask<SignalDeliveryResult> DeliverAsync(Guid runId, string signalName, string payloadJson, Guid? dispatchToken, CancellationToken ct)
     {
         await using var conn = new SqlConnection(_connectionString);
-        var args = new { RunId = runId, SignalName = signalName, PayloadJson = payloadJson };
+        var args = new { RunId = runId, SignalName = signalName, PayloadJson = payloadJson, DispatchToken = dispatchToken };
 
         for (var attempt = 0; attempt < MaxDeliveryAttempts; attempt++)
         {
@@ -76,29 +125,13 @@ internal sealed class SqlFlowSignalStore : IFlowSignalStore
             // expired), so a recorded DeliveredAt is always earlier than the deadline and an expired waiter
             // neither takes the payload nor blocks a live one behind it. Before this filter a signal landing
             // between the deadline and the step's safety-net invocation resumed the step past its timeout.
-            var rows = await conn.QueryAsync<DeliveryRow>(
-                new CommandDefinition(
-                    """
-                    ;WITH target AS (
-                        SELECT TOP (1) *
-                        FROM [FlowSignalWaiters]
-                        WHERE RunId = @RunId AND SignalName = @SignalName
-                          AND DeliveredAt IS NULL
-                          AND (ExpiresAt IS NULL OR ExpiresAt > SYSDATETIMEOFFSET())
-                        ORDER BY CreatedAt
-                    )
-                    UPDATE target
-                    SET DeliveredAt = SYSDATETIMEOFFSET(),
-                        PayloadJson = @PayloadJson
-                    OUTPUT inserted.StepKey, inserted.DeliveredAt;
-                    """,
-                    args,
-                    cancellationToken: ct)).ConfigureAwait(false);
+            var command = new CommandDefinition(dispatchToken is null ? DeliverSql : DeliverAndRecordSql, args, cancellationToken: ct);
+            var rows = await SqlDeadlockRetry.RunAsync(() => conn.QueryAsync<DeliveryRow>(command)).ConfigureAwait(false);
 
             var delivered = rows.FirstOrDefault();
             if (delivered is { StepKey: { } stepKey, DeliveredAt: { } deliveredAt })
             {
-                return new SignalDeliveryResult(SignalDeliveryStatus.Delivered, stepKey, deliveredAt);
+                return new SignalDeliveryResult(SignalDeliveryStatus.Delivered, stepKey, deliveredAt) { IsDispatchRecorded = delivered.IsDispatchRecorded };
             }
 
             // No update happened — classify what is there. Ranked live-undelivered, expired-undelivered,
@@ -176,6 +209,7 @@ internal sealed class SqlFlowSignalStore : IFlowSignalStore
     {
         public string? StepKey { get; set; }
         public DateTimeOffset? DeliveredAt { get; set; }
+        public bool IsDispatchRecorded { get; set; }
     }
 
     private sealed class ClassifyRow

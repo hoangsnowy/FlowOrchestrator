@@ -994,22 +994,43 @@ internal sealed partial class SqlFlowRunStore :
     /// in-flight or stranded dispatches, not the size of the ledger. Ages are measured on
     /// <c>SYSDATETIMEOFFSET()</c>, the clock that stamped <c>DispatchedAt</c>.
     /// </remarks>
-    public async Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(TimeSpan minimumAge, int maxCount, CancellationToken ct = default)
+    public Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(TimeSpan minimumAge, int maxCount, CancellationToken ct = default)
+        => LeaseUnsentDispatchesOfAsync(flowIds: null, minimumAge, maxCount, ct);
+
+    /// <inheritdoc/>
+    public async Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(IReadOnlyCollection<Guid> registeredFlowIds, TimeSpan minimumAge, int maxCount, CancellationToken ct)
     {
-        if (maxCount <= 0)
+        var leased = new List<UnsentDispatch>();
+        foreach (var chunk in registeredFlowIds.Chunk(FlowIdsPerStatement))
         {
-            return [];
+            leased.AddRange(await LeaseUnsentDispatchesOfAsync(chunk, minimumAge, maxCount - leased.Count, ct).ConfigureAwait(false));
         }
 
-        ct.ThrowIfCancellationRequested();
-        await using var conn = new SqlConnection(_connectionString);
-        var ageMs = (int)Math.Clamp(minimumAge.TotalMilliseconds, 0, int.MaxValue);
-        var rows = await conn.QueryAsync<(Guid RunId, Guid FlowId, string StepKey, Guid Token)>(
-            """
+        return leased;
+    }
+
+    /// <summary>Ends a statement that is to begin with the index it names, and to look everything else up by key.</summary>
+    /// <remarks>
+    /// SQL Server has no statistics of a filtered index without rows, which is what the ones of the sweeps look like when all is well, and takes it for one that holds the whole table. Left to
+    /// itself, it began with the active runs or read the whole ledger, twice a minute: 16,000 pages for a million steps, in the place of three.
+    /// </remarks>
+    private const string FromTheIndexSql = " OPTION (LOOP JOIN, FORCE ORDER)";
+
+    private const string LeaseUnsentDispatchesSql = $"""
+            -- A step can be over although nobody has noted that it was sent: a WaitForSignal whose signal came as it went to sleep. No sweep has to look at its row again.
+            UPDATE TOP (1000) d
+            SET d.DispatchJobId = @StepIsOver
+            FROM FlowStepDispatches AS d WITH (ROWLOCK, READPAST, INDEX(IX_FlowStepDispatches_Unsent))
+            INNER JOIN FlowSteps AS s ON s.RunId = d.RunId AND s.StepKey = d.StepKey
+            WHERE d.DispatchJobId IS NULL
+              AND d.DispatchedAt <= DATEADD(MILLISECOND, -@AgeMs, SYSDATETIMEOFFSET())
+              AND s.Status NOT IN ('Pending', 'Running')
+            {FromTheIndexSql};
+
             UPDATE TOP (@MaxCount) d
             SET d.DispatchedAt = SYSDATETIMEOFFSET(), d.DispatchToken = COALESCE(d.DispatchToken, @NewToken)
             OUTPUT inserted.RunId, r.FlowId, inserted.StepKey, inserted.DispatchToken
-            FROM FlowStepDispatches AS d WITH (ROWLOCK, READPAST)
+            FROM FlowStepDispatches AS d WITH (ROWLOCK, READPAST, INDEX(IX_FlowStepDispatches_Unsent))
             INNER JOIN FlowRuns AS r ON r.Id = d.RunId
             WHERE d.DispatchJobId IS NULL
               AND d.DispatchedAt <= DATEADD(MILLISECOND, -@AgeMs, SYSDATETIMEOFFSET())
@@ -1020,9 +1041,31 @@ internal sealed partial class SqlFlowRunStore :
               AND NOT EXISTS (SELECT 1 FROM FlowStepParks AS p WHERE p.RunId = d.RunId AND p.StepKey = d.StepKey)
               AND NOT EXISTS (
                   SELECT 1 FROM FlowSteps AS s
-                  WHERE s.RunId = d.RunId AND s.StepKey = d.StepKey AND s.Status NOT IN ('Pending', 'Running'));
-            """,
-            new { MaxCount = maxCount, AgeMs = ageMs, NewToken = Guid.NewGuid() }).ConfigureAwait(false);
+                  WHERE s.RunId = d.RunId AND s.StepKey = d.StepKey AND s.Status NOT IN ('Pending', 'Running'))
+            """;
+
+    /// <summary>What the job id of a dispatch says that nobody has noted, and whose step is over.</summary>
+    private const string StepIsOverMarker = "(step is over)";
+
+    private async Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesOfAsync(Guid[]? flowIds, TimeSpan minimumAge, int maxCount, CancellationToken ct)
+    {
+        if (maxCount <= 0)
+        {
+            return [];
+        }
+
+        ct.ThrowIfCancellationRequested();
+        await using var conn = new SqlConnection(_connectionString);
+        var parameters = new
+        {
+            MaxCount = maxCount,
+            AgeMs = (int)Math.Clamp(minimumAge.TotalMilliseconds, 0, int.MaxValue),
+            NewToken = Guid.NewGuid(),
+            StepIsOver = StepIsOverMarker,
+            FlowIds = flowIds ?? []
+        };
+        var rows = await conn.QueryAsync<(Guid RunId, Guid FlowId, string StepKey, Guid Token)>(
+            LeaseUnsentDispatchesSql + (flowIds is null ? "" : OfTheseFlowsSql) + FromTheIndexSql, parameters).ConfigureAwait(false);
 
         var leased = new List<UnsentDispatch>();
         foreach (var (runId, flowId, stepKey, token) in rows)
@@ -1643,20 +1686,29 @@ internal sealed partial class SqlFlowRunStore :
     /// concurrent sweep on another replica skip rows this one holds. The candidate scan is served by the filtered
     /// index <c>IX_FlowStepLeases_Live</c>, so its cost follows the number of steps executing, not the history.
     /// </remarks>
-    public async Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeasesAsync(TimeSpan redeliveryBackoff, int maxCount)
+    public Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeasesAsync(TimeSpan redeliveryBackoff, int maxCount)
+        => LeaseExpiredStepLeasesOfAsync(flowIds: null, redeliveryBackoff, maxCount);
+
+    /// <inheritdoc/>
+    public async Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeasesAsync(IReadOnlyCollection<Guid> registeredFlowIds, TimeSpan redeliveryBackoff, int maxCount)
     {
-        if (maxCount <= 0)
+        var expired = new List<ExpiredStepLease>();
+        foreach (var chunk in registeredFlowIds.Chunk(FlowIdsPerStatement))
         {
-            return [];
+            expired.AddRange(await LeaseExpiredStepLeasesOfAsync(chunk, redeliveryBackoff, maxCount - expired.Count).ConfigureAwait(false));
         }
 
-        await using var conn = new SqlConnection(_connectionString);
-        var rows = await conn.QueryAsync<(Guid RunId, Guid FlowId, string StepKey)>(
-            """
+        return expired;
+    }
+
+    /// <summary>Ends the condition of a sweep that is only for the flows of its host.</summary>
+    private const string OfTheseFlowsSql = " AND r.FlowId IN @FlowIds";
+
+    private const string LeaseExpiredStepLeasesSql = """
             UPDATE TOP (@MaxCount) l
             SET l.RedeliveredAt = SYSDATETIMEOFFSET()
             OUTPUT inserted.RunId, r.FlowId, inserted.StepKey
-            FROM FlowStepLeases AS l WITH (ROWLOCK, READPAST)
+            FROM FlowStepLeases AS l WITH (ROWLOCK, READPAST, INDEX(IX_FlowStepLeases_Live))
             INNER JOIN FlowRuns AS r ON r.Id = l.RunId
             WHERE l.ExpiresAt IS NOT NULL
               AND l.ExpiresAt < SYSDATETIMEOFFSET()
@@ -1668,9 +1720,20 @@ internal sealed partial class SqlFlowRunStore :
               AND NOT EXISTS (SELECT 1 FROM FlowStepParks AS p WHERE p.RunId = l.RunId AND p.StepKey = l.StepKey)
               AND NOT EXISTS (
                   SELECT 1 FROM FlowSteps AS s
-                  WHERE s.RunId = l.RunId AND s.StepKey = l.StepKey AND s.Status NOT IN ('Running', 'Pending'));
-            """,
-            new { MaxCount = maxCount, BackoffMs = LeaseMilliseconds(redeliveryBackoff) }).ConfigureAwait(false);
+                  WHERE s.RunId = l.RunId AND s.StepKey = l.StepKey AND s.Status NOT IN ('Running', 'Pending'))
+            """;
+
+    private async Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeasesOfAsync(Guid[]? flowIds, TimeSpan redeliveryBackoff, int maxCount)
+    {
+        if (maxCount <= 0)
+        {
+            return [];
+        }
+
+        await using var conn = new SqlConnection(_connectionString);
+        var rows = await conn.QueryAsync<(Guid RunId, Guid FlowId, string StepKey)>(
+            LeaseExpiredStepLeasesSql + (flowIds is null ? "" : OfTheseFlowsSql) + FromTheIndexSql,
+            new { MaxCount = maxCount, BackoffMs = LeaseMilliseconds(redeliveryBackoff), FlowIds = flowIds ?? [] }).ConfigureAwait(false);
 
         var expired = new List<ExpiredStepLease>();
         foreach (var (runId, flowId, stepKey) in rows)

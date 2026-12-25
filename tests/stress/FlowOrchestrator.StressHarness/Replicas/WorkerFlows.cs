@@ -175,6 +175,21 @@ internal static class WorkerFlows
             ["end"] = Step(PauseStepHandler.TypeName, ["each"]),
         });
 
+    /// <summary><c>start → wait(WaitForSignal, no timeout) → finish</c>: a run whose signal has come and that nobody wakes sleeps for a day.</summary>
+    /// <returns>The flow.</returns>
+    public static StressFlow OutageSignal() => new(
+        new Guid("5f0e0000-0000-4000-8005-000000000003"), "StressOutageSignalFlow", Manual(), new StepCollection
+        {
+            ["start"] = Step(PauseStepHandler.TypeName, []),
+            ["wait"] = new StepMetadata
+            {
+                Type = WaitForSignalHandler.StepTypeName,
+                RunAfter = new RunAfterCollection { ["start"] = [StepStatus.Succeeded] },
+                Inputs = new Dictionary<string, object?> { ["signalName"] = StressFlows.SignalName },
+            },
+            ["finish"] = Step(PauseStepHandler.TypeName, ["wait"]),
+        });
+
     /// <summary>One <see cref="PauseStepHandler"/> step on a once-a-minute cron.</summary>
     /// <returns>The flow.</returns>
     public static StressFlow OutageCron() => new(
@@ -220,10 +235,10 @@ internal static class WorkerFlows
         "crash" => [Crash()],
         "mixed" => [Mixed(), Cron()],
         "cron" => [Cron()],
-        "outage" => [Outage(), OutageCron()],
+        "outage" => [Outage(), OutageCron(), OutageSignal()],
         "longwait" => [LongWaitIndefinite(version), LongWaitTimeout(version)],
         "deploy" => DeployVariants.Select((v, i) => Deploy(v, i, version)).ToList(),
-        "all" => [Crash(), Mixed(), Cron(), Outage(), OutageCron(), LongWaitIndefinite(version), LongWaitTimeout(version), .. DeployVariants.Select((v, i) => Deploy(v, i, version))],
+        "all" => [Crash(), Mixed(), Cron(), Outage(), OutageCron(), OutageSignal(), LongWaitIndefinite(version), LongWaitTimeout(version), .. DeployVariants.Select((v, i) => Deploy(v, i, version))],
         _ => throw new ArgumentException($"Unknown worker flow set '{set}'."),
     };
 

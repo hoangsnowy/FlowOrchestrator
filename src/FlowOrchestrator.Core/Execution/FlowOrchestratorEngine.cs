@@ -49,7 +49,7 @@ internal sealed partial class FlowOrchestratorEngine : IFlowOrchestrator, IRunTi
     private readonly FlowOrchestratorTelemetry _telemetry;
     private readonly ILogger<FlowOrchestratorEngine> _logger;
     private readonly WhenClauseEvaluator _whenEvaluator;
-    private readonly IFlowEventNotifier _eventNotifier;
+    private readonly LifecycleAnnouncer _announcer;
     private readonly IFlowSignalStore? _signalStore;
     private readonly StepLeaseKeeper? _leaseKeeper;
     private readonly string? _serverId;
@@ -115,7 +115,7 @@ internal sealed partial class FlowOrchestratorEngine : IFlowOrchestrator, IRunTi
         _observabilityOptions = observabilityOptions;
         _telemetry = telemetry;
         _logger = logger;
-        _eventNotifier = eventNotifier;
+        _announcer = new LifecycleAnnouncer(eventNotifier, telemetry, observabilityOptions, logger);
         _signalStore = signalStore;
         _leaseKeeper = leaseKeeper is { Duration: not null } ? leaseKeeper : null;
         // Stamped on every attempt this process starts, leases on or off: maps the attempt to its server.

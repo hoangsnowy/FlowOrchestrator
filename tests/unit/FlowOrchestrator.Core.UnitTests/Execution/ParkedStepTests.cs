@@ -190,8 +190,8 @@ public sealed class ParkedStepTests
     [Fact]
     public async Task ALateMessage_ThatFailedWhileItWentOnFromTheStep_DoesSoOnceTheVersionIsBack()
     {
-        // Arrange - two messages of one park. The first runs a, and before it goes on, the second goes on from a as well: it records the skip of c, which is therefore
-        // its to follow, and fails before it has sent e. Then the version is gone. In a loop, because nobody looks at the whole graph again before that has ended.
+        // Arrange - two messages of one park. The first runs a, and before it goes on, the second goes on from a as well: it records the skip of c. Neither can send e,
+        // which follows from that. Then the version is gone. In a loop, because nobody looks at the whole graph again before that has ended.
         var c = Work("a");
         c.RunAfter["a"] = new RunAfterCondition { Statuses = [StepStatus.Succeeded], When = "1 == 2" };
         var e = Work("c");
@@ -205,24 +205,25 @@ public sealed class ParkedStepTests
                 sim.OnCall = null;
                 sim.ShouldFail = static (call, after) => call == nameof(IFlowRunStore.TryRecordDispatchAsync) && !after;
                 sim.RunIndexAlone(1, 0);
-                sim.ShouldFail = null;
             }
 
             isOver = name == nameof(IFlowRunRuntimeStore.TryRecordLeasedStepCompleteAsync);
         };
         sim.RunIndexAlone(1, 0);
+        sim.ShouldFail = null;
         var stored = await RemoveVersionAsync(sim, runId);
         var before = (string.Join(",", sim.QueuedKeys), sim.Statuses(runId)["each.0.c"], sim.Statuses(runId).ContainsKey("each.0.e"));
 
         // Act
+        sim.RunIndexAlone(1, 0);
         sim.RunIndexAlone(1, 0);
         var meanwhile = string.Join(",", sim.QueuedKeys);
         ReplaceVersion(sim.Store, stored, stored);
         sim.Drain(workers: 1);
 
         // Assert
-        Assert.Equal(("each.0.a", StepStatus.Skipped, false), before);
-        Assert.Equal("each.0.a", meanwhile);
+        Assert.Equal(("each.0.a,each.0.a", StepStatus.Skipped, false), before);
+        Assert.Equal("each.0.a,each.0.a", meanwhile);
         Assert.Equal(["each.0.a", "each.0.e"], sim.Executions.Select(x => x.Key));
         Assert.Equal("Succeeded", sim.RunStatus(runId));
     }

@@ -3,6 +3,7 @@ using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Execution;
 using FlowOrchestrator.Core.Observability;
 using FlowOrchestrator.Core.Storage;
+using FlowOrchestrator.Core.Tests.Execution;
 using NSubstitute;
 
 namespace FlowOrchestrator.Core.Tests.Observability;
@@ -52,7 +53,7 @@ public sealed class SignalAndCronMetricsTests
         var createdAt = DateTimeOffset.UtcNow.AddSeconds(-5);
         var deliveredAt = DateTimeOffset.UtcNow;
 
-        var signalStore = Substitute.For<IFlowSignalStore>();
+        var signalStore = EngineTestStores.SignalStoreThatOnlyDelivers();
         signalStore.DeliverSignalAsync(runId, signalName, "{}", Arg.Any<CancellationToken>())
             .Returns(new ValueTask<SignalDeliveryResult>(new SignalDeliveryResult(SignalDeliveryStatus.Delivered, stepKey, deliveredAt)));
         signalStore.GetWaiterAsync(runId, stepKey, Arg.Any<CancellationToken>())
@@ -127,7 +128,7 @@ public sealed class SignalAndCronMetricsTests
         meterListener.Start();
 
         var runId = Guid.NewGuid();
-        var signalStore = Substitute.For<IFlowSignalStore>();
+        var signalStore = EngineTestStores.SignalStoreThatOnlyDelivers();
         signalStore.DeliverSignalAsync(runId, "approve", "{}", Arg.Any<CancellationToken>())
             .Returns(new ValueTask<SignalDeliveryResult>(new SignalDeliveryResult(SignalDeliveryStatus.Delivered, "wait", DateTimeOffset.UtcNow)));
 

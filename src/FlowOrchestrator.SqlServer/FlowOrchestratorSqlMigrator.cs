@@ -707,10 +707,12 @@ public sealed partial class FlowOrchestratorSqlMigrator : IHostedService, IDispo
                 [RedeliveredAt]  DATETIMEOFFSET   NULL,
                 CONSTRAINT PK_FlowStepLeases PRIMARY KEY ([RunId], [StepKey])
             );
-
-            -- Live leases only, for the expired-lease sweep: stays as small as the number of steps executing.
-            CREATE INDEX IX_FlowStepLeases_Live ON [FlowStepLeases]([ExpiresAt]) WHERE [ExpiresAt] IS NOT NULL;
         END
+
+        -- Live leases only, for the expired-lease sweep: stays as small as the number of steps executing. Not only
+        -- together with its table: the sweep names the index, and fails without it.
+        IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_FlowStepLeases_Live' AND object_id = OBJECT_ID(N'[FlowStepLeases]'))
+            CREATE INDEX IX_FlowStepLeases_Live ON [FlowStepLeases]([ExpiresAt]) WHERE [ExpiresAt] IS NOT NULL;
 
         IF NOT EXISTS (SELECT * FROM sys.tables WHERE name = 'FlowRunControls')
         BEGIN

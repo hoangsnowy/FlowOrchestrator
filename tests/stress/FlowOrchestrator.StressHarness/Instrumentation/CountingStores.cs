@@ -294,6 +294,15 @@ internal sealed class CountingFlowRunStore(IFlowRunStore inner, StoreCallCounter
     }
 
     /// <inheritdoc/>
+    public async Task<IReadOnlyList<UnsentDispatch>> LeaseUnsentDispatchesAsync(IReadOnlyCollection<Guid> registeredFlowIds, TimeSpan minimumAge, int maxCount, CancellationToken ct)
+    {
+        var t = StoreCallCounter.Begin();
+        IReadOnlyList<UnsentDispatch>? r = null;
+        try { return r = await inner.LeaseUnsentDispatchesAsync(registeredFlowIds, minimumAge, maxCount, ct).ConfigureAwait(false); }
+        finally { c.End(P + nameof(LeaseUnsentDispatchesAsync), t, r?.Count ?? 0); }
+    }
+
+    /// <inheritdoc/>
     public async Task<bool> IsStepDispatchedAsync(Guid runId, string stepKey)
     {
         var t = StoreCallCounter.Begin();
@@ -397,6 +406,15 @@ internal sealed class CountingFlowRunRuntimeStore(IFlowRunRuntimeStore inner, St
         var t = StoreCallCounter.Begin();
         IReadOnlyList<ExpiredStepLease>? r = null;
         try { return r = await inner.LeaseExpiredStepLeasesAsync(redeliveryBackoff, maxCount).ConfigureAwait(false); }
+        finally { c.End(P + nameof(LeaseExpiredStepLeasesAsync), t, r?.Count ?? 0); }
+    }
+
+    /// <inheritdoc/>
+    public async Task<IReadOnlyList<ExpiredStepLease>> LeaseExpiredStepLeasesAsync(IReadOnlyCollection<Guid> registeredFlowIds, TimeSpan redeliveryBackoff, int maxCount)
+    {
+        var t = StoreCallCounter.Begin();
+        IReadOnlyList<ExpiredStepLease>? r = null;
+        try { return r = await inner.LeaseExpiredStepLeasesAsync(registeredFlowIds, redeliveryBackoff, maxCount).ConfigureAwait(false); }
         finally { c.End(P + nameof(LeaseExpiredStepLeasesAsync), t, r?.Count ?? 0); }
     }
 
@@ -629,7 +647,7 @@ internal sealed class CountingFlowSignalStore(IFlowSignalStore inner, StoreCallC
     /// <summary>Operation name of <see cref="RegisterWaiterAsync"/>.</summary>
     public const string RegisterWaiterOp = P + nameof(RegisterWaiterAsync);
 
-    /// <summary>Operation name of <see cref="DeliverSignalAsync"/>.</summary>
+    /// <summary>Operation name of both deliveries.</summary>
     public const string DeliverSignalOp = P + nameof(DeliverSignalAsync);
 
     /// <inheritdoc/>
@@ -645,6 +663,14 @@ internal sealed class CountingFlowSignalStore(IFlowSignalStore inner, StoreCallC
     {
         var t = StoreCallCounter.Begin();
         try { return await inner.DeliverSignalAsync(runId, signalName, payloadJson, ct).ConfigureAwait(false); }
+        finally { c.End(DeliverSignalOp, t); }
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask<SignalDeliveryResult> DeliverSignalAsync(Guid runId, string signalName, string payloadJson, Guid dispatchToken, CancellationToken ct)
+    {
+        var t = StoreCallCounter.Begin();
+        try { return await inner.DeliverSignalAsync(runId, signalName, payloadJson, dispatchToken, ct).ConfigureAwait(false); }
         finally { c.End(DeliverSignalOp, t); }
     }
 

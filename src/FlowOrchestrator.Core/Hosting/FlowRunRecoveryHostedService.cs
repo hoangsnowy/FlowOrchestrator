@@ -4,6 +4,7 @@ using FlowOrchestrator.Core.Execution;
 using FlowOrchestrator.Core.Execution.Internal;
 using FlowOrchestrator.Core.Expressions;
 using FlowOrchestrator.Core.Hosting.Internal;
+using FlowOrchestrator.Core.Notifications;
 using FlowOrchestrator.Core.Observability;
 using FlowOrchestrator.Core.Storage;
 using Microsoft.Extensions.Hosting;
@@ -53,6 +54,7 @@ internal sealed class FlowRunRecoveryHostedService : IHostedService
     private readonly TimeSpan? _orphanedClaimTimeout;
     private readonly IRunManifestResolver? _manifests;
     private readonly IFlowManifestPinStore? _pinStore;
+    private readonly LifecycleAnnouncer _announcer;
 
     /// <summary>Initialises the recovery service with its dependencies.</summary>
     /// <param name="runStore">Run store the active runs and the dispatch ledger are read from.</param>
@@ -68,6 +70,9 @@ internal sealed class FlowRunRecoveryHostedService : IHostedService
     /// </param>
     /// <param name="manifests">Finds the version a pinned run is recovered on; without it every run is recovered on the registered manifest.</param>
     /// <param name="pinStore">Knows which steps are parked.</param>
+    /// <param name="eventNotifier">Who is told of the runs that this service completes; nobody when <see langword="null"/>.</param>
+    /// <param name="telemetry">Counts them.</param>
+    /// <param name="observability">Whether to count.</param>
     public FlowRunRecoveryHostedService(
         IFlowRunStore runStore,
         IEnumerable<IFlowRunRuntimeStore> runtimeStores,
@@ -78,8 +83,12 @@ internal sealed class FlowRunRecoveryHostedService : IHostedService
         ILogger<FlowRunRecoveryHostedService> logger,
         FlowRunControlOptions? runControlOptions = null,
         IRunManifestResolver? manifests = null,
-        IFlowManifestPinStore? pinStore = null)
+        IFlowManifestPinStore? pinStore = null,
+        IFlowEventNotifier? eventNotifier = null,
+        FlowOrchestratorTelemetry? telemetry = null,
+        FlowObservabilityOptions? observability = null)
     {
+        _announcer = new LifecycleAnnouncer(eventNotifier ?? NoopFlowEventNotifier.Instance, telemetry, observability ?? new FlowObservabilityOptions(), logger);
         _manifests = manifests;
         _pinStore = pinStore;
         _runStore = runStore;
@@ -126,6 +135,7 @@ internal sealed class FlowRunRecoveryHostedService : IHostedService
             _dispatcher,
             _outputsRepository,
             whenGate,
+            _announcer,
             _logger,
             _orphanedClaimTimeout,
             _pinStore);

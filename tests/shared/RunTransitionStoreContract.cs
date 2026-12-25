@@ -10,7 +10,7 @@ namespace FlowOrchestrator.Testing.Shared;
 /// everything it has to change at once (<see cref="IFlowRunStore.TryRetryStepAsync"/>). Since 2.2 also the start of an attempt
 /// (<see cref="IFlowRunStore.TryRecordLeasedStepStartAsync"/>), which only the holder of the step's lease records.
 /// </summary>
-public abstract class RunTransitionStoreContract
+public abstract partial class RunTransitionStoreContract
 {
     private const string Reason = StepSkipReasons.PrerequisitesUnmet;
 
