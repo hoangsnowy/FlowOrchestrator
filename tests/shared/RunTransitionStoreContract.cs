@@ -23,6 +23,9 @@ public abstract class RunTransitionStoreContract
     /// <summary>How many deadlocks the server has resolved so far; <c>0</c> for a store that cannot tell.</summary>
     protected virtual Task<long> DeadlocksAsync() => Task.FromResult(0L);
 
+    /// <summary>Waits until a lease of no length, taken just now, is over on the store's clock. That of SQL Server on Linux only moves on every 4 ms.</summary>
+    protected virtual Task WaitForTheClockAsync() => Task.Delay(20, TestContext.Current.CancellationToken);
+
     private static StepSkip Skip(Guid runId, string key = "b", bool takeOver = false) => new(runId, key, "Work", Reason)
     {
         RuledOutBy = new StepPrerequisite("a", StepStatus.Failed),
@@ -238,7 +241,7 @@ public abstract class RunTransitionStoreContract
         {
             var runId = await StartWithFailedStepAsync(stores);
             var slow = await stores.Runtime.TryAcquireStepLeaseAsync(runId, "b", "slow worker", TimeSpan.Zero);
-            await Task.Delay(2, TestContext.Current.CancellationToken);
+            await WaitForTheClockAsync();
 
             // Act
             var late = Task.Run(() => stores.Run.TryRecordLeasedStepStartAsync(slow!, "Work", null, null, null));
