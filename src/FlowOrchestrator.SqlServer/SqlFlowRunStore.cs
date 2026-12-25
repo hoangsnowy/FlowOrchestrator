@@ -261,26 +261,29 @@ internal sealed partial class SqlFlowRunStore :
             """;
 
     /// <inheritdoc/>
+    /// <remarks>
+    /// One round trip, one transaction. The UPDATE's predicate is the compare-and-swap: a second caller blocks on the first one's row lock and then re-reads a row that
+    /// is no longer Running. Repeated when SQL Server breaks it off: a retry of the step and a late start of it lock the step and its lease in opposite orders, and a call that waits
+    /// between the two can be the one to go. The token write, when on, runs after the commit and only for the winner.
+    /// </remarks>
     public async Task<bool> TryCompleteRunningStepAsync(Guid runId, string stepKey, string status, string? outputJson, string? errorMessage)
     {
-        await using var conn = new SqlConnection(_connectionString);
-
-        // One round trip, one transaction. The UPDATE's predicate is the compare-and-swap: a second
-        // caller blocks on the first one's row lock and then re-reads a row that is no longer Running.
-        // The token write, when on, runs after the commit and only for the winner.
         var tokens = _tokenIndex?.TokenizeStep(stepKey, errorMessage, outputJson);
-        var won = tokens is not null
-            ? await conn.ExecuteScalarAsync<int>(TryCompleteRunningStepSql + """
+        var sql = tokens is null ? TryCompleteRunningStepSql + "SELECT @Won;" : TryCompleteRunningStepSql + """
+                IF @Won > 0
+                BEGIN
+                """ + SqlServerRunSearchTokenIndex.InsertTokensOfRunSql + """
 
-                DECLARE @SearchStartedAt DATETIMEOFFSET = CASE WHEN @Won > 0 THEN (SELECT StartedAt FROM FlowRuns WHERE Id = @RunId) END;
-                DECLARE @SearchRunId UNIQUEIDENTIFIER = @RunId;
-                """ + SqlServerRunSearchTokenIndex.InsertTokensSql + """
+                END
 
                 SELECT @Won;
-                """,
-                new { RunId = runId, StepKey = stepKey, Status = status, OutputJson = outputJson, ErrorMessage = errorMessage, SearchTokens = tokens })
-            : await conn.ExecuteScalarAsync<int>(TryCompleteRunningStepSql + "SELECT @Won;",
-                new { RunId = runId, StepKey = stepKey, Status = status, OutputJson = outputJson, ErrorMessage = errorMessage });
+                """;
+        var parameters = new { RunId = runId, StepKey = stepKey, Status = status, OutputJson = outputJson, ErrorMessage = errorMessage, SearchTokens = tokens };
+        var won = await SqlDeadlockRetry.RunAsync(async () =>
+        {
+            await using var conn = new SqlConnection(_connectionString);
+            return await conn.ExecuteScalarAsync<int>(sql, parameters).ConfigureAwait(false);
+        }).ConfigureAwait(false);
 
         if (won > 0 && _externalIndex is { } index)
         {
@@ -1821,9 +1824,7 @@ internal sealed partial class SqlFlowRunStore :
         var sql = tokens is null ? TryRecordSkippedStepSql + "SELECT @Recorded;" : TryRecordSkippedStepSql + """
                 IF @Recorded = 1
                 BEGIN
-                    DECLARE @SearchStartedAt DATETIMEOFFSET = (SELECT StartedAt FROM FlowRuns WHERE Id = @RunId);
-                    DECLARE @SearchRunId UNIQUEIDENTIFIER = @RunId;
-                """ + SqlServerRunSearchTokenIndex.InsertTokensSql + """
+                """ + SqlServerRunSearchTokenIndex.InsertTokensOfRunSql + """
 
                 END
 

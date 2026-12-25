@@ -100,6 +100,36 @@ public sealed class SqlRunTransitionStoreContractTests(SqlServerFixture fixture)
         Assert.Equal("Running", await store.GetRunStatusAsync(runId));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheCallThatEndsALoop_IsRepeated_WhenSqlServerBreaksItOff(bool hasSearchIndex)
+    {
+        // Arrange - the call locks the step and then its attempt. Another session has the attempt, wants the step, and matters more.
+        var index = hasSearchIndex ? new SqlServerRunSearchTokenIndex(fixture.ConnectionString, new RunSearchIndexOptions { Enabled = true }) : null;
+        var store = new SqlFlowRunStore(fixture.ConnectionString, index);
+        var runId = await StartWithFailedStepAsync(store);
+        await store.RecordStepStartAsync(runId, "each", "ForEach", null, null);
+        await using var other = new SqlConnection(fixture.ConnectionString);
+        await other.OpenAsync(TestContext.Current.CancellationToken);
+        await other.ExecuteAsync("SET DEADLOCK_PRIORITY HIGH"); // by itself: with parameters it would only last as long as the statement
+        await using var transaction = await other.BeginTransactionAsync(TestContext.Current.CancellationToken);
+        await other.ExecuteAsync("UPDATE FlowStepAttempts SET JobId = 'x' WHERE RunId = @runId AND StepKey = 'each'", new { runId }, transaction);
+
+        // Act
+        var end = Task.Run(() => store.TryCompleteRunningStepAsync(runId, "each", "Succeeded", """{"found":"okapi"}""", null));
+        await UntilSomebodyWaitsForAsync(other, transaction);
+        await other.ExecuteAsync("UPDATE FlowSteps SET JobId = 'x' WHERE RunId = @runId AND StepKey = 'each'", new { runId }, transaction);
+        await transaction.CommitAsync(TestContext.Current.CancellationToken);
+
+        // Assert - nobody else goes on from the loop than the caller that is told it has ended it
+        Assert.True(await end);
+        Assert.Equal(StepStatus.Succeeded, (await store.GetStepStatusesAsync(runId))["each"]);
+        await using var connection = new SqlConnection(fixture.ConnectionString);
+        var indexed = await connection.QueryAsync<string>("SELECT Token FROM FlowRunSearchTokens WHERE RunId = @runId", new { runId });
+        Assert.Equal(hasSearchIndex, indexed.Contains("okapi"));
+    }
+
     [Fact]
     public async Task Skip_WithTheSearchIndexOn_IsIndexed()
     {

@@ -201,7 +201,7 @@ public sealed partial class PostgreSqlFlowRunStoreTests
         await using var tx = await writer.BeginTransactionAsync();
         if (firstWrite == "ledger")
         {
-            await writer.ExecuteAsync(PostgreSqlFlowRunStore.TryRecordDispatchSql, new { RunId = slowRunId, StepKey = "a" }, tx);
+            await writer.ExecuteAsync(PostgreSqlFlowRunStore.TryRecordDispatchSql, new { RunId = slowRunId, StepKey = "a", Token = Guid.NewGuid() }, tx);
         }
         else
         {
@@ -258,7 +258,7 @@ public sealed partial class PostgreSqlFlowRunStoreTests
         await using var writer = new NpgsqlConnection(_connectionString);
         await writer.OpenAsync();
         await using var tx = await writer.BeginTransactionAsync();
-        await writer.ExecuteAsync(PostgreSqlFlowRunStore.TryRecordDispatchSql, new { RunId = runA, StepKey = "a" }, tx);
+        await writer.ExecuteAsync(PostgreSqlFlowRunStore.TryRecordDispatchSql, new { RunId = runA, StepKey = "a", Token = Guid.NewGuid() }, tx);
 
         // Act - other dispatches and a step start of the same run (shared with shared).
         var second = await _store.TryRecordDispatchAsync(runA, "b").WaitAsync(TimeSpan.FromSeconds(30));

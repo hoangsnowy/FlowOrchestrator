@@ -69,6 +69,27 @@ internal sealed class SqlServerRunSearchTokenIndex : IRunSearchIndex
         END
         """;
 
+    /// <summary>
+    /// <see cref="InsertTokensSql"/> after a conditional write that is repeated when it ends as a deadlock victim. Reads the start of the run itself; expects
+    /// <c>@RunId</c> and <c>@SearchTokens</c>.
+    /// </summary>
+    /// <remarks>
+    /// The read holds no lock, but while it waits it can be ended as part of the deadlock of those before and behind it. Were that not caught, the write would be
+    /// repeated, find itself done, and tell its caller that another worker was faster.
+    /// </remarks>
+    internal const string InsertTokensOfRunSql = """
+
+        DECLARE @SearchRunId UNIQUEIDENTIFIER = @RunId;
+        DECLARE @SearchStartedAt DATETIMEOFFSET;
+        BEGIN TRY
+            SELECT @SearchStartedAt = StartedAt FROM FlowRuns WHERE Id = @RunId;
+        END TRY
+        BEGIN CATCH
+            SET @SearchTokens = NULL;
+        END CATCH
+
+        """ + InsertTokensSql;
+
     /// <summary>Tokenizes a run start: trigger body values (the run columns are matched through <c>RunSearchText</c>).</summary>
     /// <param name="triggerDataJson">The trigger body.</param>
     /// <returns>The token JSON for <see cref="InsertTokensSql"/>, or <see langword="null"/> when there is nothing to index.</returns>
