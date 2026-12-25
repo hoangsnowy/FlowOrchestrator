@@ -124,6 +124,9 @@ public sealed class ApprovalService(IFlowSignalDispatcher signals)
 The returned `SignalDeliveryResult` carries the same outcomes the HTTP endpoint maps to 200 / 404 / 409 / 410.
 An `Expired` result writes nothing and sends no resume nudge.
 
+**`Delivered` means that the step wakes**, also when the queue, the database or the process fails right afterwards ([details](#when-the-nudge-fails)).
+**When the call throws, or the endpoint answers with a `5xx`, send the signal again.** It may have been stored all the same; `AlreadyDelivered` / `409` then tells you so.
+
 `IFlowSignalDispatcher` performs **no authorization** — not the operator rule, not a step's
 `allowedRoles` / `authorizationPolicy`. That is by design: code running in your process is trusted, and
 deciding who may approve is your application's job on that path (check the current user before you call
@@ -372,16 +375,29 @@ Before the fix for [#188](https://github.com/hoangsnowy/FlowOrchestrator/issues/
 The dispatcher now reads the step's claim state and picks the path deliberately:
 
 - **claim already released** — the overwhelming majority of deliveries, where the step has been parked for seconds or longer: dispatched immediately via `EnqueueStepAsync`. No scheduled-set poll.
-- **claim still held** — the parking invocation has not finished its bookkeeping yet: the short delayed nudge. The nudge can still lose the claim on a loaded multi-worker backend (Hangfire, Service Bus), so it is not the only safety: after releasing its claim, the parking invocation re-reads its own waiter and enqueues the resume itself if a payload has landed (log event 3008). A delivery that saw the claim held committed before that read, so one of the two always wakes the step; a duplicate is absorbed by the claim ([#190](https://github.com/hoangsnowy/FlowOrchestrator/issues/190)).
+- **claim still held** — the parking invocation has not finished its bookkeeping yet: the short delayed nudge. The nudge can still lose the claim on a loaded multi-worker backend (Hangfire, Service Bus), so it is not the only safety: after releasing its claim, and before it goes to sleep, the parking invocation re-reads its own waiter and sends the step again at once if a payload has landed (log event 3008). A delivery that saw the claim held committed before that read, so one of the two always wakes the step; a duplicate is absorbed by the claim ([#190](https://github.com/hoangsnowy/FlowOrchestrator/issues/190)).
 - **claim state unreadable** (transient storage fault): the delayed path, logged at `Warning` — a persistently failing claim store would otherwise silently reinstate the latency this fix removes.
 
 The nudge is dispatched with `CancellationToken.None`, never the caller's token. The signal is durably persisted before the nudge, so the resume has to outlive the request that delivered it — the dashboard endpoint passes `http.RequestAborted`, which trips the moment the caller disconnects.
 
 No configuration is required, and `SchedulePollingInterval` no longer gates signal resume. If you lowered it purely to speed up `WaitForSignal`, you can put it back — note that it is a global setting affecting every delayed job in your app (step retries, `ForEach` delays, every polling step) and costs one scheduled-set query per server per tick.
 
-### The safety net is not always prompt
+### When the nudge fails
 
-If the nudge fails to dispatch (queue outage, broker error), the signal is still durably delivered and the step wakes on the safety-net invocation scheduled when it parked. **That invocation is only prompt when the step declares `timeoutSeconds`** — without one the park interval is `FlowSignalOptions.IndefiniteParkInterval`, 24 hours by default. Set a timeout on any `WaitForSignal` whose recovery you care about, or shorten the interval globally:
+A stored signal wakes its step, whatever happens to the nudge. In the transaction that stores the signal, the store also marks the step's dispatch record as *not sent yet*. The nudge notes there that it
+was sent. When there is no such note after `FlowRunControlOptions.UnsentDispatchTimeout` (60 seconds), the sweep of unsent dispatches sends the step. It runs every half of that time, so the step
+wakes after about a minute and a half at the latest. This covers:
+
+- a queue that refuses the nudge, or a database that fails while it is prepared (log event 4001);
+- a process that ends between the two;
+- a host that takes the signal and does not know the flow, such as one that only serves the dashboard.
+
+Up to 2.1 such a step slept until its next own look, which is at its timeout, or 24 hours after it was parked when it has none. That is still so
+
+- when you turn the sweep off (`UnsentDispatchTimeout = null`), and
+- as long as hosts of 2.1 take signals.
+
+Then set `timeoutSeconds` on the waits whose recovery you care about, or have the steps look more often:
 
 ```csharp
 builder.Services.AddFlowOrchestrator(options =>

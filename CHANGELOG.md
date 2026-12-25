@@ -73,6 +73,18 @@ start of the step failed in the database. Each dispatch has a token of its own n
 - **If you wrote your own store,** it goes on working as before. To get the fix, override the overloads of `TryRecordDispatchAsync`, `AnnotateDispatchAsync` and `ReleaseDispatchAsync`
   that take a token, keep `StepRetry.DispatchToken`, and return the token of each row you lease in `UnsentDispatch.DispatchToken`. All or none of them. **If you wrap a built-in store,** forward them.
 
+### Fixed — a signal could be accepted and not wake its step
+
+A signal is stored first, and then the waiting step is sent to the queue. When the database or the queue failed between the two, or the process ended, the `WaitForSignal` step slept on: until its timeout, or for 24
+hours without one. Sending the signal again did not help, because the answer was that it had been delivered already. Now the step's dispatch record is marked as "not sent yet" in the transaction that
+stores the signal, and the sweep of unsent dispatches wakes the step after about a minute if nobody else has. That also covers a host that takes the signal and does not know the flow. This affected 2.1.0
+and before on every runtime and store. In a simulation in which calls fail or processes die, 1 to 2.5 % of the runs slept.
+
+- **`IFlowSignalDispatcher.DispatchAsync` no longer throws once the signal is stored.** It answers `Delivered`, and the step wakes. When it does throw, send the signal again.
+- As long as hosts of 2.1 take signals, this can still happen.
+- **If you wrote your own signal store,** it goes on working, with a smaller gap: only a process that ends right after the delivery leaves the step asleep. To close it, override
+  `IFlowSignalStore.DeliverSignalAsync` with the `dispatchToken`. **If you wrap a built-in store,** forward it.
+
 ### Fixed — the end of some runs was not announced
 
 `run.completed` and the counter `flow_runs_completed` were missing for runs that startup recovery completes, and for those that *Cancel* on the dashboard ends at once because nobody works on them. A custom

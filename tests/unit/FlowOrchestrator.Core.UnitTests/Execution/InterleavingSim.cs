@@ -56,6 +56,7 @@ internal sealed class InterleavingSim
     private readonly double _faultRate;
     private readonly ManualClock _clock = new();
     private readonly StepLeaseKeeper? _keeper;
+    private IFlowSignalStore? _signalStore;
     private bool _faultsEnd;
     private int _busyWorkers;
 
@@ -81,16 +82,31 @@ internal sealed class InterleavingSim
         _pinStore = YieldingProxy.Wrap<IFlowManifestPinStore>(Store, this);
         _outputs = YieldingProxy.Wrap<IOutputsRepository>(new InMemoryOutputsRepository(), this);
         _dispatcher = new QueueDispatcher(this);
+        Signals = new InMemoryFlowSignalStore(Store);
     }
+
+    private IFlowSignalStore SignalStore => _signalStore ??= SignalsAreRemote ? YieldingProxy.Wrap<IFlowSignalStore>(Signals, this) : Signals;
 
     /// <summary>The undecorated run, runtime and control store.</summary>
     public InMemoryFlowRunStore Store { get; } = new();
 
-    /// <summary>The signals that steps of the type <c>WaitForSignal</c> wait for: each for <c>go</c>, and five seconds.</summary>
-    public InMemoryFlowSignalStore Signals { get; } = new();
+    /// <summary>The undecorated store of the signals that steps of the type <c>WaitForSignal</c> wait for, each for <c>go</c>.</summary>
+    public InMemoryFlowSignalStore Signals { get; }
 
     /// <summary>The clock of those waits.</summary>
     public ManualClock SignalClock { get; } = new();
+
+    /// <summary>How many seconds they wait; <see langword="null"/> for ever.</summary>
+    public int? SignalTimeoutSeconds { get; init; } = 5;
+
+    /// <summary>Whether calls to the signal store are yield points and can fail, too.</summary>
+    public bool SignalsAreRemote { get; init; }
+
+    /// <summary>
+    /// Whether a message that was scheduled for more than an hour from now is never delivered. Otherwise the simulation, which knows no delays, delivers it at any time, and the
+    /// daily look at a step that waits for a signal hides that nobody has woken it.
+    /// </summary>
+    public bool HoldsLateMessages { get; init; }
 
     /// <summary>Flow store the replicas sync their manifest to.</summary>
     public InMemoryFlowStore FlowStore { get; } = new();
@@ -260,6 +276,36 @@ internal sealed class InterleavingSim
         var previous = Worker.Value;
         Worker.Value = $"operator:{stepKey}#{_tasks.Count}";
         Start(() => _replicas[replica].Engine.RetryStepAsync(_replicas[replica].Flow.Id, runId, stepKey).AsTask());
+        Worker.Value = previous;
+    }
+
+    /// <summary>
+    /// Somebody sends the signal <c>go</c> to a run, and again until there is an answer: the call can fail, or the step may not wait yet.
+    /// </summary>
+    public void Signal(int replica, Guid runId)
+    {
+        var previous = Worker.Value;
+        Worker.Value = $"sender:go#{_tasks.Count}";
+        var signals = new FlowSignalDispatcher(SignalStore, _runStore, new FlowRegistry([_replicas[replica].Flow]), _dispatcher, _outputs, [_runtimeStore]);
+        Start(async () =>
+        {
+            for (var attempt = 0; attempt < 20; attempt++)
+            {
+                try
+                {
+                    if ((await signals.DispatchAsync(runId, "go", "{}")).Status != SignalDeliveryStatus.NotFound)
+                    {
+                        return;
+                    }
+                }
+                catch (TimeoutException)
+                {
+                    // Sent again.
+                }
+
+                await YieldAsync();
+            }
+        });
         Worker.Value = previous;
     }
 
@@ -558,7 +604,7 @@ internal sealed class InterleavingSim
             _dispatcher, new FlowGraphPlanner(), executor, FlowStore, _runStore, _outputs, Substitute.For<IExecutionContextAccessor>(), registry,
             [_runtimeStore], [_controlStore], new FlowRunControlOptions(), new FlowObservabilityOptions { EnableOpenTelemetry = EmitsMetrics },
             Telemetry, NullLogger<FlowOrchestratorEngine>.Instance, NoopFlowEventNotifier.Instance,
-            signalStore: Signals, leaseKeeper: _keeper, pinStore: _pinStore, manifests: manifests);
+            signalStore: SignalStore, leaseKeeper: _keeper, pinStore: _pinStore, manifests: manifests);
     }
 
     private sealed class LoopHandler : IStepHandlerMetadata
@@ -576,8 +622,8 @@ internal sealed class InterleavingSim
         public async ValueTask<IStepResult> ExecuteAsync(IServiceProvider sp, IExecutionContext ctx, IFlowDefinition flow, IStepInstance step)
         {
             owner.Executions.Add((replica, step.Key));
-            var typed = new TypedSignalStep(step, new WaitForSignalInput { SignalName = "go", TimeoutSeconds = 5 });
-            return (IStepResult)(await new WaitForSignalHandler(owner.Signals, owner.SignalClock).ExecuteAsync(ctx, flow, typed))!;
+            var typed = new TypedSignalStep(step, new WaitForSignalInput { SignalName = "go", TimeoutSeconds = owner.SignalTimeoutSeconds });
+            return (IStepResult)(await new WaitForSignalHandler(owner.SignalStore, owner.SignalClock).ExecuteAsync(ctx, flow, typed))!;
         }
     }
 
@@ -627,7 +673,11 @@ internal sealed class InterleavingSim
             owner.Trace?.Add($"{Worker.Value} QUEUE {step.Key}");
             var messageId = owner.NextMessageId();
             owner._lastMessage[step.Key] = (Copy(step), messageId);
-            owner._queue.Add((Copy(step), messageId));
+            if (!owner.HoldsLateMessages || !(delay > TimeSpan.FromHours(1)))
+            {
+                owner._queue.Add((Copy(step), messageId));
+            }
+
             owner.Dispatches.Add(step.Key);
             owner.MaybeFail("Enqueue", afterEffect: true);
             return messageId;

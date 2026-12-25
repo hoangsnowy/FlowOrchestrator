@@ -51,7 +51,7 @@ public sealed class WaitForSignalInput
 /// <summary>
 /// Built-in handler for the <c>WaitForSignal</c> step type. Parks the step in
 /// <see cref="StepStatus.Pending"/> until either an external signal is delivered via
-/// <see cref="IFlowSignalStore.DeliverSignalAsync"/> or the configured timeout elapses.
+/// <see cref="IFlowSignalStore.DeliverSignalAsync(Guid, string, string, CancellationToken)"/> or the configured timeout elapses.
 /// </summary>
 /// <remarks>
 /// This handler is invoked at least three times in the happy path:

@@ -106,14 +106,14 @@ public static class LogEvents
     public static readonly EventId PendingRescheduleLedgerTaken = new(3007, nameof(PendingRescheduleLedgerTaken));
 
     /// <summary>
-    /// A parked step found its signal already delivered after releasing its claim and enqueued its own
-    /// resume — the delivery whose nudge could only have lost that claim (#190).
+    /// A parked step found its signal already delivered after releasing its claim, and is sent again at once
+    /// instead of going to sleep — the delivery whose nudge could only have lost that claim (#190).
     /// </summary>
     public static readonly EventId ResumedSignalDeliveredWhileClaimed = new(3008, nameof(ResumedSignalDeliveredWhileClaimed));
 
     /// <summary>
-    /// The post-release signal-waiter re-check failed; a signal delivered while the step held its claim
-    /// now waits for the safety-net invocation.
+    /// The post-release signal-waiter re-check failed; the step looks again shortly, because a signal may have
+    /// been delivered while it held its claim.
     /// </summary>
     public static readonly EventId SignalRecheckFailed = new(3009, nameof(SignalRecheckFailed));
 

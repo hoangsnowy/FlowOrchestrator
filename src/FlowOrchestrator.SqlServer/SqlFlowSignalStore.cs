@@ -11,7 +11,7 @@ namespace FlowOrchestrator.SqlServer;
 internal sealed class SqlFlowSignalStore : IFlowSignalStore
 {
     /// <summary>
-    /// Upper bound on update / re-read rounds in <see cref="DeliverSignalAsync"/>, as in the PostgreSQL store.
+    /// Upper bound on update / re-read rounds in <see cref="DeliverSignalAsync(Guid, string, string, CancellationToken)"/>, as in the PostgreSQL store.
     /// An extra round only happens when the follow-up read finds a live undelivered waiter the update did
     /// not take — a concurrent delivery or registration in between — so it is bounded by the number of
     /// waiters registered for one signal name on one run.
@@ -57,14 +57,58 @@ internal sealed class SqlFlowSignalStore : IFlowSignalStore
                 cancellationToken: ct)).ConfigureAwait(false);
     }
 
-    public async ValueTask<SignalDeliveryResult> DeliverSignalAsync(
-        Guid runId,
-        string signalName,
-        string payloadJson,
-        CancellationToken ct = default)
+    /// <inheritdoc/>
+    public ValueTask<SignalDeliveryResult> DeliverSignalAsync(Guid runId, string signalName, string payloadJson, CancellationToken ct = default)
+        => DeliverAsync(runId, signalName, payloadJson, dispatchToken: null, ct);
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// One round trip and one transaction, which changes the waiter and then the step's row in <c>FlowStepDispatches</c>. Repeated when it ends as a deadlock victim: nothing is delivered then.
+    /// </remarks>
+    public ValueTask<SignalDeliveryResult> DeliverSignalAsync(Guid runId, string signalName, string payloadJson, Guid dispatchToken, CancellationToken ct)
+        => DeliverAsync(runId, signalName, payloadJson, dispatchToken, ct);
+
+    private const string DeliverSql = """
+        ;WITH target AS (
+            SELECT TOP (1) *
+            FROM [FlowSignalWaiters]
+            WHERE RunId = @RunId AND SignalName = @SignalName
+              AND DeliveredAt IS NULL
+              AND (ExpiresAt IS NULL OR ExpiresAt > SYSDATETIMEOFFSET())
+            ORDER BY CreatedAt
+        )
+        UPDATE target
+        SET DeliveredAt = SYSDATETIMEOFFSET(),
+            PayloadJson = @PayloadJson
+        OUTPUT inserted.StepKey, inserted.DeliveredAt
+        """;
+
+    private const string DeliverAndRecordSql = $"""
+        SET XACT_ABORT ON;
+        DECLARE @Delivered TABLE (StepKey NVARCHAR(256) COLLATE DATABASE_DEFAULT NOT NULL, DeliveredAt DATETIMEOFFSET NOT NULL);
+        DECLARE @Recorded BIT = 0;
+        BEGIN TRANSACTION;
+
+        {DeliverSql} INTO @Delivered;
+
+        -- By its whole key, and not as a join with the table variable, which may read, and lock, every row of the run.
+        DECLARE @StepKey NVARCHAR(256) = (SELECT StepKey FROM @Delivered);
+        IF @StepKey IS NOT NULL
+        BEGIN
+            UPDATE FlowStepDispatches
+            SET DispatchedAt = SYSDATETIMEOFFSET(), DispatchJobId = NULL, DispatchToken = @DispatchToken
+            WHERE RunId = @RunId AND StepKey = @StepKey;
+            SET @Recorded = CASE WHEN @@ROWCOUNT > 0 THEN 1 ELSE 0 END;
+        END
+
+        COMMIT TRANSACTION;
+        SELECT StepKey, DeliveredAt, @Recorded AS IsDispatchRecorded FROM @Delivered;
+        """;
+
+    private async ValueTask<SignalDeliveryResult> DeliverAsync(Guid runId, string signalName, string payloadJson, Guid? dispatchToken, CancellationToken ct)
     {
         await using var conn = new SqlConnection(_connectionString);
-        var args = new { RunId = runId, SignalName = signalName, PayloadJson = payloadJson };
+        var args = new { RunId = runId, SignalName = signalName, PayloadJson = payloadJson, DispatchToken = dispatchToken };
 
         for (var attempt = 0; attempt < MaxDeliveryAttempts; attempt++)
         {
@@ -76,29 +120,13 @@ internal sealed class SqlFlowSignalStore : IFlowSignalStore
             // expired), so a recorded DeliveredAt is always earlier than the deadline and an expired waiter
             // neither takes the payload nor blocks a live one behind it. Before this filter a signal landing
             // between the deadline and the step's safety-net invocation resumed the step past its timeout.
-            var rows = await conn.QueryAsync<DeliveryRow>(
-                new CommandDefinition(
-                    """
-                    ;WITH target AS (
-                        SELECT TOP (1) *
-                        FROM [FlowSignalWaiters]
-                        WHERE RunId = @RunId AND SignalName = @SignalName
-                          AND DeliveredAt IS NULL
-                          AND (ExpiresAt IS NULL OR ExpiresAt > SYSDATETIMEOFFSET())
-                        ORDER BY CreatedAt
-                    )
-                    UPDATE target
-                    SET DeliveredAt = SYSDATETIMEOFFSET(),
-                        PayloadJson = @PayloadJson
-                    OUTPUT inserted.StepKey, inserted.DeliveredAt;
-                    """,
-                    args,
-                    cancellationToken: ct)).ConfigureAwait(false);
+            var command = new CommandDefinition(dispatchToken is null ? DeliverSql : DeliverAndRecordSql, args, cancellationToken: ct);
+            var rows = await SqlDeadlockRetry.RunAsync(() => conn.QueryAsync<DeliveryRow>(command)).ConfigureAwait(false);
 
             var delivered = rows.FirstOrDefault();
             if (delivered is { StepKey: { } stepKey, DeliveredAt: { } deliveredAt })
             {
-                return new SignalDeliveryResult(SignalDeliveryStatus.Delivered, stepKey, deliveredAt);
+                return new SignalDeliveryResult(SignalDeliveryStatus.Delivered, stepKey, deliveredAt) { IsDispatchRecorded = delivered.IsDispatchRecorded };
             }
 
             // No update happened — classify what is there. Ranked live-undelivered, expired-undelivered,
@@ -176,6 +204,7 @@ internal sealed class SqlFlowSignalStore : IFlowSignalStore
     {
         public string? StepKey { get; set; }
         public DateTimeOffset? DeliveredAt { get; set; }
+        public bool IsDispatchRecorded { get; set; }
     }
 
     private sealed class ClassifyRow

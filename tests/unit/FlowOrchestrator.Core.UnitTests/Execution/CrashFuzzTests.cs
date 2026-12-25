@@ -58,7 +58,10 @@ public sealed class CrashFuzzTests
         InProcess = 1024,
 
         /// <summary>The flow is not pinned.</summary>
-        NotPinned = 2048
+        NotPinned = 2048,
+
+        /// <summary>Some steps wait for a signal, without a timeout, and signals are sent all the time. Only they wake such a step.</summary>
+        Signals = 4096
     }
 
     public static TheoryData<string, Trouble> Cases()
@@ -81,7 +84,13 @@ public sealed class CrashFuzzTests
             Trouble.InProcess | Trouble.Kills | Trouble.Unpin,
             Trouble.InProcess | Trouble.Kills | Trouble.Cancel,
             Trouble.InProcess | Trouble.Kills | Trouble.NotPinned,
-            Trouble.InProcess | Trouble.Kills | Trouble.NotPinned | Trouble.Faults
+            Trouble.InProcess | Trouble.Kills | Trouble.NotPinned | Trouble.Faults,
+            Trouble.Signals | Trouble.NotPinned,
+            Trouble.Signals | Trouble.NotPinned | Trouble.Faults,
+            Trouble.Signals | Trouble.NotPinned | Trouble.Kills,
+            Trouble.Signals | Trouble.NotPinned | Trouble.NoLeases | Trouble.Duplicates,
+            Trouble.Signals | Trouble.Kills | Trouble.Faults | Trouble.Stalls | Trouble.Duplicates | Trouble.Unpin | Trouble.Cancel | Trouble.VersionGone,
+            Trouble.Signals | Trouble.InProcess | Trouble.Kills | Trouble.NotPinned | Trouble.Faults
         ];
         var data = new TheoryData<string, Trouble>();
         foreach (var shape in new[] { "top", "loop", "nested" })
@@ -127,7 +136,10 @@ public sealed class CrashFuzzTests
             TraceSuffix = $".crash.{shape}.{(int)trouble}",
             Pinning = new ManifestPinningOptions { Enabled = isPinned }.PinAll(),
             OutputsAreRemote = true,
-            LosesQueue = isInProcess
+            LosesQueue = isInProcess,
+            SignalsAreRemote = true,
+            SignalTimeoutSeconds = null,
+            HoldsLateMessages = true
         };
         var random = sim.Random;
         var flows = Arrange(sim, random, shape, trouble);
@@ -150,12 +162,36 @@ public sealed class CrashFuzzTests
         }
 
         await operations.CalmDownAsync();
-        for (var i = 0; i < 5; i++)
+        Recover();
+        if (Has(Trouble.Signals))
         {
-            sim.RecoverWithoutRestart(2, 3);
-            if (operations.IsCancelled)
+            foreach (var (key, status) in sim.Statuses(runId).Where(p => p.Value is StepStatus.Running or StepStatus.Pending).ToList())
             {
-                sim.Sweep(2);
+                if (sim.RunStatus(runId) == "Running" && await sim.Signals.GetWaiterAsync(runId, key) is { DeliveredAt: not null })
+                {
+                    bad.Add($"{key} is {status} although its signal has come: {Rows(sim, runId)}");
+                }
+            }
+
+            // One signal after the other for the steps that still wait, or begin to.
+            for (var i = 0; i < 40 && sim.RunStatus(runId) == "Running"; i++)
+            {
+                sim.Signal(2, runId);
+                sim.Drain(3);
+            }
+
+            Recover();
+        }
+
+        void Recover()
+        {
+            for (var i = 0; i < 5; i++)
+            {
+                sim.RecoverWithoutRestart(2, 3);
+                if (operations.IsCancelled)
+                {
+                    sim.Sweep(2);
+                }
             }
         }
 
@@ -213,6 +249,11 @@ public sealed class CrashFuzzTests
             sim.PinningOf[1] = new ManifestPinningOptions();
         }
 
+        if (trouble.HasFlag(Trouble.Signals))
+        {
+            ForEachStep(flows[0].Manifest.Steps, step => step.Type = step.Type == "Work" && random.Next(3) == 0 ? WaitForSignalHandler.StepTypeName : step.Type);
+        }
+
         while (flows.Count < 3)
         {
             flows.Add(ManifestDeployHarness.Flow(flows[0].Id, flows[0].Version, flows[0].Manifest.Steps));
@@ -241,6 +282,7 @@ public sealed class CrashFuzzTests
         private int _current;
         private int _deployed = 1;
         private int _duplicates;
+        private int _signals;
         private int _kills;
         private int _retries;
         private bool _isUnpinned;
@@ -272,6 +314,11 @@ public sealed class CrashFuzzTests
             if (Now(Trouble.VersionGone, 60))
             {
                 await LoseOrRestoreVersionAsync();
+            }
+
+            if (Now(Trouble.Signals, 20) && _signals++ < 25)
+            {
+                sim.Signal(AnyHost, runId);
             }
 
             if (Now(Trouble.Duplicates, 25) && _duplicates++ < 15)

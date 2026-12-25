@@ -20,13 +20,13 @@ public sealed class FlowSignalWaiter
 
     /// <summary>
     /// Optional absolute deadline. From this instant on (inclusive) the waiter is expired: the step fails
-    /// with its timeout reason and <see cref="IFlowSignalStore.DeliverSignalAsync"/> refuses the waiter with
+    /// with its timeout reason and <see cref="IFlowSignalStore.DeliverSignalAsync(Guid, string, string, CancellationToken)"/> refuses the waiter with
     /// <see cref="SignalDeliveryStatus.Expired"/>.
     /// </summary>
     public DateTimeOffset? ExpiresAt { get; set; }
 
     /// <summary>
-    /// Set when <see cref="IFlowSignalStore.DeliverSignalAsync"/> succeeds, by the store's clock. Always earlier
+    /// Set when <see cref="IFlowSignalStore.DeliverSignalAsync(Guid, string, string, CancellationToken)"/> succeeds, by the store's clock. Always earlier
     /// than <see cref="ExpiresAt"/> for a delivery a built-in store accepted.
     /// </summary>
     public DateTimeOffset? DeliveredAt { get; set; }
@@ -35,7 +35,7 @@ public sealed class FlowSignalWaiter
     public string? PayloadJson { get; set; }
 }
 
-/// <summary>Outcome of a <see cref="IFlowSignalStore.DeliverSignalAsync"/> attempt.</summary>
+/// <summary>Outcome of a <see cref="IFlowSignalStore.DeliverSignalAsync(Guid, string, string, CancellationToken)"/> attempt.</summary>
 public enum SignalDeliveryStatus
 {
     /// <summary>Payload was persisted on the matching waiter.</summary>
@@ -58,7 +58,7 @@ public enum SignalDeliveryStatus
     Expired
 }
 
-/// <summary>Result of <see cref="IFlowSignalStore.DeliverSignalAsync"/>.</summary>
+/// <summary>Result of <see cref="IFlowSignalStore.DeliverSignalAsync(Guid, string, string, CancellationToken)"/>.</summary>
 /// <param name="Status">Disposition of the delivery attempt.</param>
 /// <param name="StepKey">
 /// When <see cref="SignalDeliveryStatus.Delivered"/>, the step key whose waiter received the payload; when
@@ -70,4 +70,11 @@ public enum SignalDeliveryStatus
 public readonly record struct SignalDeliveryResult(
     SignalDeliveryStatus Status,
     string? StepKey,
-    DateTimeOffset? DeliveredAt);
+    DateTimeOffset? DeliveredAt)
+{
+    /// <summary>
+    /// Whether the store has recorded, together with the delivery, that the step is to be sent to the runtime
+    /// (<see cref="IFlowSignalStore.DeliverSignalAsync(Guid, string, string, Guid, CancellationToken)"/>).
+    /// </summary>
+    public bool IsDispatchRecorded { get; init; }
+}

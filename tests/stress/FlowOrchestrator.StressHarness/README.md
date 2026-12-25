@@ -151,7 +151,8 @@ invocation, so invariants are checked against what actually executed.
 - **cron-schedules** — once per tick, cron change and pause / resume through the dashboard API, graceful
   and hard restarts just before a tick (double-fire check). Takes about 28 minutes.
 - **store-outage** — the scenario's database is taken away three times for 12 s while the replicas run steps, and no
-  replica is restarted, so only the running hosts can finish the runs. Invariants: no run left Running, the cron flow
+  replica is restarted, so only the running hosts can finish the runs. Other runs wait for a signal, which is sent as the
+  database goes. Invariants: no run left Running, every signal wakes its run, the cron flow
   keeps firing, no tick completes two runs. A run whose step could not save its input or output ends `Failed`; that is
   reported, not failed. Workers are expected to log Errors here. The other lanes' databases are not touched.
 

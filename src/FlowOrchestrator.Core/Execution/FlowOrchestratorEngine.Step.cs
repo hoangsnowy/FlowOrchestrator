@@ -501,7 +501,8 @@ internal sealed partial class FlowOrchestratorEngine
                     }
 
                     // Refused, the step keeps its row for the sweep, which may be sending it already when the queue took minutes over it.
-                    await DispatchReservedStepAsync(ctx, flow, step, retryDelay, reserved ? dispatchToken : null, keepsReservation: true).ConfigureAwait(false);
+                    var (next, delay) = await NextLookAsync(ctx, flow, step, retryDelay).ConfigureAwait(false);
+                    await DispatchReservedStepAsync(ctx, flow, next, delay, reserved ? dispatchToken : null, keepsReservation: true).ConfigureAwait(false);
                 }
                 catch (Exception)
                 {
@@ -511,7 +512,6 @@ internal sealed partial class FlowOrchestratorEngine
                     throw;
                 }
 
-                await ResumeIfSignalLandedWhileClaimedAsync(ctx, flow, step).ConfigureAwait(false);
                 if (isRetry && !isRecheck)
                 {
                     try
@@ -1078,13 +1078,14 @@ internal sealed partial class FlowOrchestratorEngine
     }
 
     /// <summary>
-    /// After a <see cref="StepStatus.Pending"/> invocation has released its execution claim, re-reads
-    /// the step's signal waiter and enqueues an immediate resume when a payload has already landed.
-    /// O(1): one point read per Pending result, plus one dispatch in the rare hit case.
+    /// What to hand to the runtime for the next look at a step that goes on waiting, and when: a <c>WaitForSignal</c> whose signal has come while this invocation had the step is
+    /// sent again at once. O(1): one point read for each time such a step goes to sleep.
     /// </summary>
-    /// <param name="ctx">Execution context of the invocation that just parked.</param>
+    /// <param name="ctx">Execution context of the invocation that parks the step.</param>
     /// <param name="flow">Flow definition owning the step.</param>
-    /// <param name="step">The step that just parked.</param>
+    /// <param name="step">The step, with the marks of the message.</param>
+    /// <param name="delay">When the handler wants to look again.</param>
+    /// <returns>The step to send, and its delay; <see langword="null"/> for at once.</returns>
     /// <remarks>
     /// <para>
     /// Closes #190 race 1 by construction. <c>FlowSignalDispatcher</c> wakes a parked step with a
@@ -1096,12 +1097,14 @@ internal sealed partial class FlowOrchestratorEngine
     /// the stranding window is gone rather than narrowed.
     /// </para>
     /// <para>
+    /// The read comes <em>before</em> the hand-off because of what the step's dispatch record says. Until this invocation notes its message there, the record is "not sent yet", and the sweep of
+    /// unsent dispatches sends the step when the process ends here. A delivery that comes after the read has marked the record as its own, and this invocation's note does not
+    /// touch it. Up to 2.1 the step was put to sleep first, and noted as sent; a process that ended just then left it asleep although its signal had come.
+    /// </para>
+    /// <para>
     /// A duplicate resume (both this and the dispatcher's nudge) is harmless: the claim admits one,
-    /// and <c>WaitForSignalHandler</c> returns the same result for a delivered waiter every time.
-    /// Best-effort — the reschedule already succeeded, so a storage or dispatch fault here is logged
-    /// rather than thrown. An <see cref="OperationCanceledException"/> is the exception: the resume is
-    /// dispatched with <see cref="CancellationToken.None"/>, so one means a faulty runtime adapter, and
-    /// it propagates exactly as it does from <c>FlowSignalDispatcher</c>.
+    /// and <c>WaitForSignalHandler</c> returns the same result for a delivered waiter every time. When the waiter cannot be read, the step looks again shortly: the
+    /// signal may have come.
     /// </para>
     /// <para>
     /// Gated to the built-in <c>WaitForSignal</c> step type: a custom handler that parks while a
@@ -1110,12 +1113,12 @@ internal sealed partial class FlowOrchestratorEngine
     /// spares every polling step the point read.
     /// </para>
     /// </remarks>
-    private async Task ResumeIfSignalLandedWhileClaimedAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step)
+    private async Task<(IStepInstance Step, TimeSpan? Delay)> NextLookAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, TimeSpan delay)
     {
         if (_signalStore is null
             || !string.Equals(step.Type, WaitForSignalHandler.StepTypeName, StringComparison.OrdinalIgnoreCase))
         {
-            return;
+            return (step, delay);
         }
 
         try
@@ -1123,37 +1126,42 @@ internal sealed partial class FlowOrchestratorEngine
             var waiter = await _signalStore.GetWaiterAsync(ctx.RunId, step.Key).ConfigureAwait(false);
             if (waiter is not { DeliveredAt: not null })
             {
-                return;
+                return (step, delay);
             }
-
-            // A fresh instance rather than the parked one: a runtime that holds on to the scheduled
-            // safety-net attempt (the InMemory dispatcher captures it until its delay elapses) must
-            // not see its ScheduledTime rewritten underneath it. Inputs come from the manifest
-            // template, as FlowSignalDispatcher and RetryStepAsync build theirs: the parked instance
-            // carries inputs DefaultStepExecutor already resolved, and resolving those a second time
-            // would turn a payload string that merely looks like an expression into a live one.
-            var template = flow.Manifest.Steps.FindStep(step.Key);
-            var resume = new StepInstance(step.Key, step.Type)
-            {
-                RunId = ctx.RunId,
-                PrincipalId = ctx.PrincipalId,
-                TriggerData = ctx.TriggerData,
-                TriggerHeaders = ctx.TriggerHeaders,
-                ScheduledTime = DateTimeOffset.UtcNow,
-                Index = step.Index,
-                Inputs = new Dictionary<string, object?>(template?.Inputs ?? step.Inputs) { [RecheckInput] = true }
-            };
-
-            // CancellationToken.None: the resume must outlive whatever invoked this attempt.
-            ReservedInputs.Stamp(flow, resume);
-            await _dispatcher.EnqueueStepAsync(ctx, flow, resume, CancellationToken.None).ConfigureAwait(false);
-            EngineLog.ResumedSignalDeliveredWhileClaimed(_logger, step.Key);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            EngineLog.SignalRecheckFailed(_logger, ex, step.Key);
+            var soon = delay < SignalRecheckDelay ? delay : SignalRecheckDelay;
+            EngineLog.SignalRecheckFailed(_logger, ex, step.Key, soon.TotalSeconds);
+            return (step, soon);
         }
+
+        // A fresh instance rather than the parked one. Inputs come from the manifest
+        // template, as FlowSignalDispatcher and RetryStepAsync build theirs: the parked instance
+        // carries inputs DefaultStepExecutor already resolved, and resolving those a second time
+        // would turn a payload string that merely looks like an expression into a live one.
+        var template = flow.Manifest.Steps.FindStep(step.Key);
+        var resume = new StepInstance(step.Key, step.Type)
+        {
+            RunId = ctx.RunId,
+            PrincipalId = ctx.PrincipalId,
+            TriggerData = ctx.TriggerData,
+            TriggerHeaders = ctx.TriggerHeaders,
+            ScheduledTime = DateTimeOffset.UtcNow,
+            Index = step.Index,
+            Inputs = new Dictionary<string, object?>(template?.Inputs ?? step.Inputs) { [RecheckInput] = true }
+        };
+        if (step.Inputs.ContainsKey(RetryInput))
+        {
+            resume.Inputs[RetryInput] = true;
+        }
+
+        EngineLog.ResumedSignalDeliveredWhileClaimed(_logger, step.Key);
+        return (resume, null);
     }
+
+    /// <summary>When a step looks again whose signal may have come, but could not be read.</summary>
+    private static readonly TimeSpan SignalRecheckDelay = TimeSpan.FromSeconds(10);
 
     /// <summary>
     /// Marks every loop step enclosing <paramref name="step"/> that is still parked on its

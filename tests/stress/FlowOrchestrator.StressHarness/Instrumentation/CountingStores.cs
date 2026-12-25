@@ -629,7 +629,7 @@ internal sealed class CountingFlowSignalStore(IFlowSignalStore inner, StoreCallC
     /// <summary>Operation name of <see cref="RegisterWaiterAsync"/>.</summary>
     public const string RegisterWaiterOp = P + nameof(RegisterWaiterAsync);
 
-    /// <summary>Operation name of <see cref="DeliverSignalAsync"/>.</summary>
+    /// <summary>Operation name of both deliveries.</summary>
     public const string DeliverSignalOp = P + nameof(DeliverSignalAsync);
 
     /// <inheritdoc/>
@@ -645,6 +645,14 @@ internal sealed class CountingFlowSignalStore(IFlowSignalStore inner, StoreCallC
     {
         var t = StoreCallCounter.Begin();
         try { return await inner.DeliverSignalAsync(runId, signalName, payloadJson, ct).ConfigureAwait(false); }
+        finally { c.End(DeliverSignalOp, t); }
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask<SignalDeliveryResult> DeliverSignalAsync(Guid runId, string signalName, string payloadJson, Guid dispatchToken, CancellationToken ct)
+    {
+        var t = StoreCallCounter.Begin();
+        try { return await inner.DeliverSignalAsync(runId, signalName, payloadJson, dispatchToken, ct).ConfigureAwait(false); }
         finally { c.End(DeliverSignalOp, t); }
     }
 

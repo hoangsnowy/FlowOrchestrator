@@ -25,7 +25,7 @@ public sealed class FlowSignalResumeDispatchTests
     private readonly Guid _runId = Guid.NewGuid();
     private readonly Guid _flowId = Guid.NewGuid();
     private readonly IStepDispatcher _stepDispatcher = Substitute.For<IStepDispatcher>();
-    private readonly IFlowSignalStore _signalStore = Substitute.For<IFlowSignalStore>();
+    private readonly IFlowSignalStore _signalStore = EngineTestStores.SignalStoreThatOnlyDelivers();
     private readonly IFlowRunStore _runStore = Substitute.For<IFlowRunStore>();
     private readonly FlowRegistry _flowRepository;
     private readonly IOutputsRepository _outputsRepository = Substitute.For<IOutputsRepository>();
@@ -374,6 +374,197 @@ public sealed class FlowSignalResumeDispatchTests
         await _stepDispatcher.DidNotReceive().ScheduleStepAsync(
             Arg.Any<IExecutionContext>(), Arg.Any<IFlowDefinition>(), Arg.Any<IStepInstance>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>());
         await runtimeStore.DidNotReceive().IsStepClaimedAsync(Arg.Any<Guid>(), Arg.Any<string>());
+    }
+
+    // ── What happens when something fails after the delivery ─────────────────────
+
+    [Fact]
+    public async Task The_dispatch_is_recorded_before_the_step_is_sent_and_noted_afterwards()
+    {
+        // Arrange — a store that only delivers: the record has to be there before anything else can fail.
+        var calls = RecordCalls();
+        var dispatcher = CreateDispatcher(UnclaimedStep());
+
+        // Act
+        await dispatcher.DispatchAsync(_runId, SignalName, "{}");
+
+        // Assert — both with the token of this delivery
+        Assert.Equal(["renew", "run", "enqueue", "annotate:job-7"], calls.Select(call => call.Name));
+        Assert.NotEqual(Guid.Empty, calls[0].Token);
+        Assert.Equal(calls[0].Token, calls[^1].Token);
+    }
+
+    [Fact]
+    public async Task A_dispatch_that_the_store_has_recorded_with_the_delivery_is_only_noted()
+    {
+        // Arrange
+        var calls = RecordCalls();
+        var delivered = Guid.Empty;
+        _signalStore.DeliverSignalAsync(_runId, SignalName, "{}", Arg.Do<Guid>(token => delivered = token), Arg.Any<CancellationToken>())
+            .Returns(new ValueTask<SignalDeliveryResult>(
+                new SignalDeliveryResult(SignalDeliveryStatus.Delivered, StepKey, DateTimeOffset.UtcNow) { IsDispatchRecorded = true }));
+        var dispatcher = CreateDispatcher(UnclaimedStep());
+
+        // Act
+        await dispatcher.DispatchAsync(_runId, SignalName, "{}");
+
+        // Assert
+        Assert.Equal(["run", "enqueue", "annotate:job-7"], calls.Select(call => call.Name));
+        Assert.NotEqual(Guid.Empty, delivered);
+        Assert.Equal(delivered, calls[^1].Token);
+    }
+
+    [Theory]
+    [InlineData("run")]
+    [InlineData("data")]
+    [InlineData("headers")]
+    [InlineData("enqueue")]
+    [InlineData("enqueue: cancelled")]
+    public async Task Whatever_fails_after_the_delivery_the_signal_counts_as_delivered_and_the_step_as_not_sent(string failure)
+    {
+        // Arrange — the sweep of unsent dispatches sends the step. Were the caller told of the failure, it would send the signal again.
+        var calls = RecordCalls();
+        var exception = failure.EndsWith("cancelled", StringComparison.Ordinal) ? new TaskCanceledException("timeout of the client") : (Exception)new TimeoutException("storage down");
+        switch (failure)
+        {
+            case "run":
+                _runStore.GetRunAsync(_runId).ThrowsAsync(exception);
+                break;
+            case "data":
+                _outputsRepository.GetTriggerDataAsync(_runId).Returns(_ => ValueTask.FromException<object?>(exception));
+                break;
+            case "headers":
+                _outputsRepository.GetTriggerHeadersAsync(_runId).Returns(_ => ValueTask.FromException<IReadOnlyDictionary<string, string>?>(exception));
+                break;
+            default:
+                _stepDispatcher.EnqueueStepAsync(Arg.Any<IExecutionContext>(), Arg.Any<IFlowDefinition>(), Arg.Any<IStepInstance>(), Arg.Any<CancellationToken>())
+                    .Returns(_ => ValueTask.FromException<string?>(exception));
+                break;
+        }
+
+        var dispatcher = CreateDispatcher(UnclaimedStep());
+        calls.Clear();
+
+        // Act
+        var result = await dispatcher.DispatchAsync(_runId, SignalName, "{}");
+
+        // Assert
+        Assert.Equal((SignalDeliveryStatus.Delivered, StepKey), (result.Status, result.StepKey));
+        Assert.Equal("renew", calls[0].Name);
+        Assert.DoesNotContain(calls, call => call.Name.StartsWith("annotate", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_step_that_was_sent_counts_as_woken_even_when_that_cannot_be_noted_or_measured()
+    {
+        // Arrange
+        _ = RecordCalls();
+        _runStore.AnnotateDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<CancellationToken>()).ThrowsAsync(new TimeoutException());
+        _signalStore.GetWaiterAsync(_runId, StepKey, Arg.Any<CancellationToken>()).Returns(_ => ValueTask.FromException<FlowSignalWaiter?>(new TimeoutException()));
+        using var telemetry = new FlowOrchestratorTelemetry();
+        var dispatcher = new FlowSignalDispatcher(
+            _signalStore, _runStore, _flowRepository, _stepDispatcher, _outputsRepository, runtimeStores: [UnclaimedStep()], telemetry: telemetry, logger: null);
+
+        // Act
+        var result = await dispatcher.DispatchAsync(_runId, SignalName, "{}");
+
+        // Assert
+        Assert.Equal(SignalDeliveryStatus.Delivered, result.Status);
+        await _stepDispatcher.Received(1).EnqueueStepAsync(Arg.Any<IExecutionContext>(), Arg.Any<IFlowDefinition>(), Arg.Any<IStepInstance>(), Arg.Any<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_dispatch_that_cannot_be_recorded_still_wakes_the_step_and_only_the_loss_of_both_reaches_the_caller(bool failsToWake)
+    {
+        // Arrange
+        _ = RecordCalls();
+        _runStore.RenewDispatchAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>()).ThrowsAsync(new TimeoutException("not recorded"));
+        if (failsToWake)
+        {
+            _runStore.GetRunAsync(_runId).ThrowsAsync(new TimeoutException("not woken"));
+        }
+
+        var dispatcher = CreateDispatcher(UnclaimedStep());
+
+        // Act
+        var failure = await Record.ExceptionAsync(() => dispatcher.DispatchAsync(_runId, SignalName, "{}").AsTask());
+
+        // Assert
+        Assert.Equal(failsToWake ? "not woken" : null, failure?.Message);
+        await _stepDispatcher.Received(failsToWake ? 0 : 1).EnqueueStepAsync(
+            Arg.Any<IExecutionContext>(), Arg.Any<IFlowDefinition>(), Arg.Any<IStepInstance>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task A_delayed_resume_is_not_noted_as_sent()
+    {
+        // Arrange — the invocation that parks the step may keep it for longer than the delay, and the message is lost then.
+        var calls = RecordCalls();
+        var claimed = Substitute.For<IFlowRunRuntimeStore>();
+        claimed.IsStepClaimedAsync(_runId, StepKey).Returns(Task.FromResult(true));
+        var dispatcher = CreateDispatcher(claimed);
+
+        // Act
+        await dispatcher.DispatchAsync(_runId, SignalName, "{}");
+
+        // Assert
+        await _stepDispatcher.Received(1).ScheduleStepAsync(
+            Arg.Any<IExecutionContext>(), Arg.Any<IFlowDefinition>(), Arg.Any<IStepInstance>(), Arg.Any<TimeSpan>(), Arg.Any<CancellationToken>());
+        Assert.Equal(["renew", "run"], calls.Select(call => call.Name));
+    }
+
+    [Fact]
+    public async Task A_host_that_does_not_know_the_flow_leaves_the_step_to_the_sweep_of_one_that_does()
+    {
+        // Arrange — for example a host that only serves the dashboard
+        var calls = RecordCalls();
+        var dispatcher = new FlowSignalDispatcher(
+            _signalStore, _runStore, new FlowRegistry([]), _stepDispatcher, _outputsRepository, runtimeStores: [UnclaimedStep()], telemetry: null, logger: null);
+
+        // Act
+        var result = await dispatcher.DispatchAsync(_runId, SignalName, "{}");
+
+        // Assert
+        Assert.Equal(SignalDeliveryStatus.Delivered, result.Status);
+        Assert.Equal(["renew", "run"], calls.Select(call => call.Name));
+        Assert.Empty(_stepDispatcher.ReceivedCalls());
+    }
+
+    /// <summary>The calls that matter for the step's dispatch record, in their order, with the token they were given.</summary>
+    private List<(string Name, Guid Token)> RecordCalls()
+    {
+        var calls = new List<(string, Guid)>();
+        var run = _runStore.GetRunAsync(_runId).Result;
+        _runStore.GetRunAsync(_runId).Returns(_ =>
+        {
+            calls.Add(("run", Guid.Empty));
+            return Task.FromResult(run);
+        });
+        _runStore.RenewDispatchAsync(_runId, StepKey, Arg.Any<Guid>(), CancellationToken.None).Returns(call =>
+        {
+            calls.Add(("renew", call.ArgAt<Guid>(2)));
+            return Task.FromResult(true);
+        });
+        _runStore.AnnotateDispatchAsync(_runId, StepKey, Arg.Any<Guid>(), Arg.Any<string>(), CancellationToken.None).Returns(call =>
+        {
+            calls.Add(($"annotate:{call.ArgAt<string>(3)}", call.ArgAt<Guid>(2)));
+            return Task.CompletedTask;
+        });
+        _stepDispatcher.EnqueueStepAsync(Arg.Any<IExecutionContext>(), Arg.Any<IFlowDefinition>(), Arg.Any<IStepInstance>(), Arg.Any<CancellationToken>()).Returns(_ =>
+        {
+            calls.Add(("enqueue", Guid.Empty));
+            return new ValueTask<string?>("job-7");
+        });
+        return calls;
+    }
+
+    private IFlowRunRuntimeStore UnclaimedStep()
+    {
+        var store = Substitute.For<IFlowRunRuntimeStore>();
+        store.IsStepClaimedAsync(_runId, StepKey).Returns(Task.FromResult(false));
+        return store;
     }
 
     /// <summary>Builds the subject under test with the shared substitutes and the supplied runtime store.</summary>

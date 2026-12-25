@@ -18,6 +18,19 @@ namespace FlowOrchestrator.Core.Tests.Execution;
 internal static class EngineTestStores
 {
     /// <summary>
+    /// Creates a substitute for a signal store written before 2.2. It only delivers: the overload that records the dispatch as well calls the one that does not, as the default
+    /// implementation of the interface does, which a substitute does not have.
+    /// </summary>
+    /// <returns>A substitute whose deliveries are still to be configured.</returns>
+    public static IFlowSignalStore SignalStoreThatOnlyDelivers()
+    {
+        var store = Substitute.For<IFlowSignalStore>();
+        store.DeliverSignalAsync(Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<Guid>(), Arg.Any<CancellationToken>())
+            .Returns(call => store.DeliverSignalAsync(call.ArgAt<Guid>(0), call.ArgAt<string>(1), call.ArgAt<string>(2), call.ArgAt<CancellationToken>(4)));
+        return store;
+    }
+
+    /// <summary>
     /// Creates a runtime-store substitute that grants every claim and skip, reports no claimed keys, no run
     /// status, and the supplied step statuses (empty when <paramref name="statuses"/> is
     /// <see langword="null"/>).

@@ -212,6 +212,21 @@ internal sealed class InMemoryFlowSignalStore : IFlowSignalStore, IFlowRetention
     }
 
     /// <inheritdoc/>
+    /// <remarks>
+    /// Two writes, one after the other: a process that ends between them takes both along. A standalone store has no dispatch records, and leaves them to the caller.
+    /// </remarks>
+    public async ValueTask<SignalDeliveryResult> DeliverSignalAsync(Guid runId, string signalName, string payloadJson, Guid dispatchToken, CancellationToken ct)
+    {
+        var result = await DeliverSignalAsync(runId, signalName, payloadJson, ct).ConfigureAwait(false);
+        if (_runStore is null || result is not { Status: SignalDeliveryStatus.Delivered, StepKey: { } stepKey })
+        {
+            return result;
+        }
+
+        return result with { IsDispatchRecorded = await _runStore.RenewDispatchAsync(runId, stepKey, dispatchToken, ct).ConfigureAwait(false) };
+    }
+
+    /// <inheritdoc/>
     public ValueTask<FlowSignalWaiter?> GetWaiterAsync(Guid runId, string stepKey, CancellationToken ct = default)
     {
         _waiters.TryGetValue((runId, stepKey), out var waiter);

@@ -21,6 +21,6 @@ public sealed class InMemoryRunTransitionStoreContractTests : RunTransitionStore
     internal override FrontierStores CreateStores()
     {
         var store = new InMemoryFlowRunStore();
-        return new FrontierStores(store, store, store, new InMemoryOutputsRepository());
+        return new FrontierStores(store, store, store, new InMemoryOutputsRepository()) { Signals = new InMemoryFlowSignalStore(store) };
     }
 }

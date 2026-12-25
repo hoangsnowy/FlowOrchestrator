@@ -158,6 +158,7 @@ FlowOrchestrator.Core.Storage.IFlowRunStore.ReleaseDispatchAsync(System.Guid run
 FlowOrchestrator.Core.Storage.IFlowRunStore.RenewDispatchAsync(System.Guid runId, string! stepKey, System.Guid token, System.Threading.CancellationToken ct) -> System.Threading.Tasks.Task<bool>!
 FlowOrchestrator.Core.Storage.IFlowRunStore.TryRecordDispatchAsync(System.Guid runId, string! stepKey, System.Guid token, System.Threading.CancellationToken ct) -> System.Threading.Tasks.Task<bool>!
 FlowOrchestrator.Core.Storage.IFlowRunStore.TryRecordLeasedStepStartAsync(FlowOrchestrator.Core.Storage.StepLease! lease, string! stepType, string? inputJson, string? jobId, string? serverId) -> System.Threading.Tasks.Task<bool>!
+FlowOrchestrator.Core.Storage.IFlowSignalStore.DeliverSignalAsync(System.Guid runId, string! signalName, string! payloadJson, System.Guid dispatchToken, System.Threading.CancellationToken ct) -> System.Threading.Tasks.ValueTask<FlowOrchestrator.Core.Storage.SignalDeliveryResult>
 FlowOrchestrator.Core.Storage.ParkSchedule
 FlowOrchestrator.Core.Storage.ParkSchedule.<Clone>$() -> FlowOrchestrator.Core.Storage.ParkSchedule!
 FlowOrchestrator.Core.Storage.ParkSchedule.Equals(FlowOrchestrator.Core.Storage.ParkSchedule? other) -> bool
@@ -232,6 +233,8 @@ FlowOrchestrator.Core.Storage.RunPin.ManifestHash.init -> void
 FlowOrchestrator.Core.Storage.RunPin.RunExists.get -> bool
 FlowOrchestrator.Core.Storage.RunPin.RunExists.init -> void
 FlowOrchestrator.Core.Storage.RunPin.RunPin() -> void
+FlowOrchestrator.Core.Storage.SignalDeliveryResult.IsDispatchRecorded.get -> bool
+FlowOrchestrator.Core.Storage.SignalDeliveryResult.IsDispatchRecorded.init -> void
 FlowOrchestrator.Core.Storage.StepPark
 FlowOrchestrator.Core.Storage.StepPark.<Clone>$() -> FlowOrchestrator.Core.Storage.StepPark!
 FlowOrchestrator.Core.Storage.StepPark.Detail.get -> string?

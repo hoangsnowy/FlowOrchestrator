@@ -333,6 +333,6 @@ internal static class SqlTransitionStores
     public static FrontierStores Create(string connectionString)
     {
         var store = new SqlFlowRunStore(connectionString);
-        return new FrontierStores(store, store, store, new SqlOutputsRepository(connectionString));
+        return new FrontierStores(store, store, store, new SqlOutputsRepository(connectionString)) { Signals = new SqlFlowSignalStore(connectionString) };
     }
 }

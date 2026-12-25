@@ -64,6 +64,25 @@ public interface IFlowSignalStore
         CancellationToken ct = default);
 
     /// <summary>
+    /// <see cref="DeliverSignalAsync(Guid, string, string, CancellationToken)"/> that also records, in the same atomic write, that the step it has delivered to is to be sent to the
+    /// runtime.
+    /// </summary>
+    /// <param name="runId">The run whose waiter should receive the payload.</param>
+    /// <param name="signalName">Signal name to look up.</param>
+    /// <param name="payloadJson">Pre-serialised JSON payload supplied by the caller.</param>
+    /// <param name="dispatchToken">New for each delivery, as in <see cref="IFlowRunStore.RenewDispatchAsync"/>.</param>
+    /// <param name="ct">Honoured before the payload is recorded; never after.</param>
+    /// <returns>As above. <see cref="SignalDeliveryResult.IsDispatchRecorded"/> says whether the record was written.</returns>
+    /// <remarks>
+    /// The record is that of <see cref="IFlowRunStore.RenewDispatchAsync"/>: the step's dispatch record, not sent yet, with the token. The caller goes on to wake the step, and notes that it did
+    /// (<see cref="IFlowRunStore.AnnotateDispatchAsync(Guid, string, Guid, string, CancellationToken)"/>). When the process ends before that, or the queue refuses the message, the sweep of
+    /// unsent dispatches finds the record and sends the step. Without it, nobody knows that a step sleeps whose signal has come, until its timeout. The default implementation only
+    /// delivers. The caller then records the dispatch in a call of its own, and a process that ends between the two leaves the step asleep.
+    /// </remarks>
+    ValueTask<SignalDeliveryResult> DeliverSignalAsync(Guid runId, string signalName, string payloadJson, Guid dispatchToken, CancellationToken ct)
+        => DeliverSignalAsync(runId, signalName, payloadJson, ct);
+
+    /// <summary>
     /// Returns the waiter for the given run + step key, or <see langword="null"/> if none is registered.
     /// </summary>
     ValueTask<FlowSignalWaiter?> GetWaiterAsync(
