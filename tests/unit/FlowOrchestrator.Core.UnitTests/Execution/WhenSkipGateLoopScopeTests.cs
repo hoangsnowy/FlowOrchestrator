@@ -56,10 +56,10 @@ public sealed class WhenSkipGateLoopScopeTests
         var ctx = new FlowOrchestrator.Core.Execution.ExecutionContext { RunId = runId };
 
         // Act
-        var skipped = await gate.IsFalseAndSkippedAsync(ctx, flow, "loop.0.check", check);
+        var verdict = await gate.SkipIfFalseAsync(ctx, flow, "loop.0.check", check);
 
         // Assert — the clause is true in this iteration, so recovery must dispatch the step, not skip it.
-        Assert.False(skipped);
+        Assert.Equal(WhenVerdict.Runs, verdict);
         await runtimeStore.DidNotReceiveWithAnyArgs().TryRecordSkippedStepAsync(default!);
     }
 }

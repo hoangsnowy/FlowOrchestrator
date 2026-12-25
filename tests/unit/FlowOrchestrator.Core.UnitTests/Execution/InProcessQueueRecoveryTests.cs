@@ -194,14 +194,113 @@ public sealed class InProcessQueueRecoveryTests
         sim.Retry(0, runId, "a");
         sim.RunAlone(0, "a");
 
-        // Act
+        // Act - the other host starts the step, and dies
         await sim.StartReplicaAsync(1, flow, recover: true);
-        var afterwards = sim.RunStatus(runId);
+        var afterwards = (sim.Statuses(runId)["a"], sim.RunStatus(runId));
         var hasStarted = await sim.Store.TryRecordLeasedStepStartAsync(lease!, "Work", null, null, null);
+        sim.RecoverWithoutRestart(1, workers: 1);
 
         // Assert
-        Assert.Equal(StepStatus.Succeeded, sim.Statuses(runId)["a"]);
-        Assert.Equal("Running", afterwards);
+        Assert.Equal((StepStatus.Succeeded, "Running"), afterwards);
         Assert.True(hasStarted);
+        Assert.Equal((StepStatus.Succeeded, "Succeeded"), (sim.Statuses(runId)["d"], sim.RunStatus(runId)));
+    }
+
+    [Fact]
+    public async Task ALongRowOfSkipsInsideALoop_IsFollowedToItsEndByOneStart()
+    {
+        // Arrange - the first of ten steps succeeds. The second one runs only after a failure, and each of the others after the one before it.
+        static LoopStepMetadata RowOfSkips()
+        {
+            var steps = new StepCollection { ["s0"] = Work() };
+            for (var i = 1; i < 10; i++)
+            {
+                steps[$"s{i}"] = Work($"s{i - 1}");
+                steps[$"s{i}"].RunAfter[$"s{i - 1}"] = new RunAfterCondition { Statuses = [i == 1 ? StepStatus.Failed : StepStatus.Succeeded] };
+            }
+
+            var loop = Loop(1, steps);
+            loop.ForEach = new List<object?> { 1 };
+            return loop;
+        }
+
+        var undisturbed = await StartAsync(new StepCollection { ["each"] = RowOfSkips() });
+        undisturbed.Sim.Drain(workers: 1);
+        var (sim, flow, runId) = await StartAsync(new StepCollection { ["each"] = RowOfSkips() });
+        sim.RunAlone(0, "each");
+        await sim.HoldOnAnotherWorkerAsync(runId, "each.0.s0", outputJson: null);
+        await sim.Store.RecordStepCompleteAsync(runId, "each.0.s0", "Succeeded", null, null);
+        sim.KillAll();
+        sim.StopReplica(0);
+
+        // Act - the process had died before it went on from the first step
+        await sim.StartReplicaAsync(0, flow, recover: true);
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.Equal(11, sim.Statuses(runId).Count);
+        Assert.Equal(undisturbed.Sim.Statuses(undisturbed.RunId).OrderBy(row => row.Key), sim.Statuses(runId).OrderBy(row => row.Key));
+        Assert.Equal(undisturbed.Sim.RunStatus(undisturbed.RunId), sim.RunStatus(runId));
+        Assert.NotEqual("Running", sim.RunStatus(runId));
+    }
+
+    [Fact]
+    public async Task AStepWhoseClauseIsFalse_AndThatADeadWorkerHasClaimed_DoesNotKeepAStartBusy()
+    {
+        // Arrange - a worker of an earlier version claimed b to skip it, and died before it did. The claim is too young to be released.
+        var b = Work("a");
+        b.RunAfter["a"] = new RunAfterCondition { Statuses = [StepStatus.Succeeded], When = "1 == 2" };
+        var (sim, flow, runId) = await StartAsync(new StepCollection { ["a"] = Work(), ["b"] = b, ["c"] = Work("b") });
+        await sim.HoldOnAnotherWorkerAsync(runId, "a", outputJson: null);
+        await sim.Store.RecordStepCompleteAsync(runId, "a", "Succeeded", null, null);
+        Assert.True(await sim.Store.TryClaimStepAsync(runId, "b"));
+        sim.KillAll();
+        sim.StopReplica(0);
+        var reads = 0;
+        sim.OnCall = name => reads += name.StartsWith(nameof(IFlowRunRuntimeStore.GetStepStatusesAsync), StringComparison.Ordinal) ? 1 : 0;
+
+        // Act
+        await sim.StartReplicaAsync(0, flow, recover: true);
+
+        // Assert
+        Assert.InRange(reads, 1, 5);
+        Assert.Equal("Running", sim.RunStatus(runId));
+        Assert.Empty(sim.QueuedKeys);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ASkipThatAnotherWorkerRecorded_JustBeforeItDied_IsGoneOnFromByAHostThatStarts(bool isClauseFalse)
+    {
+        // Arrange - c runs after b was skipped, because its clause is false or because a has not failed
+        var b = Work("a");
+        b.RunAfter["a"] = isClauseFalse
+            ? new RunAfterCondition { Statuses = [StepStatus.Succeeded], When = "1 == 2" }
+            : new RunAfterCondition { Statuses = [StepStatus.Failed] };
+        var c = Work("b");
+        c.RunAfter["b"] = new RunAfterCondition { Statuses = [StepStatus.Skipped] };
+        var (sim, flow, runId) = await StartAsync(new StepCollection { ["a"] = Work(), ["b"] = b, ["c"] = c });
+        await sim.HoldOnAnotherWorkerAsync(runId, "a", outputJson: null);
+        await sim.Store.RecordStepCompleteAsync(runId, "a", "Succeeded", null, null);
+        sim.KillAll();
+        sim.StopReplica(0);
+
+        // Act - the other worker is faster than the host that starts, which has read the steps before that
+        sim.OnCall = name =>
+        {
+            if (name == nameof(IFlowRunRuntimeStore.TryRecordSkippedStepAsync))
+            {
+                sim.OnCall = null;
+                Assert.True(sim.Store.TryRecordSkippedStepAsync(new StepSkip(runId, "b", "Work", "by the other worker")).GetAwaiter().GetResult());
+            }
+        };
+        await sim.StartReplicaAsync(0, flow, recover: true);
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.Null(sim.OnCall);
+        Assert.Equal(["c"], sim.Executions.Select(e => e.Key));
+        Assert.Equal("Succeeded", sim.RunStatus(runId));
     }
 }

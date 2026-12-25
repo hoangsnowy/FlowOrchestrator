@@ -19,6 +19,13 @@ namespace FlowOrchestrator.Core.Hosting.Internal;
 /// </remarks>
 internal sealed class RunRecoverer
 {
+    /// <summary>
+    /// After this many sweeps, and more than the flow has steps, recovery gives a run up. Every sweep but one that is followed by another has written a status, so this is
+    /// only against a store that says it has recorded a skip and has not. Workers of other hosts may finish steps meanwhile whose skips this pass finds first, so
+    /// the number of steps alone is no limit.
+    /// </summary>
+    private const int MaxSweeps = 1_000;
+
     private readonly IFlowRunStore _runStore;
     private readonly IFlowRunRuntimeStore _runtimeStore;
     private readonly IFlowGraphPlanner _graphPlanner;
@@ -107,11 +114,14 @@ internal sealed class RunRecoverer
 
         // The same fixed point the engine's continuation reaches: a When-skip or blocked-skip recorded in one
         // sweep can unblock (or block) dependents, settle a loop or free a loop slot, so sweep again until a
-        // sweep writes no status. Bounded like the continuation's loop. Each sweep is O(steps in the run);
+        // sweep writes no status: nobody else goes on from what this pass has written. Each sweep is O(steps in the run);
         // recovery runs once per active run at startup, never per step completion.
         var sweeps = 0;
+        var hasLookedAgain = false;
         while (true)
         {
+            var isSkipRefused = false;
+
             // Loop barriers first: the host can have died between the last iteration completing and
             // the continuation settling its loop step, which would leave the loop Running forever and
             // its downstream steps unreachable. Settling here makes them Ready for the pass below.
@@ -164,6 +174,10 @@ internal sealed class RunRecoverer
                     wroteStatus = wroteSinceDispatch = true;
                     HostingLog.RecoverySkippedBlockedStep(_logger, blockedKey, run.Id);
                 }
+                else
+                {
+                    isSkipRefused = true;
+                }
             }
 
             // Ready steps — re-enqueue if no dispatch record (crash between persist and enqueue).
@@ -183,10 +197,16 @@ internal sealed class RunRecoverer
                 // When is evaluated only at schedule time; RunStepAsync never re-checks it. Recovery is a
                 // scheduling path, so it applies the clause here — otherwise a host that died between a
                 // parent's completion and its continuation runs a child whose When is false on restart.
-                if (await _whenGate.IsFalseAndSkippedAsync(ctx, flow, stepKey, metadata).ConfigureAwait(false))
+                var verdict = await _whenGate.SkipIfFalseAsync(ctx, flow, stepKey, metadata).ConfigureAwait(false);
+                if (verdict == WhenVerdict.Skipped)
                 {
                     wroteStatus = wroteSinceDispatch = true;
                     HostingLog.RecoverySkippedWhenFalse(_logger, stepKey, run.Id);
+                }
+
+                if (verdict != WhenVerdict.Runs)
+                {
+                    isSkipRefused |= verdict == WhenVerdict.SkippedElsewhere;
                     continue;
                 }
 
@@ -221,10 +241,17 @@ internal sealed class RunRecoverer
 
             if (!wroteStatus)
             {
-                break;
+                if (!isSkipRefused || hasLookedAgain)
+                {
+                    break;
+                }
+
+                // Another worker has the step. It may have recorded the skip since the statuses were read, and have died before it went on from it. Only one more
+                // look: a claim that a dead worker left behind is refused every time, and hosts at work in a long loop record one skip after the other.
+                hasLookedAgain = true;
             }
 
-            if (++sweeps > flow.Manifest.Steps.Count + 4)
+            if (++sweeps > MaxSweeps && PassLimit.IsReached(flow, sweeps))
             {
                 // Not converged: the statuses in hand predate the last writes, so take no decision to close the run on them.
                 HostingLog.RecoveryNothingOrphaned(_logger, run.Id);

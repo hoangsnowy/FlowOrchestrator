@@ -86,6 +86,12 @@ runtime and store, and was found by simulation. A scheduled check now reads one 
 
 - **If you wrote your own store,** override `IFlowRunStore.RenewDispatchAsync` with one atomic write; the default implementation has the gap. **If you wrap a built-in store,** forward it.
 
+### Fixed — startup recovery could stop half way through a loop
+
+When a host died just before it could skip the steps that no longer had a reason to run, startup recovery does so. It gave up after about five such steps in a row, however long the row was
+inside a `ForEach`: the loop stayed `Running`, and each further start did five more. It also did not go on from such a step when another host had skipped it at the same moment and died right
+after. This affected 2.0 and 2.1 on every runtime and store, and was found by simulation.
+
 ### Fixed — a host that starts could complete a run that was still at work
 
 A host that starts completes runs that nobody goes on with. It took a run for one of those when all its steps were over except one that no longer had a reason to run, because an operator's
