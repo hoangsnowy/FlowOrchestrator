@@ -191,8 +191,8 @@ internal sealed class HarnessHost : IAsyncDisposable
                         sb.ConnectionString = options.ServiceBusConnectionString
                             ?? throw new InvalidOperationException("--runtime servicebus needs --servicebus <connection string>.");
                         // The emulator rejects management operations; entities come from its Config.json
-                        // (see ServiceBusEmulatorConfig). A real namespace would leave this on.
-                        sb.AutoCreateTopology = false;
+                        // (see ServiceBusEmulatorConfig). On a real namespace the runtime creates them.
+                        sb.AutoCreateTopology = !options.IsServiceBusEmulator;
                     });
                     break;
                 default:

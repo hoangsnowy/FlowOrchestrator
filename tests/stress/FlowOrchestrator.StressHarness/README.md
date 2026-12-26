@@ -172,6 +172,12 @@ longer exist and throttle every processor. Emulator 2.x requires the namespace n
 duplicate detection at 5 min; the cron queue's window is set to 20 s so the restart double-fire case is
 reachable with a per-minute cron.
 
+**A real Service Bus namespace** (Standard or Premium; Basic has no topics): put the connection string into a file and
+pass `--servicebus @<file>`. The arguments are written into every report and into the command lines of the workers, and
+the key must not be. The runtime creates its topic, subscriptions and cron queue there. Delete `flow-steps` and
+`flow-cron-triggers` after each scenario, for the same reason as above. A namespace finds what the emulator hides: it
+takes seconds instead of milliseconds until a host has started, and its clock is not that of the hosts.
+
 **Container memory:** give SQL Server a cap (`MSSQL_MEMORY_LIMIT_MB`) below the container limit — every
 measurement creates a database, and an uncapped server inside a 4 GB container was OOM-killed after ~30.
 

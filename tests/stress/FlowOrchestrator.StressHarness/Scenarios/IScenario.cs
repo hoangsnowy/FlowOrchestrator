@@ -28,6 +28,20 @@ internal static class ScenarioSupport
     /// <returns>The text.</returns>
     public static string Inv(FormattableString value) => value.ToString(CultureInfo.InvariantCulture);
 
+    /// <summary>The minute a cron run is for.</summary>
+    /// <param name="run">The run.</param>
+    /// <returns>
+    /// The time in the id of its tick, where the runtime gives it one (Service Bus); otherwise the minute it started in. A broker delivers a
+    /// tick by its own clock: where that is seconds ahead of the host's, the run starts in the minute before.
+    /// </returns>
+    public static DateTimeOffset CronMinute(FlowRunRecord run)
+    {
+        const int length = 28; // 2026-12-26T04:40:00.0000000Z
+        var time = run.BackgroundJobId is { Length: > length } id
+            && DateTimeOffset.TryParseExact(id.AsSpan(id.Length - length), "O", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var tick) ? tick : run.StartedAt;
+        return new DateTimeOffset(time.UtcTicks - (time.UtcTicks % TimeSpan.TicksPerMinute), TimeSpan.Zero);
+    }
+
     /// <summary>Store operations normalised to one unit of work (a step, an iteration, a signal).</summary>
     /// <param name="ops">Counter snapshot.</param>
     /// <param name="units">Units of work in the interval.</param>

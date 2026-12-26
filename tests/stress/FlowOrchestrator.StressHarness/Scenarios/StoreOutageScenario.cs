@@ -185,7 +185,7 @@ internal sealed class StoreOutageScenario : IScenario
 
         var cronStuck = cronRuns.Count(r => r.Status == "Running");
         var repeated = cronRuns.Where(r => r.BackgroundJobId is not null).GroupBy(r => r.BackgroundJobId).Where(g => g.Count(r => r.Status == "Succeeded") > 1).ToList();
-        var missedMinutes = Enumerable.Range(0, 2).Select(m => firstMinute.AddMinutes(m)).Concat(outageMinute is { } during ? [during] : []).Where(m => !cronRuns.Any(r => r.StartedAt >= m && r.StartedAt < m.AddMinutes(1))).ToList();
+        var missedMinutes = Enumerable.Range(0, 2).Select(m => firstMinute.AddMinutes(m)).Concat(outageMinute is { } during ? [during] : []).Where(m => !cronRuns.Any(r => CronMinute(r) == m)).ToList();
         result.Metrics["runStatuses"] = statuses;
         result.Metrics["stuckRuns"] = stuck;
         result.Metrics["failedRuns"] = failed;

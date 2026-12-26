@@ -152,6 +152,12 @@ internal sealed class HarnessOptions
     /// <summary>Service Bus runtime: connection string (emulator or namespace).</summary>
     public string? ServiceBusConnectionString { get; private set; }
 
+    /// <summary><c>--servicebus</c> as it was given; workers get this and not the connection string, so that the key of a real namespace is in no command line and no report.</summary>
+    public string? ServiceBusArgument { get; private set; }
+
+    /// <summary>Whether <see cref="ServiceBusConnectionString"/> is the emulator, which takes no management operations.</summary>
+    public bool IsServiceBusEmulator => ServiceBusConnectionString?.Contains("UseDevelopmentEmulator=true", StringComparison.OrdinalIgnoreCase) ?? false;
+
     /// <summary>The raw arguments, echoed into every report.</summary>
     public IReadOnlyList<string> RawArgs { get; private set; } = [];
 
@@ -182,7 +188,7 @@ internal sealed class HarnessOptions
           deploy-mid-run:    --scenario-runs 10 (per variant) [--surge] [--pinned]          (any database backend, any runtime)
           cron-schedules:    --replicas 3                                                    (hangfire|servicebus)
           store-outage:      --replicas 3 --scenario-runs 240                                (any database backend + hangfire|servicebus)
-          service bus:       --runtime servicebus --servicebus "<connection string>"; --role sb-config --out <Config.json>
+          service bus:       --runtime servicebus --servicebus "<connection string>" or @<file that holds it>; --role sb-config --out <Config.json>
           common:            --settle-timeout 300 (seconds) --hangfire-workers <n> --hangfire-schedule-poll-ms <ms>
                              --hangfire-invisibility <duration>
         """;
@@ -250,7 +256,10 @@ internal sealed class HarnessOptions
                 case "--role": o.Role = Next(); break;
                 case "--park-interval": o.ParkInterval = ParseDuration(flag, Next()); break;
                 case "--manifest-version": o.ManifestVersion = PositiveInt(flag, Next()); break;
-                case "--servicebus": o.ServiceBusConnectionString = Next(); break;
+                case "--servicebus":
+                    o.ServiceBusArgument = Next();
+                    o.ServiceBusConnectionString = o.ServiceBusArgument.StartsWith('@') ? File.ReadAllText(o.ServiceBusArgument[1..]).Trim() : o.ServiceBusArgument;
+                    break;
                 case "--replica-id": o.ReplicaId = NonNegativeInt(flag, Next()); break;
                 case "--worker-flows": o.WorkerFlows = Next(); break;
                 default: throw new ArgumentException($"Unknown option '{flag}'.");

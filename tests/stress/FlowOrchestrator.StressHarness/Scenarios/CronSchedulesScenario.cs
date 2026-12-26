@@ -119,7 +119,7 @@ internal sealed class CronSchedulesScenario : IScenario
 
         // ── Count fired runs by minute ──
         var (runs, _) = await runStore.GetRunsPageAsync(cron.Id, null, 0, 100_000, null).ConfigureAwait(false);
-        var perMinute = runs.GroupBy(r => Minute(r.StartedAt.UtcDateTime)).ToDictionary(g => g.Key, g => g.Count());
+        var perMinute = runs.GroupBy(r => CronMinute(r).UtcDateTime).ToDictionary(g => g.Key, g => g.Count());
         result.Line("## Cron schedules");
         result.Line();
         result.Line(Inv($"API answers: PUT */2 → {(int?)changeStatus} {Trunc(changeBody)}; pause → {(int?)pauseStatus}; resume → {(int?)resumeStatus}; PUT * → {(int?)restoreStatus}."));
