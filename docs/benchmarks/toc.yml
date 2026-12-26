@@ -69,3 +69,6 @@
 
 - name: "Service Bus: a real namespace against the emulator (2026-12-26)"
   href: service-bus-real-namespace-2026-12-26.md
+
+- name: "Service Bus: how many steps at once (2026-12-26)"
+  href: service-bus-concurrency-2026-12-26.md

@@ -97,7 +97,7 @@ builder.Services.AddFlowOrchestrator(options =>
         // sb.StepTopicName    = "flow-steps";          // defaults shown
         // sb.CronQueueName    = "flow-cron-triggers";
         // sb.SubscriptionPrefix = "flow-";
-        // sb.MaxConcurrentCallsPerSubscription = 8;
+        // sb.MaxConcurrentCallsPerSubscription = 32;   // steps of one flow at once, per host
     });
     options.AddFlow<MyFlow>();
 });
@@ -126,7 +126,7 @@ later, its steps wait on the subscription until a host is started, so restart th
 | `StepTopicName` | `string` | `"flow-steps"` | Topic that step-dispatch messages are published to; shared by all registered flows. |
 | `CronQueueName` | `string` | `"flow-cron-triggers"` | Queue carrying self-perpetuating scheduled cron-trigger messages. |
 | `SubscriptionPrefix` | `string` | `"flow-"` | Prefix for per-flow subscription names — the subscription becomes `flow-{flowId}`. |
-| `MaxConcurrentCallsPerSubscription` | `int` | `8` | Messages a single per-flow subscription processor handles concurrently. |
+| `MaxConcurrentCallsPerSubscription` | `int` | `32` (8 before 2.4) | Steps of one flow that a host runs at the same time. See [Service Bus concurrency](production-checklist.md#service-bus-concurrency). |
 | `AutoCreateTopology` | `bool` | `true` | Create topic / queue / subscriptions at startup via `ServiceBusAdministrationClient`. Requires Manage rights. |
 | `DuplicateDetectionWindow` | `TimeSpan` | 10 minutes | Duplicate-detection history window applied to the topic and cron queue when `AutoCreateTopology` is enabled. On the step topic every dispatch carries a unique `MessageId` (`{runId}:{stepKey}:{nonce}`), so the window only absorbs the SDK re-sending one message after a transient failure; on the cron queue the id is deterministic per fire time and chain (`{flowId}:{triggerKey}:{fireAt}:{chainEpoch}`), so it also collapses the same firing of the same schedule scheduled by several replicas, while a replacement schedule's first tick at the same instant is kept. |
 | `MaxDeliveryCount` | `int` | `10` | Deliveries of one message before the broker dead-letters it. When a message cannot be handled because the store or the broker is unavailable, the runtime schedules a copy after the third delivery and completes the original: 15 seconds later at first, then less often, up to every 5 minutes for about two hours. Only then is it left to be dead-lettered. |
