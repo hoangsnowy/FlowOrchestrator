@@ -118,8 +118,12 @@ internal sealed class InterleavingSim
     public bool OutputsAreRemote { get; init; }
 
     /// <summary>
-    /// Whether a replica takes messages while it still syncs its manifest, as a host does: the sync is one more concurrent operation then, and calls to the flow store are yield points.
+    /// Whether a replica takes messages before it has synced its manifest, as a host does: the sync is one more concurrent operation then.
     /// </summary>
+    /// <remarks>
+    /// Calls to the flow store are no yield points: several workers would wait for one write, and the runtime resumes all but one of them on another thread, where nothing
+    /// can be repeated. <c>ManifestRegistrationTests</c> covers that.
+    /// </remarks>
     public bool WorksBeforeItsSync { get; init; }
 
     /// <summary>What the replicas do about pinned runs. They do not honour them unless this turns it on.</summary>
@@ -232,11 +236,10 @@ internal sealed class InterleavingSim
     public async Task StartReplicaAsync(int replica, IFlowDefinition flow, bool recover)
     {
         var registry = new FlowRegistry([flow]);
-        var flowStore = WorksBeforeItsSync ? YieldingProxy.Wrap<IFlowStore>(FlowStore, this) : FlowStore;
-        var registration = new ManifestRegistration(registry, flowStore, new FlowGraphPlanner());
-        _replicas[replica] = (CreateEngine(replica, registry, flowStore, registration), flow);
+        var registration = new ManifestRegistration(registry, FlowStore, new FlowGraphPlanner());
+        _replicas[replica] = (CreateEngine(replica, registry, registration), flow);
         var sync = new FlowSyncHostedService(
-            registry, flowStore, Substitute.For<IRecurringTriggerSync>(), new FlowGraphPlanner(), NullLogger<FlowSyncHostedService>.Instance, registration);
+            registry, FlowStore, Substitute.For<IRecurringTriggerSync>(), new FlowGraphPlanner(), NullLogger<FlowSyncHostedService>.Instance, registration);
         await sync.StartingAsync(CancellationToken.None);
         if (WorksBeforeItsSync)
         {
@@ -644,14 +647,14 @@ internal sealed class InterleavingSim
         }
     }
 
-    private FlowOrchestratorEngine CreateEngine(int replica, FlowRegistry registry, IFlowStore flowStore, ManifestRegistration registration)
+    private FlowOrchestratorEngine CreateEngine(int replica, FlowRegistry registry, ManifestRegistration registration)
     {
         var missing = MissingTypes.GetValueOrDefault(replica, []);
         IStepHandlerMetadata[] handlers = [.. new[] { "Work", "Gate", "Extra" }.Except(missing).Select(type => new WorkHandler(type, this, replica)), new LoopHandler(), new SignalHandler(this, replica)];
         var manifests = _manifests[replica] = new PinnedManifests(PinningOf.GetValueOrDefault(replica, Pinning), NullLogger<PinnedManifests>.Instance);
         var executor = new DefaultStepExecutor(handlers, Substitute.For<IServiceProvider>(), _outputs, _runStore) { Pause = static _ => Task.CompletedTask };
         return new FlowOrchestratorEngine(
-            _dispatcher, new FlowGraphPlanner(), executor, flowStore, _runStore, _outputs, Substitute.For<IExecutionContextAccessor>(), registry,
+            _dispatcher, new FlowGraphPlanner(), executor, FlowStore, _runStore, _outputs, Substitute.For<IExecutionContextAccessor>(), registry,
             [_runtimeStore], [_controlStore], new FlowRunControlOptions(), new FlowObservabilityOptions { EnableOpenTelemetry = EmitsMetrics },
             Telemetry, NullLogger<FlowOrchestratorEngine>.Instance, NoopFlowEventNotifier.Instance,
             signalStore: SignalStore, leaseKeeper: _keeper, pinStore: _pinStore, manifests: manifests, registration: registration) { Pause = static _ => Task.CompletedTask };
