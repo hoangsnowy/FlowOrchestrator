@@ -92,6 +92,13 @@ same time. Two things follow, and both are deterministic:
   version — the deploy finished, or was rolled back — the store agrees with all of them and every
   handed-back step is decided on its next delivery.
 
+  A host stores its manifest before it sends the first step of a flow. (Up to 2.3.0 a new host could
+  send steps for as long as its start took, about two seconds with Service Bus, and an old replica
+  that got a newly added one recorded it `Skipped`.) What counts is the replica that started **last**:
+  if one of the old version is started again during the deploy, by a crash or by autoscaling, its
+  manifest is the stored one until the next new replica starts, and old replicas record newly added
+  steps `Skipped`. [Pin the flow](manifest-pinning.md) if that matters.
+
   Before 2.0, a not-yet-restarted replica handed a newly added step recorded it `Skipped`
   immediately. Its dependents were then cascade-skipped and the run could end `Skipped` with the
   new step never having run, while the in-memory runtime (single process, no mixed window) ran

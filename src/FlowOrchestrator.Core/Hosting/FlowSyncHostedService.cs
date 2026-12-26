@@ -18,12 +18,11 @@ namespace FlowOrchestrator.Core.Hosting;
 /// <see cref="IRecurringTriggerDispatcher"/> (Hangfire, in-memory timer, Service Bus), reached
 /// through <see cref="RecurringTriggerSync"/>. A flow that fails validation stops host start-up.
 /// </remarks>
-internal sealed class FlowSyncHostedService : IHostedService
+internal sealed class FlowSyncHostedService : IHostedLifecycleService
 {
     private readonly FlowRegistry _flows;
-    private readonly IFlowStore _store;
     private readonly IRecurringTriggerSync _triggerSync;
-    private readonly IFlowGraphPlanner _graphPlanner;
+    private readonly ManifestRegistration _registration;
     private readonly ILogger<FlowSyncHostedService> _logger;
 
     /// <summary>Initialises the hosted service with required services.</summary>
@@ -32,13 +31,21 @@ internal sealed class FlowSyncHostedService : IHostedService
         IFlowStore store,
         IRecurringTriggerSync triggerSync,
         IFlowGraphPlanner graphPlanner,
-        ILogger<FlowSyncHostedService> logger)
+        ILogger<FlowSyncHostedService> logger,
+        ManifestRegistration? registration = null)
     {
         _flows = flows;
-        _store = store;
         _triggerSync = triggerSync;
-        _graphPlanner = graphPlanner;
+        _registration = registration ?? new ManifestRegistration(flows, store, graphPlanner);
         _logger = logger;
+    }
+
+    /// <summary>Before any service starts, and with that before the runtime takes messages: from now on the engine writes a manifest itself if it needs it earlier.</summary>
+    /// <param name="cancellationToken">Not used: nothing here waits.</param>
+    public Task StartingAsync(CancellationToken cancellationToken)
+    {
+        _registration.Begin();
+        return Task.CompletedTask;
     }
 
     /// <inheritdoc/>
@@ -48,22 +55,7 @@ internal sealed class FlowSyncHostedService : IHostedService
         {
             try
             {
-                var validation = _graphPlanner.Validate(flow);
-                if (!validation.IsValid)
-                {
-                    throw new InvalidOperationException(
-                        $"Flow '{flow.GetType().Name}' ({flow.Id}) is invalid: {string.Join("; ", validation.Errors)}");
-                }
-
-                // The same serialization the engine compares against when a worker meets a step its manifest
-                // does not contain (RegisteredManifest.Matches) — one writer, one reader.
-                var manifestJson = RegisteredManifest.Serialize(flow);
-                var existing = await _store.GetByIdAsync(flow.Id).ConfigureAwait(false);
-                var record = existing ?? new FlowDefinitionRecord { Id = flow.Id };
-                record.Name = flow.GetType().Name;
-                record.Version = flow.Version;
-                record.ManifestJson = manifestJson;
-                await _store.SaveAsync(record).ConfigureAwait(false);
+                var record = await _registration.WriteAsync(flow).ConfigureAwait(false);
                 HostingLog.FlowSynced(_logger, record.Name, record.Id);
 
                 await _triggerSync.SyncTriggersAsync(flow.Id, record.IsEnabled, cancellationToken).ConfigureAwait(false);
@@ -74,8 +66,19 @@ internal sealed class FlowSyncHostedService : IHostedService
                 throw;
             }
         }
+
+        _registration.Complete();
     }
 
     /// <inheritdoc/>
+    public Task StartedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    /// <inheritdoc/>
+    public Task StoppingAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    /// <inheritdoc/>
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    /// <inheritdoc/>
+    public Task StoppedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 }

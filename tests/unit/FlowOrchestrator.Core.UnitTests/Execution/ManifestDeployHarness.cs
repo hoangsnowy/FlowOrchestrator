@@ -128,11 +128,21 @@ internal sealed class ManifestDeployHarness
     /// <param name="replica">Replica number.</param>
     /// <param name="flow">The manifest version the replica holds.</param>
     /// <param name="recover">Whether to run <see cref="FlowRunRecoveryHostedService"/> after the sync.</param>
-    public async Task StartReplicaAsync(int replica, IFlowDefinition flow, bool recover = true)
+    public async Task StartReplicaAsync(int replica, IFlowDefinition flow, bool recover = true) => await (await BeginStartAsync(replica, flow, recover))();
+
+    /// <summary>
+    /// Starts <paramref name="replica"/> up to the point where its runtime takes messages, which is before the sync has run: the runtime's hosted
+    /// services were registered first. The result completes the start.
+    /// </summary>
+    /// <param name="replica">Replica number.</param>
+    /// <param name="flow">The manifest version the replica holds.</param>
+    /// <param name="recover">Whether to run <see cref="FlowRunRecoveryHostedService"/> after the sync.</param>
+    public async Task<Func<Task>> BeginStartAsync(int replica, IFlowDefinition flow, bool recover = true)
     {
         var registry = new FlowRegistry([flow]);
+        var registration = new ManifestRegistration(registry, FlowStore, new FlowGraphPlanner());
         _manifests[replica] = flow;
-        _engines[replica] = CreateEngine(replica, registry);
+        _engines[replica] = CreateEngine(replica, registry, registration);
 
         if (LosesQueuedStepsOnRestart)
         {
@@ -147,9 +157,15 @@ internal sealed class ManifestDeployHarness
             FlowStore,
             Substitute.For<IRecurringTriggerSync>(),
             new FlowGraphPlanner(),
-            NullLogger<FlowSyncHostedService>.Instance);
-        await sync.StartAsync(CancellationToken.None);
+            NullLogger<FlowSyncHostedService>.Instance,
+            registration);
+        await sync.StartingAsync(CancellationToken.None);
+        return () => CompleteStartAsync(sync, registry, recover);
+    }
 
+    private async Task CompleteStartAsync(FlowSyncHostedService sync, FlowRegistry registry, bool recover)
+    {
+        await sync.StartAsync(CancellationToken.None);
         if (recover)
         {
             var recovery = new FlowRunRecoveryHostedService(
@@ -305,7 +321,7 @@ internal sealed class ManifestDeployHarness
     private Task ExecuteAsync(int replica, IStepInstance step)
         => _engines[replica].RunStepAsync(new CoreExecutionContext { RunId = step.RunId }, _manifests[replica], step).AsTask();
 
-    private FlowOrchestratorEngine CreateEngine(int replica, FlowRegistry registry)
+    private FlowOrchestratorEngine CreateEngine(int replica, FlowRegistry registry, ManifestRegistration registration)
     {
         var handlers = new IStepHandlerMetadata[]
         {
@@ -332,7 +348,8 @@ internal sealed class ManifestDeployHarness
             NullLogger<FlowOrchestratorEngine>.Instance,
             NoopFlowEventNotifier.Instance,
             pinStore: Store,
-            manifests: new PinnedManifests(Pinning, NullLogger<PinnedManifests>.Instance));
+            manifests: new PinnedManifests(Pinning, NullLogger<PinnedManifests>.Instance),
+            registration: registration);
     }
 
     private sealed class DeployFlow(Guid id, string version, FlowManifest manifest) : IFlowDefinition

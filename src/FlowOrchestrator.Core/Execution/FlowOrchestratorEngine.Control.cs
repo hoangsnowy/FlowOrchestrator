@@ -51,6 +51,12 @@ internal sealed partial class FlowOrchestratorEngine
         //   - Schedule = "an execution attempt is queued" (idempotent ledger)
         //   - Execute  = "this worker is running it" (atomic claim at top of RunStepAsync)
         // The two responsibilities used to be conflated; splitting them makes broadcast delivery correct.
+        if (_registration is { } registration)
+        {
+            // A worker of the version before takes a step that it does not know for a removed one, until the manifest that has it is stored.
+            await registration.EnsureWrittenAsync(flow.Id).ConfigureAwait(false);
+        }
+
         var token = Guid.NewGuid();
         if (!await _runStore.TryRecordDispatchAsync(ctx.RunId, step.Key, token, CancellationToken.None).ConfigureAwait(false))
         {
