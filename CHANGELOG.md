@@ -6,6 +6,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [2.3.1] - 2026-12-26
+
 ### Fixed — a deploy could skip the step that it added
 
 When a deploy adds a step to a flow, runs in flight run it too. But a new host starts to work on messages before it has stored its manifest: its runtime (Service Bus, Hangfire, in-memory) starts first. When a host of the version before got the new step
