@@ -80,7 +80,34 @@ public sealed class StepSentWhileTheHostStartsTests
     }
 
     [Fact]
-    public async Task NewVersion_WorksWhileItSyncs_NoStepIsEverSkipped()
+    public async Task NewVersionFailsAfterItSentAStep_TheRunEnds_OnceAHostOfTheOldVersionHasStartedAgain()
+    {
+        // Arrange - a surge deploy that is rolled back: the old host has run all the time, and the new one is gone before its sync
+        var v1 = Flow(FlowId, "1", new StepCollection { ["s1"] = Work() });
+        var harness = new ManifestDeployHarness();
+        await harness.StartReplicaAsync(0, v1);
+        _ = await harness.BeginStartAsync(1, Flow(FlowId, "2", new StepCollection { ["s1"] = Work(), ["e0"] = Work() }));
+        var runId = await harness.TriggerAsync(1);
+        await harness.RunKeyOnAsync(0, "s1");
+        await harness.RunKeyOnAsync(0, "e0");
+        var beforeRestart = (Run: await harness.RunStatusAsync(runId), Queue: harness.QueuedKeys);
+
+        // Act
+        await harness.StartReplicaAsync(0, v1);
+        await harness.DrainOnAsync(0);
+
+        // Assert
+        Assert.Equal("Running", beforeRestart.Run);
+        Assert.Equal(["e0"], beforeRestart.Queue);
+        Assert.Equal("Skipped", (await harness.StepStatusesAsync(runId))["e0"]);
+        Assert.NotEqual("Running", await harness.RunStatusAsync(runId));
+    }
+
+    /// <param name="recovers">Whether startup recovery runs at the same time, too, as with <c>HostOptions.ServicesStartConcurrently</c>.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NewVersion_WorksWhileItSyncs_NoStepIsEverSkipped(bool recovers)
     {
         // Arrange
         var failures = new List<string>();
@@ -99,7 +126,7 @@ public sealed class StepSentWhileTheHostStartsTests
             {
             }
 
-            await sim.StartReplicaAsync(1, Loops("2", items, limit, new StepCollection { ["a"] = Work(), ["b"] = Work("a"), ["n"] = after }), recover: false);
+            await sim.StartReplicaAsync(1, Loops("2", items, limit, new StepCollection { ["a"] = Work(), ["b"] = Work("a"), ["n"] = after }), recover: recovers);
             steps = random.Next(0, 300);
             for (var i = 0; i < steps && sim.Step(workers); i++)
             {

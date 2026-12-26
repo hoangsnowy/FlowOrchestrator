@@ -260,7 +260,7 @@ internal sealed class InterleavingSim
         {
             Start(() => new FlowRunRecoveryHostedService(
                 _runStore, [_runtimeStore], registry, new FlowGraphPlanner(), _dispatcher, _outputs,
-                NullLogger<FlowRunRecoveryHostedService>.Instance, manifests: new RunManifestResolver(registry, _manifests[replica], _pinStore), pinStore: _pinStore).StartAsync(CancellationToken.None));
+                NullLogger<FlowRunRecoveryHostedService>.Instance, manifests: new RunManifestResolver(registry, _manifests[replica], _pinStore), pinStore: _pinStore, registration: registration).StartAsync(CancellationToken.None));
         }
     }
 
