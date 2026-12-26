@@ -88,8 +88,9 @@ same time. Two things follow, and both are deterministic:
   its own, another version is live: the replica hands the step back to the runtime (redelivered
   after 5 s, EventId `3020`) without claiming it or writing a status, and the run stays open until
   a replica that knows the step runs it. Only a replica whose manifest matches the stored one
-  records an unknown step `Skipped` as removed (EventId `3021`). Once the deploy has finished, the
-  store agrees with every replica, and every handed-back step is decided on its next delivery.
+  records an unknown step `Skipped` as removed (EventId `3021`). Once the deploy has finished, and
+  the last replica to start was one of the new version, the store agrees with every replica, and every
+  handed-back step is decided on its next delivery.
 
   **After a rollback, restart one replica of the old version** if none was restarted by it. In a
   surge deploy that fails, the old replicas have run all the time: the manifest of the failed version
