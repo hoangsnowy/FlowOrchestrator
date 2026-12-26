@@ -8,11 +8,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed — Service Bus runs 32 steps of a flow at once, not 8
 
-The default of `ServiceBusRuntimeOptions.MaxConcurrentCallsPerSubscription` goes from 8 to 32. A step on this runtime mostly waits for the broker and the store, so with 8 a host was nearly idle while messages waited. On a real namespace,
-1,000 runs on three hosts took 127 s instead of 276 s, and the p95 of a run fell from 20.4 s to 9.0 s.
+The default of `ServiceBusRuntimeOptions.MaxConcurrentCallsPerSubscription` goes from 8 to 32. A step on this runtime mostly waits for the broker and the store, so with 8 messages waited while the host had
+little to do. On a real namespace, 1,000 runs with handlers that do nothing took 127 s on three hosts instead of 276 s, and the p95 of a run fell from 20.4 s to 9.0 s.
 
-**Read this before you upgrade:** the number is per flow and per host. If your handlers call something that does not take four times as many calls at once, set `MaxConcurrentCallsPerSubscription = 8` to keep what you have. Hosts that set the
-option already are not affected, nor are Hangfire and the in-memory runtime.
+**Read this before you upgrade:** the number is per flow and per host. Set `MaxConcurrentCallsPerSubscription = 8` to keep what you have if your handlers
+
+- call something that does not take four times as many calls at once, such as an API with a rate limit,
+- use the CPU, or block a thread (`Thread.Sleep`, `.Result`): a host that runs out of threads cannot renew the leases of its steps, and another host then runs them a second time,
+- hold large payloads in memory.
+
+Hosts that set the option already are not affected, nor are Hangfire and the in-memory runtime. See [Service Bus concurrency](docs/articles/production-checklist.md#service-bus-concurrency) for the limits of the database and the broker.
 
 ## [2.3.1] - 2026-12-26
 

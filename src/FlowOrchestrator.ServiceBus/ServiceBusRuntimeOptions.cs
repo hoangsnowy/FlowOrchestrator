@@ -31,7 +31,7 @@ public sealed class ServiceBusRuntimeOptions
     /// </summary>
     /// <remarks>
     /// Applies per flow and per host: with three hosts, up to 96 steps of one flow run at once. Lower it when the handlers
-    /// call something that does not take that many calls. A <c>ConcurrencyLimit</c> on a <c>ForEach</c> applies on top.
+    /// use the CPU, block threads, or call something that does not take that many calls. A <c>ConcurrencyLimit</c> on a <c>ForEach</c> applies on top.
     /// </remarks>
     public int MaxConcurrentCallsPerSubscription { get; set; } = 32;
 

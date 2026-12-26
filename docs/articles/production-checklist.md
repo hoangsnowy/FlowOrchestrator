@@ -322,13 +322,28 @@ steps, lower it to avoid thrashing.
 `MaxConcurrentCallsPerSubscription` (32, and 8 before 2.4) is the number of steps **of one flow** that **one host** runs at
 the same time. Five busy flows on three hosts can therefore run 480 steps at once.
 
-- **Lower it when the handlers call something with a limit,** such as an API with a rate limit or a small database:
-  the limit has to hold for all hosts together. `ConcurrencyLimit` on a `ForEach` limits a single loop.
-- **Raise it when messages wait on a subscription while the CPU of the hosts is idle.** A step mostly waits for the
-  broker and the store, so what a host gets done grows with this number until one of the two is at its limit. On a real
-  namespace, 64 was about 15 % faster than 32 with three hosts ([measurements](../benchmarks/service-bus-concurrency-2026-12-26.md)).
-- **Connections:** 160 steps at once on one host ran without errors on the default connection pools of 100, on SQL Server
-  and PostgreSQL, because a step holds a connection only while it reads or writes. Handlers that hold one for longer need a larger pool.
+**Lower it when the handlers**
+
+- call something with a limit, such as an API with a rate limit. The limit has to hold for all hosts together.
+  `ConcurrencyLimit` on a `ForEach` limits a single loop;
+- use the CPU, or block a thread (`Thread.Sleep`, `.Result`). The leases of the running steps are renewed from the same
+  thread pool. If it is exhausted for longer than `StepLeaseDuration`, another host takes the steps over and runs them again;
+- hold large payloads in memory.
+
+**Raise it when messages wait on a subscription while the hosts have little to do.** A step mostly waits for the broker and
+the store, so a host gets more done the higher this number is, until one of these is at its limit:
+
+- **The database.** 160 steps at once on one host ran without errors on the default connection pool of 100, on SQL Server
+  and PostgreSQL. But the server has a limit for all hosts together: with a pool of 100 each, three hosts can open 300
+  connections, and PostgreSQL allows 100 by default (`max_connections`). Set `Maximum Pool Size` so that the sum fits.
+- **The namespace.** On the Standard tier Azure allows
+  [1,000 credits per second](https://learn.microsoft.com/azure/service-bus-messaging/service-bus-throttling) for the whole
+  namespace. A step costs at least three (send, receive, complete), which makes about 330 steps per second. More needs the Premium tier.
+- **Open receives.** Each of the 32 is a waiting receive, also for a flow that has nothing to do, and Azure documents
+  [5,000 per topic](https://learn.microsoft.com/azure/service-bus-messaging/service-bus-quotas). In our test 30 flows on 10
+  hosts (9,600) still got every message without an error, but nothing guarantees that.
+
+[Measurements](../benchmarks/service-bus-concurrency-2026-12-26.md)
 
 ---
 
