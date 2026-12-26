@@ -28,6 +28,27 @@ A bare `ServiceBusSender` without FlowOrchestrator, to a topic with duplicate de
 | 3,000 | 32 | 166 | 170 ms | 332 ms | 682 ms |
 | 3,000 | 64 | 301 | 205 ms | 326 ms | 379 ms |
 
+## Stress scenarios
+
+The Service Bus lane of the release matrix with the run counts of the Hangfire lanes, hosts and SQL Server on one machine, the namespace in Azure. *Before* is 2.3.0 (`4bbaa47`), *after* the fix for 2.3.1 (`0de8834`).
+
+| Scenario | Before | After |
+|---|---|---|
+| Deploy with runs in flight, new hosts first | **42 of 2,000 added loop steps skipped** | clean, 3 of 3 |
+| Deploy with runs in flight, host by host | **added loop steps skipped** | clean, 3 of 3 |
+| The same with pinned runs | clean | clean |
+| 1,000 runs on 3 hosts | clean | clean |
+| Long waits for a signal | clean | clean |
+| 6 hosts killed during 600 runs | clean | clean |
+| Database gone three times, then its connections cut | clean ¹ | clean |
+| Signal flood, clients that disconnect | clean | clean |
+| Cron: change, pause, resume, restart, kill | clean ¹ | clean |
+
+¹ The harness reported ticks in the wrong minute. The clock of the machine was 3 s behind that of the namespace, so a tick started its run 3 s "too early"; every tick had its run. The harness now goes by the time of the tick.
+
+The deploys had passed against the emulator and with Hangfire. On a real namespace a host takes about two seconds to look at its topic and subscriptions, and in that time it worked on messages without having stored its manifest: see
+the changelog of 2.3.1.
+
 ## What follows
 
 - **The 14 seconds were the emulator's.** Nothing stalled on the real namespace, with FlowOrchestrator or without it.
