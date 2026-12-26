@@ -100,7 +100,41 @@ public sealed class StepSentWhileTheHostStartsTests
         Assert.Equal("Running", beforeRestart.Run);
         Assert.Equal(["e0"], beforeRestart.Queue);
         Assert.Equal("Skipped", (await harness.StepStatusesAsync(runId))["e0"]);
-        Assert.NotEqual("Running", await harness.RunStatusAsync(runId));
+        Assert.Equal("Succeeded", await harness.RunStatusAsync(runId));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AddedStep_IsNotSentBeforeTheWriteOfTheManifestIsDone(bool byRecovery)
+    {
+        // Arrange - a run in flight, and a new host whose write takes its time
+        var harness = new ManifestDeployHarness();
+        await harness.StartReplicaAsync(0, Flow(FlowId, "1", new StepCollection { ["s1"] = Work(), ["wait"] = Gate("s1") }));
+        await harness.TriggerAsync(0);
+        await harness.RunKeyOnAsync(0, "s1");
+        var saved = new TaskCompletionSource<FlowDefinitionRecord>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var saving = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.ManifestStore = Substitute.For<IFlowStore>();
+        harness.ManifestStore.SaveAsync(Arg.Any<FlowDefinitionRecord>()).Returns(_ =>
+        {
+            saving.TrySetResult();
+            return saved.Task;
+        });
+        _ = await harness.BeginStartAsync(1, Flow(FlowId, "2", new StepCollection { ["s1"] = Work(), ["wait"] = Gate("s1"), ["n"] = Work("s1") }));
+
+        harness.Signal();
+
+        // Act
+        var work = byRecovery ? harness.RecoverBeforeSyncAsync(1) : harness.RunKeyOnAsync(1, "wait");
+        await saving.Task.WaitAsync(TimeSpan.FromSeconds(60));
+        var queuedBefore = harness.QueuedKeys;
+        saved.SetResult(new FlowDefinitionRecord());
+        await work;
+
+        // Assert
+        Assert.DoesNotContain("n", queuedBefore);
+        Assert.Contains("n", harness.QueuedKeys);
     }
 
     /// <param name="recovers">Whether startup recovery runs at the same time, too, as with <c>HostOptions.ServicesStartConcurrently</c>.</param>

@@ -50,6 +50,7 @@ internal sealed class ManifestDeployHarness
     private readonly List<(int Replica, string StepKey)> _executions = [];
     private readonly Dictionary<int, FlowOrchestratorEngine> _engines = [];
     private readonly Dictionary<int, IFlowDefinition> _manifests = [];
+    private readonly Dictionary<int, Func<Task>> _recoveries = [];
     private readonly IStepDispatcher _dispatcher;
     private readonly InMemoryOutputsRepository _outputs = new();
     private readonly IFlowStore _engineFlowStore;
@@ -81,6 +82,9 @@ internal sealed class ManifestDeployHarness
 
     /// <summary>What the replicas do about pinned runs. They do not honour them unless this turns it on.</summary>
     public ManifestPinningOptions Pinning { get; set; } = new();
+
+    /// <summary>The store that the replicas write their manifests to, for a test that holds a write back; <see cref="FlowStore"/> unless set.</summary>
+    public IFlowStore? ManifestStore { get; set; }
 
     /// <summary>The input <c>v</c> of every handler invocation, for a test that tells versions apart by it.</summary>
     public List<(string StepKey, object? Version)> InputVersions { get; } = [];
@@ -140,7 +144,7 @@ internal sealed class ManifestDeployHarness
     public async Task<Func<Task>> BeginStartAsync(int replica, IFlowDefinition flow, bool recover = true)
     {
         var registry = new FlowRegistry([flow]);
-        var registration = new ManifestRegistration(registry, FlowStore, new FlowGraphPlanner());
+        var registration = new ManifestRegistration(registry, ManifestStore ?? FlowStore, new FlowGraphPlanner());
         _manifests[replica] = flow;
         _engines[replica] = CreateEngine(replica, registry, registration);
 
@@ -160,27 +164,39 @@ internal sealed class ManifestDeployHarness
             NullLogger<FlowSyncHostedService>.Instance,
             registration);
         await sync.StartingAsync(CancellationToken.None);
-        return () => CompleteStartAsync(sync, registry, recover);
+        _recoveries[replica] = () => RecoverAsync(registry, registration);
+        return () => CompleteStartAsync(sync, registry, registration, recover);
     }
 
-    private async Task CompleteStartAsync(FlowSyncHostedService sync, FlowRegistry registry, bool recover)
+    private async Task CompleteStartAsync(FlowSyncHostedService sync, FlowRegistry registry, ManifestRegistration registration, bool recover)
     {
         await sync.StartAsync(CancellationToken.None);
         if (recover)
         {
-            var recovery = new FlowRunRecoveryHostedService(
-                Store,
-                [Store],
-                registry,
-                new FlowGraphPlanner(),
-                _dispatcher,
-                _outputs,
-                NullLogger<FlowRunRecoveryHostedService>.Instance,
-                manifests: new RunManifestResolver(registry, new PinnedManifests(Pinning, NullLogger<PinnedManifests>.Instance), Store),
-                pinStore: Store);
-            await recovery.StartAsync(CancellationToken.None);
+            await RecoverAsync(registry, registration);
         }
     }
+
+    /// <summary>Startup recovery, on its own: with <c>HostOptions.ServicesStartConcurrently</c> it does not wait for the sync.</summary>
+    private async Task RecoverAsync(FlowRegistry registry, ManifestRegistration registration)
+    {
+        var recovery = new FlowRunRecoveryHostedService(
+            Store,
+            [Store],
+            registry,
+            new FlowGraphPlanner(),
+            _dispatcher,
+            _outputs,
+            NullLogger<FlowRunRecoveryHostedService>.Instance,
+            manifests: new RunManifestResolver(registry, new PinnedManifests(Pinning, NullLogger<PinnedManifests>.Instance), Store),
+            pinStore: Store,
+            registration: registration);
+        await recovery.StartAsync(CancellationToken.None);
+    }
+
+    /// <summary>Runs the startup recovery of a replica whose sync has not run yet, as with <c>HostOptions.ServicesStartConcurrently</c>.</summary>
+    /// <param name="replica">Replica number.</param>
+    public Task RecoverBeforeSyncAsync(int replica) => _recoveries[replica]();
 
     /// <summary>Triggers a run through <paramref name="replica"/> and returns its id.</summary>
     public async Task<Guid> TriggerAsync(int replica)
