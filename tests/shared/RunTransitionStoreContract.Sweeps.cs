@@ -70,4 +70,39 @@ public abstract partial class RunTransitionStoreContract
         // Assert
         Assert.Equal([run], rows.Select(row => row.RunId));
     }
+
+    [Fact]
+    public async Task TheRunsThatAreToEnd_AreThoseRunningPastTheirDeadline_TimedOutOrCancelled()
+    {
+        // Arrange - the time comes with an offset, as the clock of a host in Hanoi gives it
+        var stores = CreateStores();
+        var now = new DateTimeOffset(2031, 5, 4, 18, 0, 0, TimeSpan.FromHours(7));
+        var flowId = Guid.NewGuid();
+        var past = await StartAsync(now.AddMilliseconds(-1));
+        var exactlyNow = await StartAsync(now);
+        await StartAsync(now.AddSeconds(1));
+        await StartAsync(deadline: null);
+        var cancelled = await StartAsync(deadline: null);
+        Assert.True(await stores.Control.RequestCancelAsync(cancelled, "test"));
+        var timedOut = await StartAsync(now.AddDays(1));
+        Assert.True(await stores.Control.MarkTimedOutAsync(timedOut, "test"));
+        var over = await StartAsync(now.AddDays(-1));
+        await stores.Run.CompleteRunAsync(over, "Succeeded");
+        var withoutControl = Guid.NewGuid();
+        await stores.Run.StartRunAsync(flowId, "Due", withoutControl, "manual", null, null);
+
+        // Act - other tests have runs in the same database
+        var due = (await stores.Control.GetRunsDueToEndAsync(now, default))!.Where(run => run.FlowId == flowId).Select(run => run.RunId);
+
+        // Assert
+        Assert.Equal(new[] { past, exactlyNow, cancelled, timedOut }.Order(), due.Order());
+
+        async Task<Guid> StartAsync(DateTimeOffset? deadline)
+        {
+            var runId = Guid.NewGuid();
+            await stores.Run.StartRunAsync(flowId, "Due", runId, "manual", """{"order":1}""", null);
+            await stores.Control.ConfigureRunAsync(runId, flowId, "manual", null, deadline?.ToUniversalTime());
+            return runId;
+        }
+    }
 }

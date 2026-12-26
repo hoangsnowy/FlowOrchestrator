@@ -52,6 +52,19 @@ public sealed class FlowRunControlStoreDefaultMethodTests
     }
 
     [Fact]
+    public async Task GetRunsDueToEndAsync_DefaultInterfaceMethod_SaysThatThereIsNoSuchQuery()
+    {
+        // Arrange
+        IFlowRunControlStore store = new LegacyControlStore();
+
+        // Act
+        var result = await store.GetRunsDueToEndAsync(DateTimeOffset.UtcNow);
+
+        // Assert
+        Assert.Null(result);
+    }
+
+    [Fact]
     public async Task ReleaseIdempotencyKeyAsync_DefaultInterfaceMethod_ReturnsFalse()
     {
         // Arrange

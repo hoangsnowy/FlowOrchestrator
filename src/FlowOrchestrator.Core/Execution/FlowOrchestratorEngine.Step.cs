@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Execution.Internal;
 using FlowOrchestrator.Core.Notifications;
@@ -258,10 +259,21 @@ internal sealed partial class FlowOrchestratorEngine
                     return null;
                 }
 
-                var output = result.Status == StepStatus.Running
-                    ? await KeepMixedLoopVersionAsync(ctx.RunId, step.Key, result).ConfigureAwait(false)
-                    : result;
-                await _outputsRepository.SaveStepOutputAsync(ctx, flow, step, output).ConfigureAwait(false);
+                if (!await TrySaveOutputAsync(ctx, flow, step, result, lease).ConfigureAwait(false))
+                {
+                    // The handler has done its work, and the storage is away: that is no reason to fail the step and skip what follows. As when the completion below cannot
+                    // be recorded, the step runs again once its lease has expired.
+                    return null;
+                }
+            }
+            catch (StepNotRunException ex)
+            {
+                // As when the start could not be recorded, a moment ago: the runtime delivers the message again, or else the sweep of unsent dispatches sends the step.
+                EngineLog.StepStartTrackingFailed(_logger, ex.Cause);
+                var isSignalWait = string.Equals(step.Type, WaitForSignalHandler.StepTypeName, StringComparison.OrdinalIgnoreCase);
+                await PutBackAsync(ctx.RunId, step.Key, lease, staysRunning: isRetry && !isRecheck && (message.IsRetry || message.IsRecheck || !isSignalWait)).ConfigureAwait(false);
+                ExceptionDispatchInfo.Throw(ex.Cause);
+                throw;
             }
             // Handler boundary: any exception (including OperationCanceledException) is captured
             // and converted to a Failed StepResult. Step execution must never propagate exceptions
@@ -1046,6 +1058,93 @@ internal sealed partial class FlowOrchestratorEngine
     /// </summary>
     private bool IsSweptUpAfter(StepLease? lease)
         => lease is { Fence: > 1 } && _runControlOptions.UnsentDispatchTimeout > TimeSpan.Zero;
+
+    /// <summary>Stores what the handler returned, and again when the storage fails for the moment.</summary>
+    /// <returns>
+    /// <see langword="false"/> when the storage is away and the step is to run again, once <paramref name="lease"/> has expired. Without leases nobody would run it: the
+    /// failure is thrown then, and the step recorded as failed.
+    /// </returns>
+    /// <exception cref="StepNotRunException">The same, for a step that is to be looked at again anyway: a poll keeps its count and its timeout, which are in its message.</exception>
+    private async ValueTask<bool> TrySaveOutputAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance step, IStepResult result, StepLease? lease)
+    {
+        IStepResult? output = null;
+        try
+        {
+            await SaveAsync().ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex) when (StorageOutage.IsTransient(ex))
+        {
+            EngineLog.StepCompletionTrackingFailed(_logger, ex);
+        }
+
+        var away = await StorageRetry.RepeatAsync(SaveAsync, () => _outputsRepository.GetStepOutputAsync(ctx.RunId, StorageRetry.ProbeKey), Pause).ConfigureAwait(false);
+        if (away is null)
+        {
+            return true;
+        }
+
+        if (IsInFlight(result.Status))
+        {
+            throw new StepNotRunException(away);
+        }
+
+        if (lease is null)
+        {
+            ExceptionDispatchInfo.Throw(away);
+        }
+
+        return false;
+
+        async ValueTask SaveAsync()
+        {
+            // Once: when a save went through and only the answer was lost, the loop would find its own output and take it for that of another version.
+            output ??= result.Status == StepStatus.Running
+                ? await KeepMixedLoopVersionAsync(ctx.RunId, step.Key, result).ConfigureAwait(false)
+                : result;
+            await _outputsRepository.SaveStepOutputAsync(ctx, flow, step, output).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Puts a step back that has been started and has done nothing, so that the next message for it starts it.</summary>
+    /// <param name="runId">The run.</param>
+    /// <param name="stepKey">The step.</param>
+    /// <param name="lease">The lease of this attempt; <see langword="null"/> without leases.</param>
+    /// <param name="staysRunning">
+    /// Whether the step has to stay <c>Running</c>, because its message finishes what a failed attempt left undone and could not tell so any more: that of an operator's retry, which the sweep sends
+    /// anew, an old check that came in its place, or one for a step whose worker has died. For the last of these a step that waits for a signal needs no such mark, as its lease says the same at each
+    /// message, and it would lose its wait.
+    /// </param>
+    /// <remarks>
+    /// The step waits from now on, like one that polls. Left <c>Running</c> without a worker, it would look like a step that an operator has retried and nobody has sent, and the sweep would have it treated
+    /// as one: with a new deadline for the run, and a new wait for a signal.
+    /// </remarks>
+    private async Task PutBackAsync(Guid runId, string stepKey, StepLease? lease, bool staysRunning)
+    {
+        if (!staysRunning)
+        {
+            try
+            {
+                const string waiting = nameof(StepStatus.Pending);
+                if (lease is null)
+                {
+                    await _runStore.RecordStepCompleteAsync(runId, stepKey, waiting, null, null).ConfigureAwait(false);
+                }
+                else if (!await _runtimeStore.TryRecordLeasedStepCompleteAsync(lease, waiting, null, null).ConfigureAwait(false))
+                {
+                    // Another worker has taken the step over, and sees to it.
+                    EngineLog.StepLeaseLost(_logger, stepKey, lease.Fence);
+                    return;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                EngineLog.StepCompletionTrackingFailed(_logger, ex);
+            }
+        }
+
+        await ReleaseAfterFailedStartAsync(runId, stepKey, lease, isToBeSentAgain: true, isParked: false).ConfigureAwait(false);
+    }
 
     /// <summary>
     /// Best-effort release of the execution claim and the dispatch-ledger row of a step whose start

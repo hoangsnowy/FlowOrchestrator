@@ -2012,6 +2012,24 @@ internal sealed partial class SqlFlowRunStore :
             });
     }
 
+    /// <inheritdoc/>
+    public async Task<IReadOnlyList<DueRun>?> GetRunsDueToEndAsync(DateTimeOffset now, CancellationToken cancellationToken = default)
+    {
+        await using var conn = new SqlConnection(_connectionString);
+
+        // O(active runs), without their rows: the status index has the ids, and only the runs that are to end are looked up for their flow.
+        var rows = await conn.QueryAsync<DueRun>(new CommandDefinition(
+            """
+            SELECT r.Id AS RunId, r.FlowId
+            FROM FlowRuns r
+            JOIN FlowRunControls c ON c.RunId = r.Id
+            WHERE r.Status = 'Running' AND (c.CancelRequested = 1 OR c.TimedOutAtUtc IS NOT NULL OR c.TimeoutAtUtc <= @Now)
+            """,
+            new { Now = now },
+            cancellationToken: cancellationToken)).ConfigureAwait(false);
+        return rows.AsList();
+    }
+
     public async Task<FlowRunControlRecord?> GetRunControlAsync(Guid runId)
     {
         await using var conn = new SqlConnection(_connectionString);

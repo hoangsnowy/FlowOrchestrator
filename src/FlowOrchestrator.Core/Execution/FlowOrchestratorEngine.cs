@@ -57,6 +57,9 @@ internal sealed partial class FlowOrchestratorEngine : IFlowOrchestrator, IRunTi
     private readonly PinnedManifests? _manifests;
     private readonly IStepHandlerLookup? _handlers;
 
+    /// <summary>Waits before a storage call is repeated; a test does not wait.</summary>
+    internal Func<TimeSpan, Task> Pause { get; init; } = Task.Delay;
+
     /// <summary>Initialises the engine with all required and optional dependencies.</summary>
     /// <remarks>
     /// <paramref name="eventNotifier"/> is required: <c>AddFlowOrchestrator</c> registers

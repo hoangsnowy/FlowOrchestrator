@@ -1,12 +1,13 @@
 using System.ComponentModel;
 using System.Data.Common;
 using System.Net.Sockets;
+using FlowOrchestrator.Core.Storage;
 
-namespace FlowOrchestrator.Dashboard.Tests;
+namespace FlowOrchestrator.Core.Tests.Storage;
 
 /// <summary>
-/// <see cref="StorageOutage.IsTransient"/> (#304): which exceptions escaping a dashboard endpoint are a storage
-/// outage answered 503, and which stay faults.
+/// <see cref="StorageOutage.IsTransient"/> (#304): which exceptions are a storage outage, which the dashboard answers with 503 and after which the engine runs a step again,
+/// and which stay faults.
 /// </summary>
 public sealed class StorageOutageTests
 {
@@ -105,5 +106,46 @@ public sealed class StorageOutageTests
 
         // Assert
         Assert.False(transient);
+    }
+
+    [Theory]
+    [InlineData("40613", true)]
+    [InlineData("1205", true)]
+    [InlineData("921", true)]
+    [InlineData("3906", true)]
+    [InlineData("2627", false)]
+    [InlineData("8152", false)]
+    [InlineData("not a number", false)]
+    [InlineData(null, false)]
+    public void What_SQL_Server_reports_itself_is_told_by_its_number(string? number, bool expected)
+    {
+        // Arrange - SqlClient stores the number of the first error under this key.
+        var exception = new FakeDbException("Reported by the server.");
+        if (number is not null)
+        {
+            exception.Data["HelpLink.EvtID"] = number;
+        }
+
+        // Act
+        var transient = StorageOutage.IsTransient(exception);
+
+        // Assert
+        Assert.Equal(expected, transient);
+    }
+
+    [Theory]
+    [InlineData("Microsoft.Data.SqlClient", true)]
+    [InlineData("MyApp", false)]
+    [InlineData(null, false)]
+    public void An_exhausted_pool_is_an_outage_only_when_the_driver_reports_it(string? source, bool expected)
+    {
+        // Arrange
+        var exception = new InvalidOperationException("Timeout expired prior to obtaining a connection from the pool.") { Source = source };
+
+        // Act
+        var transient = StorageOutage.IsTransient(exception);
+
+        // Assert
+        Assert.Equal(expected, transient);
     }
 }

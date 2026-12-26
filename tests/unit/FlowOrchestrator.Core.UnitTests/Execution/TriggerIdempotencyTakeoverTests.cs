@@ -90,20 +90,18 @@ public sealed class TriggerIdempotencyTakeoverTests
     }
 
     [Fact]
-    public async Task ReservationYoungerThanTheTimeout_IsAnsweredAsDuplicate()
+    public async Task ReservationYoungerThanTheTimeout_WhoseRunHasNotBegun_IsRefused()
     {
         // Arrange
         var flow = FlowOf();
         var (harness, clock, deadRunId) = await KilledTriggerAsync(flow);
         clock.Advance(TimeSpan.FromSeconds(29));
 
-        // Act
-        var retry = await harness.Engine.TriggerAsync(ContextFor(flow, Guid.NewGuid())) as FlowTriggerResult;
+        // Act - the first trigger may still be at work, so this one is neither its duplicate nor a new run.
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(async () => await harness.Engine.TriggerAsync(ContextFor(flow, Guid.NewGuid())));
 
         // Assert
-        Assert.NotNull(retry);
-        Assert.True(retry.Duplicate);
-        Assert.Equal(deadRunId, retry.RunId);
+        Assert.Contains(deadRunId.ToString(), refusal.Message, StringComparison.Ordinal);
         Assert.Equal(deadRunId, await harness.Store.FindRunIdByIdempotencyKeyAsync(flow.Id, "manual", Key));
         Assert.Empty(harness.Enqueued);
         Assert.Equal("Running", await harness.RunStatusAsync(deadRunId));
@@ -118,13 +116,11 @@ public sealed class TriggerIdempotencyTakeoverTests
         var (harness, clock, deadRunId) = await KilledTriggerAsync(flow, options);
         clock.Advance(TimeSpan.FromSeconds(61));
 
-        // Act
-        var retry = await harness.Engine.TriggerAsync(ContextFor(flow, Guid.NewGuid())) as FlowTriggerResult;
+        // Act - the first trigger may still be at work, so this one is neither its duplicate nor a new run.
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(async () => await harness.Engine.TriggerAsync(ContextFor(flow, Guid.NewGuid())));
 
         // Assert
-        Assert.NotNull(retry);
-        Assert.True(retry.Duplicate);
-        Assert.Equal(deadRunId, retry.RunId);
+        Assert.Contains(deadRunId.ToString(), refusal.Message, StringComparison.Ordinal);
         Assert.Empty(harness.Enqueued);
     }
 
@@ -161,7 +157,7 @@ public sealed class TriggerIdempotencyTakeoverTests
     }
 
     [Fact]
-    public async Task TakeoverLostToAConcurrentRetry_IsAnsweredAsDuplicateOfTheWinner()
+    public async Task TakeoverLostToAConcurrentRetry_WaitsForTheWinner_AndNamesIt()
     {
         // Arrange - another retry takes the key over between this trigger's read and its own takeover.
         var flow = FlowOf();
@@ -170,13 +166,11 @@ public sealed class TriggerIdempotencyTakeoverTests
             flow, controlStore: inner => new CompetingTakeoverControlStore(inner, winnerRunId));
         clock.Advance(TimeSpan.FromSeconds(31));
 
-        // Act
-        var retry = await harness.Engine.TriggerAsync(ContextFor(flow, Guid.NewGuid())) as FlowTriggerResult;
+        // Act - the winner has not begun either, so this trigger is neither its duplicate nor a new run.
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(async () => await harness.Engine.TriggerAsync(ContextFor(flow, Guid.NewGuid())));
 
         // Assert
-        Assert.NotNull(retry);
-        Assert.True(retry.Duplicate);
-        Assert.Equal(winnerRunId, retry.RunId);
+        Assert.Contains(winnerRunId.ToString(), refusal.Message, StringComparison.Ordinal);
         Assert.Equal(winnerRunId, await harness.Store.FindRunIdByIdempotencyKeyAsync(flow.Id, "manual", Key));
         Assert.Empty(harness.Enqueued);
         Assert.True((await harness.Store.GetRunControlAsync(deadRunId))?.CancelRequested);
@@ -190,6 +184,7 @@ public sealed class TriggerIdempotencyTakeoverTests
         var flow = FlowOf();
         var (harness, clock, deadRunId) = await KilledTriggerAsync(flow);
         clock.Advance(TimeSpan.FromSeconds(31));
+        harness.Pause = _ => harness.FirstDispatch;
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var attempts = new Task<FlowTriggerResult>[retries];
         for (var i = 0; i < retries; i++)

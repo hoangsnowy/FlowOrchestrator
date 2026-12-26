@@ -263,9 +263,14 @@ options.RunControl.IdempotencyHeaderName = "Idempotency-Key";  // default
 
 Idempotency keys work for both manual triggers and webhook triggers, but they are scoped per (flow, trigger key): the same key delivered to a flow's manual trigger and to its webhook trigger creates two separate runs.
 
-The key is registered just before the run is created. If the process dies in between, the key points at a run that never started any step. A retry with the same key then takes the key over and starts a new run, but only once the registration is older than `options.RunControl.IdempotencyReservationTimeout` (30 s by default). Until then, the retry is answered with the dead run's id as a duplicate. The dead run is cancelled and completed `Failed`, and its cancel reason names the run that replaced it. If many retries arrive at once, exactly one of them starts the new run, and the others get that run's id as duplicates.
+A repeated request is answered with `duplicate: true` and the id of the first run once the first step of that run has been sent. When the same request arrives twice at the same moment, the second one waits for that, up to two seconds.
 
-In practice: a caller that retries a delivery with the same key should keep retrying with backoff past the reservation timeout when the run it was given never progresses — an immediate retry (or a load balancer's instant failover to another replica) lands inside the window and is answered "duplicate" of the run that died. The pre-release stress run hit exactly this: a replica killed 12 ms after registering a key; the instant retry was a duplicate, a re-delivery 35 s later took the key over and its run succeeded.
+The key is registered just before the run is created, so a trigger that fails or whose process dies can leave a key behind that points at a run which never starts. A request with the same key then does not get that run's id (since 2.3; it did before, and the request was lost):
+
+- **If the run was closed,** because its trigger failed, the request starts a new run at once.
+- **Otherwise nobody can tell yet** whether the first trigger is still at work. The request fails with a `503` and `Retry-After`, until the registration is older than `options.RunControl.IdempotencyReservationTimeout` (30 s by default). After that it takes the key over and starts a new run. The dead run is cancelled and completed `Failed`, and its cancel reason names the run that replaced it. If many requests arrive at once, exactly one of them starts the new run, and the others get that run's id as duplicates.
+
+In practice: a caller that gets a `503`, or no answer, should send the request again with the same key, with backoff and for longer than the reservation timeout.
 
 ### Per-run timeout override
 

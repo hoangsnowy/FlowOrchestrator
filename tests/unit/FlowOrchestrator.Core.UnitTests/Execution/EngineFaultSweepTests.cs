@@ -88,7 +88,6 @@ public sealed class EngineFaultSweepTests
                 await sim.RunAsync();
 
                 var problem = sim.RunStatus == "Running" ? $"the run is stuck, steps are {sim.Statuses}"
-                    : sim.FailedStep is { } failed ? sim.StatusOf(failed) == StepStatus.Failed ? null : $"{failed} is {sim.StatusOf(failed)}, not Failed"
                     : sim.RunStatus != expected.RunStatus ? $"run is {sim.RunStatus}"
                     : sim.Statuses != expected.Statuses ? $"steps are {sim.Statuses}, not {expected.Statuses}"
                     : sim.Executions.GroupBy(k => k).FirstOrDefault(g => g.Count() > 1) is { } twice && !sim.FailedBeforeOutcomeWasRecorded ? $"{twice.Key} ran {twice.Count()} times"
@@ -143,7 +142,7 @@ public sealed class EngineFaultSweepTests
                 {
                     failures.Add($"call {call} ({sim.Calls[call]}) failed {(afterEffect ? "after" : "before")} its effect: the run is stuck, steps are {sim.Statuses}");
                 }
-                else if (sim.RunStatus != expected.RunStatus ? sim.FailedStep is null : shape != "cancelled" && sim.FailedStep is null && sim.Statuses != expected.Statuses)
+                else if (sim.RunStatus != expected.RunStatus || (shape != "cancelled" && sim.Statuses != expected.Statuses))
                 {
                     failures.Add($"call {call} ({sim.Calls[call]}) failed {(afterEffect ? "after" : "before")} its effect: {sim.RunStatus}, {sim.Statuses}");
                 }
@@ -165,9 +164,6 @@ public sealed class EngineFaultSweepTests
     private sealed class Simulation
     {
         private static readonly string[] RecordsOutcome = [nameof(IFlowRunRuntimeStore.TryRecordLeasedStepCompleteAsync), nameof(IFlowRunRuntimeStore.PinStepLeaseAsync)];
-
-        private static readonly string[] SavesInputOrOutput =
-            [nameof(IOutputsRepository.SaveStepInputAsync), nameof(IOutputsRepository.SaveStepOutputAsync), nameof(IOutputsRepository.GetStepOutputAsync)];
 
         private readonly IFlowDefinition _flow;
         private readonly FlowRegistry _flows;
@@ -204,7 +200,7 @@ public sealed class EngineFaultSweepTests
             _createEngine = hasEveryHandler => new FlowOrchestratorEngine(
                 dispatcher,
                 new FlowGraphPlanner(),
-                new DefaultStepExecutor(hasEveryHandler ? [new WorkHandler("Work", this), new WorkHandler("Extra", this), new LoopHandler()] : [new WorkHandler("Work", this), new LoopHandler()], Substitute.For<IServiceProvider>(), outputs, runStore),
+                new DefaultStepExecutor(hasEveryHandler ? [new WorkHandler("Work", this), new WorkHandler("Extra", this), new LoopHandler()] : [new WorkHandler("Work", this), new LoopHandler()], Substitute.For<IServiceProvider>(), outputs, runStore) { Pause = static _ => Task.CompletedTask },
                 _flowStore,
                 runStore,
                 outputs,
@@ -219,7 +215,7 @@ public sealed class EngineFaultSweepTests
                 NoopFlowEventNotifier.Instance,
                 leaseKeeper: keeper,
                 pinStore: pinStore,
-                manifests: manifests);
+                manifests: manifests) { Pause = static _ => Task.CompletedTask };
             _engine = _createEngine(!pinned);
             _services = new ServiceCollection()
                 .AddSingleton(runStore)
@@ -250,18 +246,10 @@ public sealed class EngineFaultSweepTests
         /// <summary>Every handler invocation.</summary>
         public List<string> Executions { get; } = [];
 
-        /// <summary>
-        /// The step whose input or output could not be saved. The engine records such a step Failed, with the store's message as
-        /// its reason, exactly as when its handler throws: the run ends, and an operator can retry the step.
-        /// </summary>
-        public string? FailedStep { get; private set; }
-
-        /// <summary>Whether the failure hit a step whose outcome was not recorded yet: that one may run again.</summary>
+        /// <summary>Whether the failure hit a step whose handler had run and whose outcome was not recorded yet: that one may run again.</summary>
         public bool FailedBeforeOutcomeWasRecorded { get; private set; }
 
         public string RunStatus => _store.GetRunStatusAsync(_runId).Result!;
-
-        public StepStatus? StatusOf(string key) => _store.GetStepStatusesAsync(_runId).Result.TryGetValue(key, out var status) ? status : null;
 
         public string Statuses => string.Join(" ", _store.GetStepStatusesAsync(_runId).Result.OrderBy(s => s.Key, StringComparer.Ordinal).Select(s => $"{s.Key}={s.Value}"));
 
@@ -293,7 +281,7 @@ public sealed class EngineFaultSweepTests
                     {
                         await _engine.EnforceDueTimeoutsAsync();
                     }
-                    catch (TimeoutException)
+                    catch (SimulatedOutage)
                     {
                         // Its host logs it, and the next pass tries again.
                     }
@@ -348,9 +336,8 @@ public sealed class EngineFaultSweepTests
 
             if (Calls.Count - 1 == FailCall && afterEffect == FailAfterEffect)
             {
-                FailedBeforeOutcomeWasRecorded = !_outcomeRecorded;
-                FailedStep = !_outcomeRecorded && SavesInputOrOutput.Contains(method) ? _currentStep : null;
-                throw new TimeoutException($"{method} timed out.");
+                FailedBeforeOutcomeWasRecorded = !_outcomeRecorded && method != nameof(IOutputsRepository.SaveStepInputAsync);
+                throw new SimulatedOutage(method);
             }
 
             if (afterEffect && RecordsOutcome.Contains(method))
@@ -372,7 +359,7 @@ public sealed class EngineFaultSweepTests
                 {
                     await _engine.RunStepAsync(new CoreExecutionContext { RunId = _runId, JobId = messageId }, _flow, step);
                 }
-                catch (TimeoutException)
+                catch (SimulatedOutage)
                 {
                     _queue.Insert(0, (step, messageId));
                 }

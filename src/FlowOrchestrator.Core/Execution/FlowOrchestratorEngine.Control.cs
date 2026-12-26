@@ -411,14 +411,12 @@ internal sealed partial class FlowOrchestratorEngine
     /// <inheritdoc/>
     public async Task EnforceDueTimeoutsAsync(CancellationToken cancellationToken = default)
     {
-        var activeRuns = await _runStore.GetActiveRunsAsync().ConfigureAwait(false);
-        if (activeRuns.Count == 0)
-        {
-            return;
-        }
-
+        // One query that returns only the runs which are to end, usually none. A store without it: O(active runs), each with its payload and one point read. The query joins the runs with their
+        // control records, so it is no use when the two are in different stores.
         var now = DateTimeOffset.UtcNow;
-        foreach (var run in activeRuns)
+        var runs = (ReferenceEquals(_runControlStore, _runStore) ? await _runControlStore.GetRunsDueToEndAsync(now, cancellationToken).ConfigureAwait(false) : null)
+            ?? [.. (await _runStore.GetActiveRunsAsync().ConfigureAwait(false)).Select(static run => new DueRun(run.Id, run.FlowId))];
+        foreach (var run in runs)
         {
             if (cancellationToken.IsCancellationRequested)
             {
@@ -427,7 +425,7 @@ internal sealed partial class FlowOrchestratorEngine
 
             try
             {
-                var control = await _runControlStore.GetRunControlAsync(run.Id).ConfigureAwait(false);
+                var control = await _runControlStore.GetRunControlAsync(run.RunId).ConfigureAwait(false);
                 if (control is null)
                 {
                     continue;
@@ -470,9 +468,9 @@ internal sealed partial class FlowOrchestratorEngine
                 // claim and its start write would keep this terminating run open for ever (RFC 2.0 S1b).
                 // Release such claims first once they are old enough. Not on the step-completion path:
                 // one store call per terminating run per sweep tick.
-                await ReleaseOrphanedClaimsAsync(run.Id).ConfigureAwait(false);
+                await ReleaseOrphanedClaimsAsync(run.RunId).ConfigureAwait(false);
 
-                var stuck = !await HasInFlightWorkAsync(run.Id).ConfigureAwait(false);
+                var stuck = !await HasInFlightWorkAsync(run.RunId).ConfigureAwait(false);
 
                 // The "in-flight" work may be parked rather than live: a WaitForSignal registered with
                 // no timeoutSeconds parks for FlowSignalOptions.IndefiniteParkInterval, and a
@@ -483,7 +481,7 @@ internal sealed partial class FlowOrchestratorEngine
                 if (!stuck && !await TryForceCloseParkedRunAsync(run, terminalStatus).ConfigureAwait(false))
                 {
                     // A step that this deployment cannot run ends on its next delivery, which can be minutes away.
-                    await WakeParksAsync(run.Id).ConfigureAwait(false);
+                    await WakeParksAsync(run.RunId).ConfigureAwait(false);
                     continue;
                 }
 
@@ -491,14 +489,14 @@ internal sealed partial class FlowOrchestratorEngine
                 // TimedOut, and must NOT latch the timeout — otherwise a later retry's ExtendDeadlineAsync
                 // would clear the cancel.
                 if (mustLatchTimeout
-                    && !await _runControlStore.MarkTimedOutAsync(run.Id, "Run exceeded its timeout deadline.").ConfigureAwait(false))
+                    && !await _runControlStore.MarkTimedOutAsync(run.RunId, "Run exceeded its timeout deadline.").ConfigureAwait(false))
                 {
                     // A user cancel landed after this sweep read the control record; the store kept it, so
                     // the run closes as Cancelled rather than TimedOut.
-                    terminalStatus = await ReadVerdictAfterRefusedTimeoutAsync(run.Id).ConfigureAwait(false);
+                    terminalStatus = await ReadVerdictAfterRefusedTimeoutAsync(run.RunId).ConfigureAwait(false);
                 }
 
-                await TryCompleteRunAsync(run.Id, terminalStatus).ConfigureAwait(false);
+                await TryCompleteRunAsync(run.RunId, terminalStatus).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
@@ -507,7 +505,7 @@ internal sealed partial class FlowOrchestratorEngine
                 // TaskCanceledException on a client timeout, a linked CTS inside a custom store: it is a
                 // fault of this run's I/O, not shutdown, and used to end the sweep for every later run.
                 // Only an OCE while the sweep's own token is cancelled propagates.
-                EngineLog.TimeoutEnforcementRunFailed(_logger, ex, run.Id);
+                EngineLog.TimeoutEnforcementRunFailed(_logger, ex, run.RunId);
             }
         }
     }
@@ -546,9 +544,9 @@ internal sealed partial class FlowOrchestratorEngine
     /// <c>CompleteRunIfActiveAsync</c> only transitions a still-<c>Running</c> run.
     /// </para>
     /// </remarks>
-    private async Task<bool> TryForceCloseParkedRunAsync(FlowRunRecord run, string terminalStatus)
+    private async Task<bool> TryForceCloseParkedRunAsync(DueRun run, string terminalStatus)
     {
-        var statuses = await _runtimeStore.GetStepStatusesAsync(run.Id).ConfigureAwait(false);
+        var statuses = await _runtimeStore.GetStepStatusesAsync(run.RunId).ConfigureAwait(false);
         if (statuses.Count == 0)
         {
             return false;
@@ -578,13 +576,13 @@ internal sealed partial class FlowOrchestratorEngine
         parked ??= [];
 
         // A claimed or dispatched key with no status row is a worker that is about to record one.
-        var claimed = await _runtimeStore.GetClaimedStepKeysAsync(run.Id).ConfigureAwait(false);
+        var claimed = await _runtimeStore.GetClaimedStepKeysAsync(run.RunId).ConfigureAwait(false);
         if (AnyMissingStatus(claimed, statuses))
         {
             return false;
         }
 
-        var dispatched = await _runStore.GetDispatchedStepKeysAsync(run.Id).ConfigureAwait(false);
+        var dispatched = await _runStore.GetDispatchedStepKeysAsync(run.RunId).ConfigureAwait(false);
         if (AnyMissingStatus(dispatched, statuses))
         {
             return false;
@@ -599,10 +597,10 @@ internal sealed partial class FlowOrchestratorEngine
                 return false;
             }
 
-            var flow = (await ResolveManifestAsync(run.Id, registered).ConfigureAwait(false)).Flow;
+            var flow = (await ResolveManifestAsync(run.RunId, registered).ConfigureAwait(false)).Flow;
             foreach (var runningKey in runningKeys)
             {
-                if (!await IsBarrierParkedLoopAsync(flow, run.Id, runningKey).ConfigureAwait(false))
+                if (!await IsBarrierParkedLoopAsync(flow, run.RunId, runningKey).ConfigureAwait(false))
                 {
                     return false;
                 }
@@ -616,7 +614,7 @@ internal sealed partial class FlowOrchestratorEngine
             try
             {
                 await _runStore.RecordStepCompleteAsync(
-                    run.Id,
+                    run.RunId,
                     stepKey,
                     StepStatus.Skipped.ToString(),
                     null,

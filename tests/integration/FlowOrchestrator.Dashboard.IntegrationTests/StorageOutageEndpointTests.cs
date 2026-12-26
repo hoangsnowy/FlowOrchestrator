@@ -76,6 +76,23 @@ public sealed class StorageOutageEndpointTests : IDisposable
     }
 
     [Fact]
+    public async Task Trigger_returns_503_when_the_first_request_with_its_key_has_not_started_its_run()
+    {
+        // Arrange
+        _server.FlowOrchestrator.TriggerAsync(Arg.Any<ITriggerContext>(), Arg.Any<CancellationToken>())
+            .Returns<ValueTask<object?>>(_ => throw FlowOrchestrator.Core.Storage.StorageOutage.RetryLater(new InvalidOperationException("reserved")));
+        using var content = EmptyJson();
+
+        // Act
+        using var response = await _server.Client.PostAsync($"/flows/api/flows/{_flowId}/trigger", content);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.NotNull(response.Headers.RetryAfter);
+        Assert.Contains("has not started its run yet", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Signal_returns_503_when_the_run_store_hits_a_transient_storage_failure()
     {
         // Arrange

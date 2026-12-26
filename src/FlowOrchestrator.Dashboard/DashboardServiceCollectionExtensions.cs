@@ -1677,7 +1677,7 @@ public static partial class DashboardServiceCollectionExtensions
     /// </summary>
     /// <remarks>
     /// <para>
-    /// <see cref="StorageOutage.IsTransient"/> decides what counts as an outage; anything else — including a
+    /// <see cref="StorageOutage.IsTransient"/> decides what counts as an outage. A repeated request whose first run has not begun is answered the same way. Anything else — including a
     /// non-transient database error, which is a bug — propagates unchanged. Webhook providers treat 5xx as
     /// "deliver again later", and the replay and idempotency ledgers already make a redelivery safe.
     /// </para>
@@ -1694,7 +1694,7 @@ public static partial class DashboardServiceCollectionExtensions
         {
             return await next(ctx);
         }
-        catch (Exception ex) when (!http.RequestAborted.IsCancellationRequested && StorageOutage.IsTransient(ex))
+        catch (Exception ex) when (!http.RequestAborted.IsCancellationRequested && (StorageOutage.IsTransient(ex) || StorageOutage.IsRetryLater(ex)))
         {
             var logger = http.RequestServices.GetService<ILoggerFactory>()?.CreateLogger("FlowOrchestrator.Dashboard.StorageOutage");
             if (logger is not null)
@@ -1709,7 +1709,7 @@ public static partial class DashboardServiceCollectionExtensions
 
             http.Response.Headers.RetryAfter = StorageOutageRetryAfterSeconds;
             return Results.Json(
-                new { error = "Flow storage is temporarily unavailable. Retry later." },
+                new { error = StorageOutage.IsRetryLater(ex) ? "The first request with this key has not started its run yet. Retry later." : "Flow storage is temporarily unavailable. Retry later." },
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
     }

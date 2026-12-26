@@ -223,7 +223,7 @@ public sealed class CrashFuzzTests
 
         // A killed or stalled worker may have executed its step already, and another one executes it again.
         var mayRepeat = Has(Trouble.Kills) || Has(Trouble.Stalls);
-        bad.AddRange(sim.Violations.Where(v => !v.Contains(nameof(TimeoutException), StringComparison.Ordinal) && !(mayRepeat && v.Contains("executes twice", StringComparison.Ordinal))));
+        bad.AddRange(sim.Violations.Where(v => !v.Contains(nameof(SimulatedOutage), StringComparison.Ordinal) && !(mayRepeat && v.Contains("executes twice", StringComparison.Ordinal))));
         return bad;
     }
 

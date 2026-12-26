@@ -292,7 +292,7 @@ public class HangfireFlowOrchestratorTests
     }
 
     [Fact]
-    public async Task TriggerAsync_RunStoreFailure_DoesNotThrow()
+    public async Task TriggerAsync_RunStoreFailure_FailsTheJob_AndSendsNoStep()
     {
         // Arrange
         var sut = CreateSut();
@@ -308,11 +308,12 @@ public class HangfireFlowOrchestratorTests
             Trigger = new Trigger("manual", "Manual", null)
         };
 
-        // Act
+        // Act - Hangfire runs a job that fails again.
         var ex = await Record.ExceptionAsync(() => sut.TriggerAsync(ctx).AsTask());
 
         // Assert
-        Assert.Null(ex);
+        Assert.Equal("DB down", ex?.Message);
+        Assert.Empty(_dispatcher.ReceivedCalls());
     }
 
     [Fact]
@@ -324,7 +325,8 @@ public class HangfireFlowOrchestratorTests
         controlStore.FindRunIdByIdempotencyKeyAsync(Arg.Any<Guid>(), "manual", "dup-key")
             .Returns(existingRunId);
 
-        var sut = CreateSut(runControlStore: controlStore);
+        // The run has begun; before that, nobody could tell whether it ever will.
+        var sut = CreateSut(DefaultRuntimeStore(new Dictionary<string, StepStatus> { ["step1"] = StepStatus.Running }), controlStore);
         var flow = CreateFlow();
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {

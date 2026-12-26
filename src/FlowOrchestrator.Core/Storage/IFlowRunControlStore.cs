@@ -67,6 +67,19 @@ public interface IFlowRunControlStore
     Task<bool> ExtendDeadlineAsync(Guid runId, DateTimeOffset? newTimeoutAtUtc) => Task.FromResult(false);
 
     /// <summary>
+    /// Returns the runs that are still <c>Running</c> and are to end: those whose <c>TimeoutAtUtc</c> is not after <paramref name="now"/>, and those that are marked as timed
+    /// out or cancelled.
+    /// </summary>
+    /// <param name="now">The current time by the clock of the caller, which has set the deadlines.</param>
+    /// <param name="cancellationToken">Cancels the read.</param>
+    /// <returns>The runs, in any order; <see langword="null"/> when the store has no such query.</returns>
+    /// <remarks>
+    /// Called by every host each <c>FlowSchedulerOptions.TimeoutEnforcementInterval</c>, if the same instance is registered as the <see cref="IFlowRunStore"/>. Otherwise, and with the default implementation, which returns <see langword="null"/>, the engine reads
+    /// every active run with its trigger payload (<see cref="IFlowRunStore.GetActiveRunsAsync"/>), and then the control record of each.
+    /// </remarks>
+    Task<IReadOnlyList<DueRun>?> GetRunsDueToEndAsync(DateTimeOffset now, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<DueRun>?>(null);
+
+    /// <summary>
     /// Looks up an existing run that was started with the given idempotency key.
     /// Returns the RunId of the existing run, or <see langword="null"/> if none exists.
     /// </summary>
@@ -112,7 +125,7 @@ public interface IFlowRunControlStore
     /// <param name="newRunId">The run of the trigger asking to take the key over.</param>
     /// <param name="reservationTimeout">
     /// Minimum age of the registration, measured on the clock that stamped it (the database clock on
-    /// SQL Server / PostgreSQL), for it to count as stale.
+    /// SQL Server / PostgreSQL), for it to count as stale. Zero for a run that was closed before it had begun.
     /// </param>
     /// <returns>
     /// <paramref name="newRunId"/> when this call took the key over; otherwise the run the key maps to now

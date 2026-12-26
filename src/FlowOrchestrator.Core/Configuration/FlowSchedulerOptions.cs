@@ -153,8 +153,9 @@ public sealed class FlowRunControlOptions
     /// left the key pointing at a run with no dispatched or recorded step, and every retry of the same
     /// delivery was answered "duplicate" of that dead run. A duplicate that finds such a registration
     /// older than this value now takes the key over (atomically, so one of many concurrent retries wins),
-    /// cancels and fails the dead run, and starts a fresh one. A younger registration, or one whose run
-    /// has started work, is answered "duplicate" as before.
+    /// cancels and fails the dead run, and starts a fresh one. With a younger registration, the
+    /// request fails and has to be sent again, unless the first run was closed: then it is replaced at once.
+    /// One whose run has started work is answered "duplicate".
     /// </para>
     /// <para>
     /// The age is the only evidence the first trigger is gone. A live trigger normally spends a few store

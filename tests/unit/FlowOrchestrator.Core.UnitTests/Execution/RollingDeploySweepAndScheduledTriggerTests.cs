@@ -95,9 +95,9 @@ public sealed class RollingDeploySweepAndScheduledTriggerTests
         Assert.True(rig.Executed.Count == 1, $"answer {result}; the scheduled run executed {rig.Executed.Count} steps");
     }
 
-    /// <summary>One single failed call: the key was stored, but the answer was lost.</summary>
+    /// <summary>One single failed call: the key was stored, but the answer was lost. The failing trigger frees it, so the tick does not have to wait until the reservation expires.</summary>
     [Fact]
-    public async Task AnswerOfTheKeyReservationIsLost_TheRedeliveredTickStillStartsARun()
+    public async Task AnswerOfTheKeyReservationIsLost_TheRedeliveredTickStartsARunAtOnce()
     {
         // Arrange
         var flow = Flow(FlowId, "1", new StepCollection { ["a"] = Work() });
@@ -106,9 +106,7 @@ public sealed class RollingDeploySweepAndScheduledTriggerTests
         rig.FailOnceAfterEffect = nameof(IFlowRunControlStore.TryRegisterIdempotencyKeyAsync);
         await Assert.ThrowsAsync<TimeoutException>(() => rig.TriggerWithKeyAsync(engine, flow));
 
-        // Act - Service Bus delivers an abandoned message again at once: too early to tell a dead run from one being started.
-        await Assert.ThrowsAsync<InvalidOperationException>(() => rig.TriggerWithKeyAsync(engine, flow));
-        rig.Clock.Now += TimeSpan.FromSeconds(45);
+        // Act - Service Bus delivers an abandoned message again at once.
         var result = await rig.TriggerWithKeyAsync(engine, flow);
         await rig.DrainAsync(engine, flow);
 

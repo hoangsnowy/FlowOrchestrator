@@ -57,6 +57,7 @@ internal sealed class InterleavingSim
     private readonly ManualClock _clock = new();
     private readonly StepLeaseKeeper? _keeper;
     private IFlowSignalStore? _signalStore;
+    private readonly Dictionary<string, int> _away = new(StringComparer.Ordinal);
     private bool _faultsEnd;
     private int _busyWorkers;
 
@@ -112,7 +113,7 @@ internal sealed class InterleavingSim
     public InMemoryFlowStore FlowStore { get; } = new();
 
     /// <summary>
-    /// Whether reads and writes of step outputs and trigger data are yield points and can fail, too. Finds more, and takes several times as long.
+    /// Whether reads and writes of step outputs and trigger data are yield points and can fail, too, and one failure in three is followed by more of the same worker. Finds more, and takes several times as long.
     /// </summary>
     public bool OutputsAreRemote { get; init; }
 
@@ -139,6 +140,9 @@ internal sealed class InterleavingSim
     /// message that made it is delivered again, if the simulation has a fault rate at all.
     /// </summary>
     public Func<string, bool, bool>? ShouldFail { get; set; }
+
+    /// <summary>What a call that <see cref="ShouldFail"/> picks ends with; an outage unless a test says otherwise.</summary>
+    public Func<string, Exception> FailureOf { get; set; } = static call => new SimulatedOutage(call);
 
     /// <summary>Called by every handler with its step, before it answers.</summary>
     public Action<IStepInstance>? OnExecute { get; set; }
@@ -254,12 +258,8 @@ internal sealed class InterleavingSim
     /// <summary>Triggers a run and waits for the answer.</summary>
     public async Task<FlowTriggerResult> TriggerDirectlyAsync(int replica, Guid runId, string? idempotencyKey = null)
     {
-        var ctx = new TriggerContext { RunId = runId, Flow = _replicas[replica].Flow, Trigger = new Trigger("manual", "Manual", new { order = 1 }) };
-        if (idempotencyKey is not null)
-        {
-            ctx.TriggerHeaders = new Dictionary<string, string> { [new FlowRunControlOptions().IdempotencyHeaderName] = idempotencyKey };
-        }
-
+        var headers = idempotencyKey is null ? null : new Dictionary<string, string> { [new FlowRunControlOptions().IdempotencyHeaderName] = idempotencyKey };
+        var ctx = new TriggerContext { RunId = runId, Flow = _replicas[replica].Flow, Trigger = new Trigger("manual", "Manual", new { order = 1 }, headers) };
         return (FlowTriggerResult)(await _replicas[replica].Engine.TriggerAsync(ctx))!;
     }
 
@@ -298,7 +298,7 @@ internal sealed class InterleavingSim
                         return;
                     }
                 }
-                catch (TimeoutException)
+                catch (SimulatedOutage)
                 {
                     // Sent again.
                 }
@@ -471,6 +471,17 @@ internal sealed class InterleavingSim
         Drain(workers);
     }
 
+    /// <summary>The runtime gives up every message it holds.</summary>
+    public void DropMessages() => _queue.Clear();
+
+    /// <summary>One pass of the sweep for unsent steps, an hour from now.</summary>
+    /// <param name="replica">The host whose sweep it is.</param>
+    public Task SweepUnsentAsync(int replica)
+    {
+        _clock.Now += TimeSpan.FromHours(1);
+        return new UnsentDispatchRecoverer(Store, new FlowRegistry([_replicas[replica].Flow]), _dispatcher, _outputs, NullLogger.Instance).RecoverAsync(TimeSpan.FromMinutes(1), CancellationToken.None);
+    }
+
     /// <summary>Fails the current call when the seed says so.</summary>
     /// <param name="call">The method called.</param>
     /// <param name="afterEffect">Whether the call has taken effect.</param>
@@ -483,18 +494,32 @@ internal sealed class InterleavingSim
 
         if (ShouldFail?.Invoke(call, afterEffect) == true)
         {
-            throw new TimeoutException($"{call} timed out.");
+            throw FailureOf(call);
         }
 
-        if (_faultRate <= 0 || _faultsEnd || Worker.Value is not { } worker || _random.NextDouble() >= _faultRate / 2)
+        if (_faultRate <= 0 || _faultsEnd || Worker.Value is not { } worker)
         {
             return;
+        }
+
+        if (_away.GetValueOrDefault(worker) is > 0 and var calls)
+        {
+            _away[worker] = calls - 1;
+        }
+        else if (_random.NextDouble() >= _faultRate / 2)
+        {
+            return;
+        }
+        else if (OutputsAreRemote && _random.Next(3) == 0)
+        {
+            // Long enough to outlast the calls that are repeated.
+            _away[worker] = 8;
         }
 
         var key = worker[(worker.IndexOf(':') + 1)..worker.IndexOf('#')];
         Faults[key] = Faults.GetValueOrDefault(key) + 1;
         Trace?.Add($"{worker} FAULT {(afterEffect ? "after" : "before")} {call}");
-        throw new TimeoutException($"{call} timed out.");
+        throw new SimulatedOutage(call);
     }
 
     /// <summary>The run's status.</summary>
@@ -547,7 +572,7 @@ internal sealed class InterleavingSim
         {
             await engine.RunStepAsync(new CoreExecutionContext { RunId = step.RunId, PrincipalId = step.PrincipalId, JobId = messageId }, flow, step);
         }
-        catch (TimeoutException) when (_faultRate > 0)
+        catch (SimulatedOutage) when (_faultRate > 0)
         {
             _queue.Add((message, messageId));
         }
@@ -599,12 +624,12 @@ internal sealed class InterleavingSim
         var missing = MissingTypes.GetValueOrDefault(replica, []);
         IStepHandlerMetadata[] handlers = [.. new[] { "Work", "Gate", "Extra" }.Except(missing).Select(type => new WorkHandler(type, this, replica)), new LoopHandler(), new SignalHandler(this, replica)];
         var manifests = _manifests[replica] = new PinnedManifests(PinningOf.GetValueOrDefault(replica, Pinning), NullLogger<PinnedManifests>.Instance);
-        var executor = new DefaultStepExecutor(handlers, Substitute.For<IServiceProvider>(), _outputs, _runStore);
+        var executor = new DefaultStepExecutor(handlers, Substitute.For<IServiceProvider>(), _outputs, _runStore) { Pause = static _ => Task.CompletedTask };
         return new FlowOrchestratorEngine(
             _dispatcher, new FlowGraphPlanner(), executor, FlowStore, _runStore, _outputs, Substitute.For<IExecutionContextAccessor>(), registry,
             [_runtimeStore], [_controlStore], new FlowRunControlOptions(), new FlowObservabilityOptions { EnableOpenTelemetry = EmitsMetrics },
             Telemetry, NullLogger<FlowOrchestratorEngine>.Instance, NoopFlowEventNotifier.Instance,
-            signalStore: SignalStore, leaseKeeper: _keeper, pinStore: _pinStore, manifests: manifests);
+            signalStore: SignalStore, leaseKeeper: _keeper, pinStore: _pinStore, manifests: manifests) { Pause = static _ => Task.CompletedTask };
     }
 
     private sealed class LoopHandler : IStepHandlerMetadata
@@ -623,7 +648,15 @@ internal sealed class InterleavingSim
         {
             owner.Executions.Add((replica, step.Key));
             var typed = new TypedSignalStep(step, new WaitForSignalInput { SignalName = "go", TimeoutSeconds = owner.SignalTimeoutSeconds });
-            return (IStepResult)(await new WaitForSignalHandler(owner.SignalStore, owner.SignalClock).ExecuteAsync(ctx, flow, typed))!;
+            try
+            {
+                return (IStepResult)(await new WaitForSignalHandler(owner.SignalStore, owner.SignalClock).ExecuteAsync(ctx, flow, typed))!;
+            }
+            catch (SimulatedOutage ex)
+            {
+                // As DefaultStepExecutor does for the registered handler.
+                throw new StepNotRunException(ex);
+            }
         }
     }
 

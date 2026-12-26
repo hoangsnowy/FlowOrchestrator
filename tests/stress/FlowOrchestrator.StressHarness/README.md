@@ -153,8 +153,8 @@ invocation, so invariants are checked against what actually executed.
 - **store-outage** — the scenario's database is taken away three times for 12 s while the replicas run steps, and no
   replica is restarted, so only the running hosts can finish the runs. Other runs wait for a signal, which is sent as the
   database goes. Invariants: no run left Running, every signal wakes its run, the cron flow
-  keeps firing, no tick completes two runs. A run whose step could not save its input or output ends `Failed`; that is
-  reported, not failed. Workers are expected to log Errors here. The other lanes' databases are not touched.
+  keeps firing, no tick completes two runs. After that every connection is cut several times a second for 12 s while runs are
+  triggered: no step may fail because of it, and every trigger that got an answer has its run. Workers are expected to log Errors here. The other lanes' databases are not touched.
 
 Every multi-process scenario ends by stopping its replicas, and also fails when a worker logged an Error or did not
 shut down by itself. A replica that dies on shutdown can leave a storage lock behind that stalls the others for minutes

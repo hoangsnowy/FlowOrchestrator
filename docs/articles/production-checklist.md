@@ -141,8 +141,12 @@ A database failover or a throttled queue does not need a restart afterwards:
 - **Runs in progress continue** once the store is back. Most do within seconds. A step that was cut off mid-way waits for its
   lease to expire (60 s by default) and the next sweep, and a message that kept failing for its next delivery, so allow a few
   minutes before you look for stuck runs.
-- **A step whose input or output could not be saved is recorded `Failed`**, with the store's message as the reason. The engine
-  cannot tell whether repeating it is safe. Retry it from the dashboard or the API.
+- **A step does not fail because the database is away** (since 2.3). When its input cannot be read or saved, its handler has not run yet: the step waits as `Pending` for the next delivery, or, when
+  the runtime has given up, for the sweep of unsent dispatches (`UnsentDispatchTimeout`; keep it on). When the output cannot be saved, the step runs again once its lease has
+  expired, as after a crash, so its handler runs twice. With leases turned off it is recorded `Failed`, and so is a step with a value that the database refuses. A custom store takes part when its calls end with
+  a `DbException`.
+- **A trigger whose run cannot be recorded fails** (since 2.3), and no step has run. The dashboard and the webhook endpoint answer `503` with `Retry-After` in an outage; the caller has to
+  send the request again. Hangfire and Service Bus deliver a scheduled trigger again by themselves. The in-memory runtime does not: that tick is lost, and the next one comes on time.
 - **Hangfire** retries a failed job by itself. Jobs it gives up on because its own storage was unavailable are put back on
   their queue (Warning 3162).
 - **Service Bus** delivers a message again after a delay, for about two hours (Warnings 3158 and 3170). Alert on the
