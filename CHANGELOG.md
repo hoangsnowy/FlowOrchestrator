@@ -6,6 +6,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-26
+
 ### Changed — a trigger whose run cannot be recorded fails
 
 When the database failed just as a run was to be recorded, the engine only logged it and ran the steps all the same. The caller was told that the run had started, but there was none: it was not on the dashboard, nobody went on with

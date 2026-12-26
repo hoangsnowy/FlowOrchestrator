@@ -1783,3 +1783,18 @@ static readonly FlowOrchestrator.Core.Observability.LogEvents.StepParked -> Micr
 ~override FlowOrchestrator.Core.Storage.ParkedStepClaim.ToString() -> string
 ~override FlowOrchestrator.Core.Storage.RunPin.Equals(object obj) -> bool
 ~override FlowOrchestrator.Core.Storage.RunPin.ToString() -> string
+FlowOrchestrator.Core.Storage.DueRun
+FlowOrchestrator.Core.Storage.DueRun.<Clone>$() -> FlowOrchestrator.Core.Storage.DueRun!
+FlowOrchestrator.Core.Storage.DueRun.Deconstruct(out System.Guid RunId, out System.Guid FlowId) -> void
+FlowOrchestrator.Core.Storage.DueRun.DueRun(System.Guid RunId, System.Guid FlowId) -> void
+FlowOrchestrator.Core.Storage.DueRun.Equals(FlowOrchestrator.Core.Storage.DueRun? other) -> bool
+override FlowOrchestrator.Core.Storage.DueRun.Equals(object? obj) -> bool
+FlowOrchestrator.Core.Storage.DueRun.FlowId.get -> System.Guid
+FlowOrchestrator.Core.Storage.DueRun.FlowId.init -> void
+override FlowOrchestrator.Core.Storage.DueRun.GetHashCode() -> int
+FlowOrchestrator.Core.Storage.DueRun.RunId.get -> System.Guid
+FlowOrchestrator.Core.Storage.DueRun.RunId.init -> void
+override FlowOrchestrator.Core.Storage.DueRun.ToString() -> string!
+static FlowOrchestrator.Core.Storage.DueRun.operator !=(FlowOrchestrator.Core.Storage.DueRun? left, FlowOrchestrator.Core.Storage.DueRun? right) -> bool
+static FlowOrchestrator.Core.Storage.DueRun.operator ==(FlowOrchestrator.Core.Storage.DueRun? left, FlowOrchestrator.Core.Storage.DueRun? right) -> bool
+FlowOrchestrator.Core.Storage.IFlowRunControlStore.GetRunsDueToEndAsync(System.DateTimeOffset now, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<System.Collections.Generic.IReadOnlyList<FlowOrchestrator.Core.Storage.DueRun!>?>!
