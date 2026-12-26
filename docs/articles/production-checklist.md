@@ -317,6 +317,19 @@ FlowOrchestrator workloads (steps are typically I/O-bound). Increase only if
 metrics show queue depth growing while CPU stays low. For background-CPU-bound
 steps, lower it to avoid thrashing.
 
+### Service Bus concurrency
+
+`MaxConcurrentCallsPerSubscription` (32, and 8 before 2.4) is the number of steps **of one flow** that **one host** runs at
+the same time. Five busy flows on three hosts can therefore run 480 steps at once.
+
+- **Lower it when the handlers call something with a limit,** such as an API with a rate limit or a small database:
+  the limit has to hold for all hosts together. `ConcurrencyLimit` on a `ForEach` limits a single loop.
+- **Raise it when messages wait on a subscription while the CPU of the hosts is idle.** A step mostly waits for the
+  broker and the store, so what a host gets done grows with this number until one of the two is at its limit. On a real
+  namespace, 64 was about 15 % faster than 32 with three hosts ([measurements](../benchmarks/service-bus-concurrency-2026-12-26.md)).
+- **Connections:** 160 steps at once on one host ran without errors on the default connection pools of 100, on SQL Server
+  and PostgreSQL, because a step holds a connection only while it reads or writes. Handlers that hold one for longer need a larger pool.
+
 ---
 
 ## 6. Upgrade Path

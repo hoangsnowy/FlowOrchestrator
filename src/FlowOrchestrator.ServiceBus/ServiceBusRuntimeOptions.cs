@@ -27,9 +27,13 @@ public sealed class ServiceBusRuntimeOptions
     public string SubscriptionPrefix { get; set; } = "flow-";
 
     /// <summary>
-    /// Maximum number of messages a single per-flow subscription processor handles concurrently. Default 8.
+    /// Maximum number of steps of one flow that a host runs at the same time. Default 32 (8 before 2.4).
     /// </summary>
-    public int MaxConcurrentCallsPerSubscription { get; set; } = 8;
+    /// <remarks>
+    /// Applies per flow and per host: with three hosts, up to 96 steps of one flow run at once. Lower it when the handlers
+    /// call something that does not take that many calls. A <c>ConcurrencyLimit</c> on a <c>ForEach</c> applies on top.
+    /// </remarks>
+    public int MaxConcurrentCallsPerSubscription { get; set; } = 32;
 
     /// <summary>
     /// When <see langword="true"/> (default), the adapter creates the topic, queue, and per-flow
