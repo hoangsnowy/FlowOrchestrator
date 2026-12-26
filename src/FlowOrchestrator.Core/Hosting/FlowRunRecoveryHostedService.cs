@@ -55,6 +55,7 @@ internal sealed class FlowRunRecoveryHostedService : IHostedService
     private readonly IRunManifestResolver? _manifests;
     private readonly IFlowManifestPinStore? _pinStore;
     private readonly LifecycleAnnouncer _announcer;
+    private readonly ManifestRegistration? _registration;
 
     /// <summary>Initialises the recovery service with its dependencies.</summary>
     /// <param name="runStore">Run store the active runs and the dispatch ledger are read from.</param>
@@ -73,6 +74,10 @@ internal sealed class FlowRunRecoveryHostedService : IHostedService
     /// <param name="eventNotifier">Who is told of the runs that this service completes; nobody when <see langword="null"/>.</param>
     /// <param name="telemetry">Counts them.</param>
     /// <param name="observability">Whether to count.</param>
+    /// <param name="registration">
+    /// Stores the manifest of a flow before a step of it is sent. The sync has done so already, unless the host starts its services at the same time
+    /// (<c>HostOptions.ServicesStartConcurrently</c>).
+    /// </param>
     public FlowRunRecoveryHostedService(
         IFlowRunStore runStore,
         IEnumerable<IFlowRunRuntimeStore> runtimeStores,
@@ -86,8 +91,10 @@ internal sealed class FlowRunRecoveryHostedService : IHostedService
         IFlowManifestPinStore? pinStore = null,
         IFlowEventNotifier? eventNotifier = null,
         FlowOrchestratorTelemetry? telemetry = null,
-        FlowObservabilityOptions? observability = null)
+        FlowObservabilityOptions? observability = null,
+        ManifestRegistration? registration = null)
     {
+        _registration = registration;
         _announcer = new LifecycleAnnouncer(eventNotifier ?? NoopFlowEventNotifier.Instance, telemetry, observability ?? new FlowObservabilityOptions(), logger);
         _manifests = manifests;
         _pinStore = pinStore;
@@ -164,6 +171,11 @@ internal sealed class FlowRunRecoveryHostedService : IHostedService
                     PinningLog.RecoveryWithoutManifest(_logger, run.Id, manifest.Detail);
                     await recoverer.RedeliverWithoutManifestAsync(run, registered).ConfigureAwait(false);
                     continue;
+                }
+
+                if (_registration is not null)
+                {
+                    await _registration.EnsureWrittenAsync(run.FlowId).ConfigureAwait(false);
                 }
 
                 await recoverer.RecoverRunAsync(run, manifest?.Flow ?? registered, cancellationToken).ConfigureAwait(false);

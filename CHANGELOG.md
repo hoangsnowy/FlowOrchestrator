@@ -6,6 +6,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed — a deploy could skip the step that it added
+
+When a deploy adds a step to a flow, runs in flight run it too. But a new host starts to work on messages before it has stored its manifest: its runtime (Service Bus, Hangfire, in-memory) starts first. When a host of the version before got the new step
+in that time, it found its own manifest in the store, took the step for one that had been removed, and recorded it `Skipped` for good. **The run then ended `Succeeded` without the step.** This has been so since 2.0.
+
+With Service Bus and `AutoCreateTopology` that time was about two seconds in our test, because the subscriptions of all flows are set up one after the other first; in a deploy with 20 loops in flight, 42 of 2,000 added steps were skipped. With Hangfire it is much shorter, and our tests have never hit it there.
+
+The engine now stores the manifest of a flow itself before it sends the first step of it, if the host has not come to that yet. This costs one write per flow while a host starts, and nothing after that. Pinned runs were not affected.
+
 ## [2.3.0] - 2026-12-26
 
 ### Changed — a trigger whose run cannot be recorded fails

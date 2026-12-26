@@ -117,6 +117,15 @@ internal sealed class InterleavingSim
     /// </summary>
     public bool OutputsAreRemote { get; init; }
 
+    /// <summary>
+    /// Whether a replica takes messages before it has synced its manifest, as a host does: the sync is one more concurrent operation then.
+    /// </summary>
+    /// <remarks>
+    /// Calls to the flow store are no yield points: several workers would wait for one write, and the runtime resumes all but one of them on another thread, where nothing
+    /// can be repeated. <c>ManifestRegistrationTests</c> covers that.
+    /// </remarks>
+    public bool WorksBeforeItsSync { get; init; }
+
     /// <summary>What the replicas do about pinned runs. They do not honour them unless this turns it on.</summary>
     public ManifestPinningOptions Pinning { get; init; } = new();
 
@@ -227,15 +236,34 @@ internal sealed class InterleavingSim
     public async Task StartReplicaAsync(int replica, IFlowDefinition flow, bool recover)
     {
         var registry = new FlowRegistry([flow]);
-        _replicas[replica] = (CreateEngine(replica, registry), flow);
+        var registration = new ManifestRegistration(registry, FlowStore, new FlowGraphPlanner());
+        _replicas[replica] = (CreateEngine(replica, registry, registration), flow);
         var sync = new FlowSyncHostedService(
-            registry, FlowStore, Substitute.For<IRecurringTriggerSync>(), new FlowGraphPlanner(), NullLogger<FlowSyncHostedService>.Instance);
-        await sync.StartAsync(CancellationToken.None);
+            registry, FlowStore, Substitute.For<IRecurringTriggerSync>(), new FlowGraphPlanner(), NullLogger<FlowSyncHostedService>.Instance, registration);
+        await sync.StartingAsync(CancellationToken.None);
+        if (WorksBeforeItsSync)
+        {
+            Start(async () =>
+            {
+                // What the runtime does before the sync gets its turn, such as creating the entities of the broker.
+                for (var i = _random.Next(0, 150); i >= 0; i--)
+                {
+                    await YieldAsync();
+                }
+
+                await sync.StartAsync(CancellationToken.None);
+            });
+        }
+        else
+        {
+            await sync.StartAsync(CancellationToken.None);
+        }
+
         if (recover)
         {
             Start(() => new FlowRunRecoveryHostedService(
                 _runStore, [_runtimeStore], registry, new FlowGraphPlanner(), _dispatcher, _outputs,
-                NullLogger<FlowRunRecoveryHostedService>.Instance, manifests: new RunManifestResolver(registry, _manifests[replica], _pinStore), pinStore: _pinStore).StartAsync(CancellationToken.None));
+                NullLogger<FlowRunRecoveryHostedService>.Instance, manifests: new RunManifestResolver(registry, _manifests[replica], _pinStore), pinStore: _pinStore, registration: registration).StartAsync(CancellationToken.None));
         }
     }
 
@@ -619,7 +647,7 @@ internal sealed class InterleavingSim
         }
     }
 
-    private FlowOrchestratorEngine CreateEngine(int replica, FlowRegistry registry)
+    private FlowOrchestratorEngine CreateEngine(int replica, FlowRegistry registry, ManifestRegistration registration)
     {
         var missing = MissingTypes.GetValueOrDefault(replica, []);
         IStepHandlerMetadata[] handlers = [.. new[] { "Work", "Gate", "Extra" }.Except(missing).Select(type => new WorkHandler(type, this, replica)), new LoopHandler(), new SignalHandler(this, replica)];
@@ -629,7 +657,7 @@ internal sealed class InterleavingSim
             _dispatcher, new FlowGraphPlanner(), executor, FlowStore, _runStore, _outputs, Substitute.For<IExecutionContextAccessor>(), registry,
             [_runtimeStore], [_controlStore], new FlowRunControlOptions(), new FlowObservabilityOptions { EnableOpenTelemetry = EmitsMetrics },
             Telemetry, NullLogger<FlowOrchestratorEngine>.Instance, NoopFlowEventNotifier.Instance,
-            signalStore: SignalStore, leaseKeeper: _keeper, pinStore: _pinStore, manifests: manifests) { Pause = static _ => Task.CompletedTask };
+            signalStore: SignalStore, leaseKeeper: _keeper, pinStore: _pinStore, manifests: manifests, registration: registration) { Pause = static _ => Task.CompletedTask };
     }
 
     private sealed class LoopHandler : IStepHandlerMetadata

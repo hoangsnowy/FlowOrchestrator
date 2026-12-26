@@ -112,6 +112,9 @@ public static class FlowOrchestratorServiceCollectionExtensions
         // One effective-cron sync for every runtime; the runtime supplies IRecurringTriggerDispatcher.
         services.TryAddSingleton<IRecurringTriggerSync, RecurringTriggerSync>();
 
+        // Shared by the sync below and the engine: the runtime was registered in configure and takes messages before the sync has run.
+        services.AddSingleton<ManifestRegistration>();
+
         // Checks the pinned flows before any service starts, and stores their versions after all have.
         services.AddHostedService<ManifestPinningHostedService>();
         services.AddHostedService<FlowSyncHostedService>();

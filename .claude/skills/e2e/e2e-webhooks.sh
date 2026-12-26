@@ -166,15 +166,12 @@ check_instance() {
 
   # W.12 Rate limit — 1 permit/s burst 2 on this trigger: of 6 deliveries sent at once, the burst passes and the rest see
   #      429. At once, not in turn: a permit comes back every second, so on a slow machine six in a row all pass.
-  local codes i
-  for i in 1 2 3 4 5 6; do
-    printf '{"n":%s}' "$i" > "$TMP/rl-$i.json"
-    # Not post(): it goes through one pair of temporary files.
-    curl -s -o /dev/null -w '%{http_code}\n' -X POST "$B/flows/api/webhook/e2e-rate-limited" -H 'Content-Type: application/json' -H 'Accept:' \
-      --data-binary @"$TMP/rl-$i.json" > "$TMP/rl-$i.out" &
-  done
-  wait
-  codes=$(cat "$TMP"/rl-?.out | tr -d '\r' | sort | tr '\n' ' ')
+  #      By one curl: to start six of them took up to two seconds on a busy machine, and four passed.
+  local codes
+  printf '{"n":1}' > "$TMP/rl.json"
+  codes=$(curl -s --parallel --parallel-immediate -w '%{http_code}\n' -X POST -H 'Content-Type: application/json' -H 'Accept:' \
+    --data-binary @"$TMP/rl.json" $(for _ in 1 2 3 4 5 6; do printf -- '-o /dev/null %s ' "$B/flows/api/webhook/e2e-rate-limited"; done) \
+    | tr -d '\r' | sort | tr '\n' ' ')
   [[ "$codes" == "200 200 "* && "$codes" == *"429 429 429 "* && "${codes// /}" =~ ^(200|429){6}$ ]] \
     && ok "W.12 rate limit → 429 ($codes)" || bad "W.12 rate limit" "codes=$codes"
 

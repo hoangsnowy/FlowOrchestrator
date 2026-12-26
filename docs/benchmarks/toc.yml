@@ -66,3 +66,6 @@
 
 - name: "A store that comes and goes, and the timeout sweep (2026-12-25)"
   href: store-that-comes-and-goes-2026-12-25.md
+
+- name: "Service Bus: a real namespace against the emulator (2026-12-26)"
+  href: service-bus-real-namespace-2026-12-26.md

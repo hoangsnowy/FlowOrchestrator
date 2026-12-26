@@ -56,6 +56,7 @@ internal sealed partial class FlowOrchestratorEngine : IFlowOrchestrator, IRunTi
     private readonly IFlowManifestPinStore? _pinStore;
     private readonly PinnedManifests? _manifests;
     private readonly IStepHandlerLookup? _handlers;
+    private readonly ManifestRegistration? _registration;
 
     /// <summary>Waits before a storage call is repeated; a test does not wait.</summary>
     internal Func<TimeSpan, Task> Pause { get; init; } = Task.Delay;
@@ -82,6 +83,9 @@ internal sealed partial class FlowOrchestratorEngine : IFlowOrchestrator, IRunTi
     /// <paramref name="pinStore"/> and <paramref name="manifests"/> let the engine honour pinned runs (<c>UseManifestPinning()</c>); without them
     /// every run follows the registered manifest.
     /// </para>
+    /// <para>
+    /// <paramref name="registration"/> writes the manifest of a flow before the first step of it is sent, should the host not have done so yet.
+    /// </para>
     /// </remarks>
     public FlowOrchestratorEngine(
         IStepDispatcher dispatcher,
@@ -102,7 +106,8 @@ internal sealed partial class FlowOrchestratorEngine : IFlowOrchestrator, IRunTi
         IFlowSignalStore? signalStore = null,
         StepLeaseKeeper? leaseKeeper = null,
         IFlowManifestPinStore? pinStore = null,
-        PinnedManifests? manifests = null)
+        PinnedManifests? manifests = null,
+        ManifestRegistration? registration = null)
     {
         _dispatcher = dispatcher;
         _graphPlanner = graphPlanner;
@@ -125,6 +130,7 @@ internal sealed partial class FlowOrchestratorEngine : IFlowOrchestrator, IRunTi
         _serverId = leaseKeeper?.OwnerId;
         _pinStore = pinStore;
         _manifests = manifests;
+        _registration = registration;
         _handlers = stepExecutor as IStepHandlerLookup;
         _whenEvaluator = new WhenClauseEvaluator(outputsRepository, runStore);
     }

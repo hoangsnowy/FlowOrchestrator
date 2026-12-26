@@ -204,7 +204,7 @@ internal sealed class ReplicaProcess : IAsyncDisposable
             "--connection-string", connectionString,
             "--manifest-version", options.ManifestVersion.ToString(System.Globalization.CultureInfo.InvariantCulture),
         };
-        if (options.ServiceBusConnectionString is { } sb)
+        if (options.ServiceBusArgument is { } sb)
         {
             args.AddRange(["--servicebus", sb]);
         }

@@ -88,9 +88,22 @@ same time. Two things follow, and both are deterministic:
   its own, another version is live: the replica hands the step back to the runtime (redelivered
   after 5 s, EventId `3020`) without claiming it or writing a status, and the run stays open until
   a replica that knows the step runs it. Only a replica whose manifest matches the stored one
-  records an unknown step `Skipped` as removed (EventId `3021`). Once every replica runs the same
-  version — the deploy finished, or was rolled back — the store agrees with all of them and every
+  records an unknown step `Skipped` as removed (EventId `3021`). Once the deploy has finished, and
+  the last replica to start was one of the new version, the store agrees with every replica, and every
   handed-back step is decided on its next delivery.
+
+  **After a rollback, restart one replica of the old version** if none was restarted by it. In a
+  surge deploy that fails, the old replicas have run all the time: the manifest of the failed version
+  is still the stored one, so they hand its new steps back for ever, and the runs that have such a
+  step stay `Running`. A replica that starts stores its manifest, and
+  these steps are then recorded `Skipped`.
+
+  A host stores its manifest before it sends the first step of a flow. (Up to 2.3.0 a new host could
+  send steps for as long as its start took, about two seconds with Service Bus, and an old replica
+  that got a newly added one recorded it `Skipped`.) What counts is the replica that started **last**:
+  if one of the old version is started again during the deploy, by a crash or by autoscaling, its
+  manifest is the stored one until the next new replica starts, and old replicas record newly added
+  steps `Skipped`. [Pin the flow](manifest-pinning.md) if that matters.
 
   Before 2.0, a not-yet-restarted replica handed a newly added step recorded it `Skipped`
   immediately. Its dependents were then cascade-skipped and the run could end `Skipped` with the
