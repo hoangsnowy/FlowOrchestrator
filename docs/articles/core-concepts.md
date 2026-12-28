@@ -57,7 +57,7 @@ new TriggerMetadata
 |---|---|---|
 | `TriggerType.Manual` | — | Dashboard button or `POST /flows/api/flows/{id}/trigger` |
 | `TriggerType.Cron` | `cronExpression` | Recurring job registered with the active runtime adapter on the given cron schedule |
-| `TriggerType.Webhook` | `webhookSlug`, optionally `webhookHmacKey` (legacy alias: `webhookSecret`) | `POST /flows/api/webhook/{webhookSlug}` — see [Webhook Hardening](webhook-hardening.md) |
+| `TriggerType.Webhook` | `webhookSlug`, optionally `webhookSignatureScheme` with `webhookHmacKey`, or `webhookSecret` | `POST /flows/api/webhook/{webhookSlug}` — see [Webhook Hardening](webhook-hardening.md) |
 
 A flow can declare multiple triggers in the same manifest. Any of them can start a run independently.
 

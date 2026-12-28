@@ -257,6 +257,7 @@ public static partial class DashboardServiceCollectionExtensions
             && Microsoft.Extensions.Hosting.HostEnvironmentEnvExtensions.IsDevelopment(environment);
         ValidateAndReportAccessConfiguration(endpoints.ServiceProvider, options, environment, isDevelopment);
         ValidateWebhookSignatureSchemes(endpoints.ServiceProvider, options.WebhookSecurity);
+        ValidateWebhookProtection(endpoints.ServiceProvider, options.WebhookSecurity);
         group.AddEndpointFilter(new Security.DashboardAccessFilter(
             options,
             basePath,
@@ -457,8 +458,7 @@ public static partial class DashboardServiceCollectionExtensions
             ingressActivity?.SetTag("flow.webhook.slug_or_id", idOrSlug);
             Core.Abstractions.IFlowDefinition? flow = null;
             string? triggerKey = null;
-            string? expectedSecret = null;
-            IDictionary<string, object?>? triggerInputs = null;
+            IDictionary<string, object?>? declaredInputs = null;
 
             if (Guid.TryParse(idOrSlug, out var flowId))
             {
@@ -470,9 +470,7 @@ public static partial class DashboardServiceCollectionExtensions
                     if (webhookTrigger.Key is not null)
                     {
                         triggerKey = webhookTrigger.Key;
-                        triggerInputs = webhookTrigger.Value?.Inputs;
-                        if (webhookTrigger.Value?.Inputs.TryGetValue("webhookSecret", out var secretObj) == true && secretObj is string s)
-                            expectedSecret = s;
+                        declaredInputs = webhookTrigger.Value?.Inputs;
                     }
                 }
             }
@@ -489,9 +487,7 @@ public static partial class DashboardServiceCollectionExtensions
                         {
                             flow = f;
                             triggerKey = key;
-                            triggerInputs = meta.Inputs;
-                            if (meta.Inputs.TryGetValue("webhookSecret", out var secretObj) && secretObj is string sec)
-                                expectedSecret = sec;
+                            declaredInputs = meta.Inputs;
                             break;
                         }
                     }
@@ -547,16 +543,17 @@ public static partial class DashboardServiceCollectionExtensions
             // Run the webhook security pipeline (signature verification today;
             // replay / rate-limit / IP allowlist plug into the same gate chain
             // in later phases).
+            var triggerInputs = WebhookTriggerInputs.Read(flow.Id, triggerKey, declaredInputs ?? new Dictionary<string, object?>());
+            var expectedSecret = WebhookTriggerInputs.GetText(triggerInputs, "webhookSecret");
             var pipeline = http.RequestServices.GetService<WebhookSecurityPipeline>();
             var signatureVerified = false;
             Webhooks.Replay.WebhookReplayRegistration? replayRegistration = null;
             // The pipeline's "accepted" log row is held until the legacy key check below has run, so a delivery
             // refused there is logged as the rejection it is, never as accepted.
             var acceptance = new WebhookSecurityPipeline.DeferredAcceptance();
-            if (pipeline is not null && triggerInputs is not null)
+            if (pipeline is not null)
             {
-                var inputsRo = (IReadOnlyDictionary<string, object?>)new Dictionary<string, object?>(triggerInputs, StringComparer.OrdinalIgnoreCase);
-                var verdict = await pipeline.EvaluateDeferringAcceptanceAsync(http, flow.Id, triggerKey, inputsRo, buffered.Bytes, headers, buffered.FormFields, acceptance, http.RequestAborted);
+                var verdict = await pipeline.EvaluateDeferringAcceptanceAsync(http, flow.Id, triggerKey, triggerInputs, buffered.Bytes, headers, buffered.FormFields, acceptance, http.RequestAborted);
                 if (verdict.Decision == WebhookSecurityPipeline.Decision.Reject)
                 {
                     http.Response.StatusCode = verdict.StatusCode;
@@ -582,20 +579,25 @@ public static partial class DashboardServiceCollectionExtensions
                 // Skipped when a signature scheme verified the request: webhookSecret is then the
                 // legacy alias of the HMAC key, and the publisher (GitHub, Stripe, …) never sends it
                 // back as X-Webhook-Key, so demanding it would reject every correctly signed delivery.
-                if (!string.IsNullOrEmpty(expectedSecret) && !signatureVerified)
+                // A webhookSecret without a value refuses everybody: the trigger was meant to be protected.
+                var hostVerifiers = http.RequestServices.GetService<WebhookCustomVerifierRegistry>();
+                var secretIsMissing = WebhookTriggerInputs.HasSecretWithoutValue(triggerInputs, hostVerifiers);
+                if ((expectedSecret is not null || secretIsMissing) && !signatureVerified)
                 {
                     var providedKey = http.Request.Headers["X-Webhook-Key"].FirstOrDefault()
                         ?? http.Request.Headers["Authorization"].FirstOrDefault()?.Replace("Bearer ", "", StringComparison.OrdinalIgnoreCase).Trim();
-                    if (string.IsNullOrEmpty(providedKey) || !SecureEquals(providedKey, expectedSecret))
+                    if (string.IsNullOrEmpty(providedKey) || expectedSecret is null || !SecureEquals(providedKey, expectedSecret))
                     {
                         var keyLogger = http.RequestServices.GetService<ILoggerFactory>()?.CreateLogger("FlowOrchestrator.Webhook");
-                        if (keyLogger is not null)
+                        if (secretIsMissing)
+                            pipeline?.ReportMisconfigured(flow.Id, triggerKey, WebhookTriggerInputs.DescribeUncheckedKey(triggerInputs, checksSignatures: true, hostVerifiers)!);
+                        else if (keyLogger is not null)
                             WebhookLog.SecretInvalid(keyLogger, flow.Id, triggerKey);
                         if (pipeline is not null)
                         {
                             // "secret_invalid" is the reason the webhook_rejected_total metric documents for this check.
                             await pipeline.RecordRejectionAfterPipelineAsync(
-                                http, flow.Id, triggerKey, "secret_invalid",
+                                http, flow.Id, triggerKey, secretIsMissing ? WebhookTriggerInputs.SecretMissingReason : "secret_invalid",
                                 StatusCodes.Status401Unauthorized, buffered.Bytes, headers, acceptance);
                         }
                         http.Response.StatusCode = StatusCodes.Status401Unauthorized;
@@ -780,7 +782,7 @@ public static partial class DashboardServiceCollectionExtensions
             // register them (see CLAUDE.md, "DI parameters that integration tests don't register").
             var options = http.RequestServices.GetService<IOptions<FlowDashboardOptions>>()?.Value ?? new FlowDashboardOptions();
             var clock = http.RequestServices.GetService<TimeProvider>() ?? TimeProvider.System;
-            var request = RunListRequest.Parse(http.Request.Query, options, clock.GetUtcNow());
+            var request = RunListRequest.Parse(http.Request.Query, options, clock.GetUtcNow(), mayReadStepPayloads: CanOperate(http));
 
             if (!request.IsPlainListing)
             {
@@ -959,7 +961,8 @@ public static partial class DashboardServiceCollectionExtensions
                 ? Math.Max(1, parsedTake)
                 : 200;
 
-            var timeline = FlowRunTimeline.Build(run);
+            // The timeline repeats the error of each attempt, so viewers get it from the masked run.
+            var timeline = FlowRunTimeline.Build(CanOperate(http) ? run : Security.ManifestSecretRedactor.Redacted(run));
             IReadOnlyList<FlowEventRecord> page = skip == 0 && take >= timeline.Count
                 ? timeline
                 : timeline.Skip(skip).Take(take).ToArray();
@@ -2014,18 +2017,50 @@ public static partial class DashboardServiceCollectionExtensions
         {
             foreach (var (key, trigger) in flow.Manifest.Triggers)
             {
-                if (trigger.Type != TriggerType.Webhook
-                    || !trigger.Inputs.TryGetValue("webhookSignatureScheme", out var schemeObj)
-                    || schemeObj?.ToString() is not { } scheme
+                if (trigger.Type != TriggerType.Webhook)
+                    continue;
+
+                var inputs = WebhookTriggerInputs.Read(flow.Id, key, trigger.Inputs);
+                if (WebhookTriggerInputs.GetText(inputs, "webhookSignatureScheme") is not { } scheme
                     || customVerifiers?.Contains(scheme) == true)
                     continue;
 
-                var inputs = new Dictionary<string, object?>(trigger.Inputs, StringComparer.OrdinalIgnoreCase);
                 var spec = WebhookSignatureSpecResolver.Resolve(inputs, customSchemes);
                 if (WebhookSecurityPipeline.DescribeUnverifiableScheme(scheme, spec, webhookSecurity, checkStrategies) is { } problem)
                     throw new InvalidOperationException(
                         $"Flow '{flow.GetType().Name}' ({flow.Id}), webhook trigger '{key}', sets webhookSignatureScheme to {problem}. " +
                         $"Its deliveries could never be verified and would all be rejected. Use a built-in scheme name, or register the scheme before mapping the dashboard.");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Fails fast when a registered webhook trigger is less protected than it says: it has a key that nothing checks, or an IP
+    /// list that cannot be read. Such an endpoint used to be open to everybody, without a word in the log.
+    /// </summary>
+    /// <param name="services">The root service provider.</param>
+    /// <param name="webhookSecurity">The host's webhook security options.</param>
+    /// <exception cref="InvalidOperationException">A webhook trigger has such a key or list.</exception>
+    /// <remarks>
+    /// In <see cref="WebhookEnforcementMode.Off"/> only <c>webhookSecret</c> is looked at, as it is the only thing that is checked then.
+    /// A host that registers its <see cref="FlowRegistry"/> per scope gets the request-time rejection.
+    /// </remarks>
+    private static void ValidateWebhookProtection(IServiceProvider services, WebhookSecurityOptions webhookSecurity)
+    {
+        if (services.GetService<FlowRegistry>() is not { } registry)
+            return;
+
+        var hostVerifiers = services.GetService<WebhookCustomVerifierRegistry>();
+        var runsGates = webhookSecurity.EnforcementMode != WebhookEnforcementMode.Off;
+        foreach (var flow in registry.Flows)
+        {
+            foreach (var (key, trigger) in flow.Manifest.Triggers.Where(t => t.Value.Type == TriggerType.Webhook))
+            {
+                var inputs = WebhookTriggerInputs.Read(flow.Id, key, trigger.Inputs);
+                var problem = WebhookTriggerInputs.DescribeUncheckedKey(inputs, checksSignatures: runsGates, hostVerifiers)
+                    ?? (runsGates ? Webhooks.Network.WebhookIpRules.Read(inputs).Problem : null);
+                if (problem is not null)
+                    throw new InvalidOperationException($"Flow '{flow.GetType().Name}' ({flow.Id}), webhook trigger '{key}', {problem}.");
             }
         }
     }

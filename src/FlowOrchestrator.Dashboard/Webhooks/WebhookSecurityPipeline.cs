@@ -41,6 +41,9 @@ internal sealed class WebhookSecurityPipeline
     /// </summary>
     private readonly ConcurrentDictionary<Guid, byte> _warnedConflictFlows = new();
 
+    /// <summary>The problems that EventId 4015 was logged for. Bounded by the triggers of the host.</summary>
+    private readonly ConcurrentDictionary<(Guid FlowId, string TriggerKey, string Problem), byte> _reportedProblems = new();
+
     private readonly Signature.WebhookCustomVerifierRegistry? _customRegistry;
     private readonly IServiceScopeFactory? _scopeFactory;
 
@@ -148,6 +151,17 @@ internal sealed class WebhookSecurityPipeline
         }
     }
 
+    /// <summary>Logs, once per problem, that a trigger is not protected as it says and its deliveries are refused (EventId 4015).</summary>
+    /// <param name="flowId">The flow.</param>
+    /// <param name="triggerKey">The trigger.</param>
+    /// <param name="problem">What is wrong, as the end of a sentence that starts with the trigger.</param>
+    /// <remarks>Once, because anybody can send deliveries. Each of them has its row in the delivery log.</remarks>
+    internal void ReportMisconfigured(Guid flowId, string triggerKey, string problem)
+    {
+        if (_logger is not null && _reportedProblems.TryAdd((flowId, triggerKey, problem), 0))
+            WebhookLog.TriggerMisconfigured(_logger, flowId, triggerKey, problem);
+    }
+
     /// <summary>
     /// Runs the active gate chain (signature → replay). Caller passes the
     /// resolved flow / trigger info plus the buffered body bytes.
@@ -245,8 +259,10 @@ internal sealed class WebhookSecurityPipeline
         }
 
         // ── IP allow / deny gate ──
-        var ipVerdict = EvaluateIp(triggerInputs, clientIp);
-        if (ipVerdict is { } reason)
+        var ipRules = WebhookIpRules.Read(triggerInputs);
+        if (ipRules.Problem is { } ipProblem)
+            ReportMisconfigured(flowId, triggerKey, ipProblem);
+        if (ipRules.Refuses(clientIp) is { } reason)
             return await PersistRejectIpAsync(flowId, triggerKey, clientIp, reason, bodyBytes, headers, stopwatch, ct).ConfigureAwait(false);
 
         // ── Rate-limit gate (per flow + trigger [+ IP]) ──
@@ -292,6 +308,13 @@ internal sealed class WebhookSecurityPipeline
         {
             if (_logger is not null) WebhookLog.SignatureSchemeUnknown(_logger, flowId, triggerKey, schemeProblem);
             return await PersistRejectAsync(flowId, triggerKey, UnknownSchemeReason, StatusCodes.Status401Unauthorized, clientIp, bodyBytes, headers, spec: null, stopwatch, ct).ConfigureAwait(false);
+        }
+
+        // A key without a scheme: there is no signature gate to run, and the key protects nothing.
+        if (WebhookTriggerInputs.HasKeyWithoutScheme(triggerInputs))
+        {
+            ReportMisconfigured(flowId, triggerKey, WebhookTriggerInputs.DescribeUncheckedKey(triggerInputs, checksSignatures: true, _customRegistry)!);
+            return await PersistRejectAsync(flowId, triggerKey, WebhookTriggerInputs.SchemeMissingReason, StatusCodes.Status401Unauthorized, clientIp, bodyBytes, headers, spec: null, stopwatch, ct).ConfigureAwait(false);
         }
 
         // ── Signature gate ──
@@ -692,11 +715,12 @@ internal sealed class WebhookSecurityPipeline
     internal static (string? Key, string? Previous, bool Conflicted) ResolveHmacKeys(
         IReadOnlyDictionary<string, object?> inputs)
     {
-        var modern = TryGetString(inputs, "webhookHmacKey");
-        var legacy = TryGetString(inputs, "webhookSecret");
-        var modernPrev = TryGetString(inputs, "webhookHmacKeyPrevious");
-        var legacyPrev = TryGetString(inputs, "webhookSecretPrevious");
-        var conflicted = !string.IsNullOrEmpty(modern) && !string.IsNullOrEmpty(legacy);
+        // A blank key is no key: with it, everybody could sign, and it would hide the one beside it.
+        var modern = WebhookTriggerInputs.GetText(inputs, "webhookHmacKey");
+        var legacy = WebhookTriggerInputs.GetText(inputs, "webhookSecret");
+        var modernPrev = WebhookTriggerInputs.GetText(inputs, "webhookHmacKeyPrevious");
+        var legacyPrev = WebhookTriggerInputs.GetText(inputs, "webhookSecretPrevious");
+        var conflicted = modern is not null && legacy is not null;
         return (modern ?? legacy, modernPrev ?? legacyPrev, conflicted);
     }
 
@@ -733,9 +757,10 @@ internal sealed class WebhookSecurityPipeline
         {
             foreach (var (triggerKey, trigger) in flow.Manifest.Triggers.Where(t => t.Value.Type == TriggerType.Webhook))
             {
+                var inputs = WebhookTriggerInputs.Read(flow.Id, triggerKey, trigger.Inputs);
                 foreach (var input in IntegerInputs)
                 {
-                    if (!trigger.Inputs.TryGetValue(input, out var raw) || raw is null)
+                    if (!inputs.TryGetValue(input, out var raw) || raw is null)
                         continue;
                     long? value = raw switch
                     {
@@ -796,96 +821,18 @@ internal sealed class WebhookSecurityPipeline
                 var comma = rest.LastIndexOf(',');
                 var entry = (comma < 0 ? rest : rest[(comma + 1)..]).Trim();
                 if (!entry.IsEmpty && --remaining == 0)
-                    return IPAddress.TryParse(entry, out var client) ? client : http.Connection.RemoteIpAddress;
+                {
+                    // Some proxies append the port of the caller (Azure Application Gateway: "203.0.113.7:51234").
+                    return IPAddress.TryParse(entry, out var client) ? client
+                        : IPEndPoint.TryParse(entry, out var endpoint) ? endpoint.Address
+                        : http.Connection.RemoteIpAddress;
+                }
                 if (comma < 0)
                     break;
                 rest = rest[..comma];
             }
         }
         return http.Connection.RemoteIpAddress;
-    }
-
-    private static string? EvaluateIp(IReadOnlyDictionary<string, object?> inputs, IPAddress? clientIp)
-    {
-        // Allow list takes precedence; if set and the client doesn't match, deny.
-        var allowList = ResolveCidrList(inputs, "webhookIpAllowList", "webhookIpAllowListPreset");
-        if (allowList is not null)
-        {
-            var matcher = new CidrMatcher(allowList);
-            if (!matcher.IsEmpty && !matcher.Matches(clientIp))
-                return "allowlist_miss";
-        }
-
-        var denyList = ResolveCidrList(inputs, "webhookIpDenyList", presetKey: null);
-        if (denyList is not null)
-        {
-            var matcher = new CidrMatcher(denyList);
-            if (matcher.Matches(clientIp))
-                return "denylist_hit";
-        }
-        return null;
-    }
-
-    private static IReadOnlyList<string>? ResolveCidrList(
-        IReadOnlyDictionary<string, object?> inputs,
-        string listKey,
-        string? presetKey)
-    {
-        var entries = new List<string>();
-
-        // Explicit list — array, IEnumerable, or comma-delimited string.
-        if (inputs.TryGetValue(listKey, out var raw) && raw is not null)
-        {
-            switch (raw)
-            {
-                case string single:
-                    foreach (var part in single.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
-                        entries.Add(part);
-                    break;
-                case IEnumerable<string> seq:
-                    entries.AddRange(seq);
-                    break;
-                case System.Collections.IEnumerable enumerable:
-                    foreach (var o in enumerable)
-                    {
-                        if (o is string s) entries.Add(s);
-                    }
-                    break;
-            }
-        }
-
-        // Preset(s) — single preset name (`webhookIpAllowListPreset`) OR multiple
-        // (`webhookIpAllowListPresets` plural; comma-delimited or array). Merge with explicit list.
-        if (presetKey is not null)
-        {
-            // Singular form (back-compat).
-            if (inputs.TryGetValue(presetKey, out var presetRaw) && presetRaw is string preset)
-            {
-                var resolved = KnownPublisherCidrs.TryGet(preset);
-                if (resolved is not null) entries.AddRange(resolved);
-            }
-            // Plural form: same key + 's', supports list or CSV.
-            var pluralKey = presetKey + "s";
-            if (inputs.TryGetValue(pluralKey, out var pluralRaw) && pluralRaw is not null)
-            {
-                IEnumerable<string>? names = pluralRaw switch
-                {
-                    string s => s.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries),
-                    IEnumerable<string> seq => seq,
-                    System.Collections.IEnumerable enumerable => enumerable.OfType<string>(),
-                    _ => null,
-                };
-                if (names is not null)
-                {
-                    foreach (var resolved in names.Select(KnownPublisherCidrs.TryGet).Where(r => r is not null))
-                    {
-                        entries.AddRange(resolved!);
-                    }
-                }
-            }
-        }
-
-        return entries.Count == 0 ? null : entries;
     }
 
     private WebhookRateLimitOptions ResolveRateLimit(IReadOnlyDictionary<string, object?> inputs)

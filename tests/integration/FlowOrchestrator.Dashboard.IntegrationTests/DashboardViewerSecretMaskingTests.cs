@@ -268,6 +268,140 @@ public sealed class DashboardViewerSecretMaskingTests
         AssertMaskedUnlessOperator(caller, paged);
     }
 
+    [Theory]
+    [InlineData(Caller.Viewer, false)]
+    [InlineData(Caller.AnonymousReadOnly, false)]
+    [InlineData(Caller.Operator, true)]
+    public async Task Run_search_reads_step_payloads_for_operators_only(Caller caller, bool expected)
+    {
+        // Arrange - a search that finds a run by part of a masked value tells a viewer that value, piece by piece.
+        using var server = ServerFor(caller);
+        server.FlowRunStore.SearchRunsAsync(Arg.Any<RunSearchQuery>(), Arg.Any<CancellationToken>())
+            .Returns(new RunSearchPage([], HasMore: false, TotalCount: null));
+
+        // Act
+        var answer = await GetAsync(server, caller, "/flows/api/runs?search=val-01&deep=true&includeTotal=true");
+        await GetAsync(server, caller, "/flows/api/runs?search=val-01&deep=1");
+
+        // Assert - the answer also says what was searched.
+        await server.FlowRunStore.Received(2).SearchRunsAsync(
+            Arg.Is<RunSearchQuery>(q => q.Text == "val-01" && q.IncludeStepPayloads == expected), Arg.Any<CancellationToken>());
+        Assert.Contains($"\"stepPayloads\":{(expected ? "true" : "false")}", answer, StringComparison.Ordinal);
+    }
+
+    private const string ValueInMessage = "val-20-in-message";
+
+    // What the engine stores for a handler that threw: Exception.ToString().
+    private const string ExceptionText =
+        "System.FormatException: The input string '" + ValueInMessage + "' was not in a correct format.\n"
+        + " ---> System.Net.Sockets.SocketException (10061): db-internal:5432\n"
+        + "   at Shop.PayHandler.ExecuteAsync(IExecutionContext context) in C:/src/PayHandler.cs:line 42";
+
+    private static FlowRunRecord FailedRun(Guid runId, string error)
+    {
+        var started = DateTimeOffset.UtcNow.AddSeconds(-5);
+        return new FlowRunRecord
+        {
+            Id = runId,
+            FlowId = Guid.NewGuid(),
+            FlowName = "Orders",
+            Status = "Failed",
+            StartedAt = started,
+            CompletedAt = started.AddSeconds(2),
+            Steps =
+            [
+                new FlowStepRecord
+                {
+                    RunId = runId,
+                    StepKey = "pay",
+                    StepType = "Pay",
+                    Status = "Failed",
+                    ErrorMessage = error,
+                    StartedAt = started,
+                    CompletedAt = started.AddSeconds(1),
+                    Attempts =
+                    [
+                        new FlowStepAttemptRecord { RunId = runId, StepKey = "pay", Attempt = 1, StepType = "Pay", Status = "Failed", ErrorMessage = error, StartedAt = started, CompletedAt = started.AddSeconds(1) },
+                    ],
+                },
+            ],
+        };
+    }
+
+    [Theory]
+    [InlineData(Caller.Viewer)]
+    [InlineData(Caller.AnonymousReadOnly)]
+    [InlineData(Caller.Operator)]
+    public async Task Exception_text_is_for_operators_and_read_only_callers_see_its_type(Caller caller)
+    {
+        // Arrange - the text of an exception repeats values that are masked everywhere else, and names hosts and paths.
+        using var server = ServerFor(caller);
+        var runId = Guid.NewGuid();
+        server.FlowRunStore.GetRunDetailAsync(runId).Returns(_ => FailedRun(runId, ExceptionText));
+
+        // Act
+        string[] bodies =
+        [
+            await GetAsync(server, caller, $"/flows/api/runs/{runId}"),
+            await GetAsync(server, caller, $"/flows/api/runs/{runId}/steps"),
+            await GetAsync(server, caller, $"/flows/api/runs/{runId}/events"),
+        ];
+
+        // Assert
+        Assert.All(bodies, body =>
+        {
+            Assert.Contains("System.FormatException", body, StringComparison.Ordinal);
+            foreach (var detail in new[] { ValueInMessage, "db-internal", "PayHandler" })
+                Assert.Equal(caller == Caller.Operator, body.Contains(detail, StringComparison.Ordinal));
+        });
+    }
+
+    [Theory]
+    [InlineData(Caller.Viewer)]
+    [InlineData(Caller.AnonymousReadOnly)]
+    [InlineData(Caller.Operator)]
+    public async Task Reason_written_by_a_handler_stays_readable(Caller caller)
+    {
+        // Arrange
+        const string reason = "Card declined by the bank: insufficient funds.";
+        using var server = ServerFor(caller);
+        var runId = Guid.NewGuid();
+        server.FlowRunStore.GetRunDetailAsync(runId).Returns(_ => FailedRun(runId, reason));
+
+        // Act
+        var body = await GetAsync(server, caller, $"/flows/api/runs/{runId}");
+
+        // Assert
+        Assert.Contains(reason, body, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(Caller.Viewer)]
+    [InlineData(Caller.AnonymousReadOnly)]
+    [InlineData(Caller.Operator)]
+    public async Task Json_inside_a_string_is_masked_like_json(Caller caller)
+    {
+        // Arrange - a step that calls an API often stores the body as one string, alone or inside an object.
+        using var server = ServerFor(caller);
+        var runId = Guid.NewGuid();
+        var inside = System.Text.Json.JsonSerializer.Serialize(new { body = CredentialsJson(), all = new[] { CredentialsJson() } });
+        var alone = System.Text.Json.JsonSerializer.Serialize(CredentialsJson());
+        server.FlowRunStore.GetRunDetailAsync(runId).Returns(_ => new FlowRunRecord
+        {
+            Id = runId,
+            FlowId = Guid.NewGuid(),
+            Status = "Succeeded",
+            StartedAt = DateTimeOffset.UtcNow,
+            Steps = [new FlowStepRecord { RunId = runId, StepKey = "http", StepType = "Http", Status = "Succeeded", InputJson = alone, OutputJson = inside }],
+        });
+
+        // Act
+        var body = await GetAsync(server, caller, $"/flows/api/runs/{runId}");
+
+        // Assert
+        AssertMaskedUnlessOperator(caller, body);
+    }
+
     /// <summary>Authenticates from <c>X-Test-User</c> / <c>X-Test-Roles</c>, standing in for an OIDC cookie.</summary>
     private sealed class RoleHeaderAuthHandler(IOptionsMonitor<AuthenticationSchemeOptions> options, ILoggerFactory logger, UrlEncoder encoder)
         : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)

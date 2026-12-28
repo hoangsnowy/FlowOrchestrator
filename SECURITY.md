@@ -72,7 +72,7 @@ If we do not respond within the window above, please escalate by replying to you
 
 ### In scope
 
-- Anything in `src/` that ships in a published NuGet package (`FlowOrchestrator.Core`, `FlowOrchestrator.Hangfire`, `FlowOrchestrator.InMemory`, `FlowOrchestrator.SqlServer`, `FlowOrchestrator.PostgreSQL`, `FlowOrchestrator.ServiceBus`, `FlowOrchestrator.Dashboard`, `FlowOrchestrator.Testing`).
+- Anything in `src/` that ships in a published NuGet package (`FlowOrchestrator.Core`, `FlowOrchestrator.Hangfire`, `FlowOrchestrator.InMemory`, `FlowOrchestrator.SqlServer`, `FlowOrchestrator.PostgreSQL`, `FlowOrchestrator.ServiceBus`, `FlowOrchestrator.Dashboard`, `FlowOrchestrator.OpenTelemetry`, `FlowOrchestrator.Testing`).
 - The dashboard's HTTP surface (`/flows`, `/flows/api/*`, webhook endpoints) — auth bypass, IDOR, SSRF, injection, header smuggling, etc.
 - Persistence layer SQL — injection, race-condition double-execution, claim-guard bypass, dispatch-ledger corruption.
 - Expression resolver (`@triggerBody()`, `@triggerHeaders()`) — sandbox escape, code execution, information disclosure.
@@ -93,7 +93,7 @@ If we do not respond within the window above, please escalate by replying to you
 These are **deployment** concerns, not library bugs, but they materially affect your production posture:
 
 - Put the dashboard behind your existing auth proxy (OIDC, mTLS, internal-only ingress). The built-in Basic Auth is a defence-in-depth control, not a primary perimeter.
-- Set a strong `webhookHmacKey` on every webhook trigger's manifest `Inputs` and supply it from configuration or a secret store — do not commit it to source. Rotate without downtime by moving the outgoing key to `webhookHmacKeyPrevious` before replacing `webhookHmacKey`; both are accepted during the overlap. The v1.24 names `webhookSecret` / `webhookSecretPrevious` still work as a fallback but are legacy — setting both raises a startup warning and `webhookHmacKey` wins.
+- Protect every webhook trigger, in one of two ways: a strong `webhookHmacKey` **together with** the `webhookSignatureScheme` of the sender, or a `webhookSecret` that the caller sends in the `X-Webhook-Key` header. An HMAC key without a scheme checks nothing. Supply the key from configuration or a secret store — do not commit it to source. Rotate without downtime by moving the outgoing key to `webhookHmacKeyPrevious` before replacing `webhookHmacKey`; both are accepted during the overlap. The v1.24 names `webhookSecret` / `webhookSecretPrevious` still work as a fallback but are legacy — setting both raises a startup warning and `webhookHmacKey` wins.
 - Use the SQL Server / PostgreSQL persistence with **least-privilege** credentials — the engine needs `SELECT/INSERT/UPDATE/DELETE` on the `Flow*` tables plus `WebhookReplayNonces` and `WebhookRejections`, and `CREATE TABLE` / `CREATE INDEX` / `ALTER TABLE` while the migrator runs. The migrator is a hosted service that re-checks the schema on **every** startup, not just the first; if you would rather not grant standing DDL rights, apply the schema out-of-band and revoke them afterwards.
 - Enable TLS on every database connection string and Service Bus namespace.
 - Pin the Hangfire dashboard behind separate auth — `app.UseHangfireDashboard("/hangfire", new DashboardOptions { Authorization = ... })`.

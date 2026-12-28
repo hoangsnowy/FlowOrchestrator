@@ -170,7 +170,8 @@ invalid requests are accepted, you are in `Off`.
 
 Note the asymmetry with the legacy `webhookSecret` / `X-Webhook-Key` check, which runs *outside* the
 pipeline and therefore rejects with `401` whatever the enforcement mode is. `webhookSecret` secures an
-endpoint on its own; `webhookHmacKey` does not. The one exception: when the trigger also sets
+endpoint on its own; `webhookHmacKey` needs a `webhookSignatureScheme` beside it. A trigger with an HMAC key and no scheme,
+or with a `webhookSecret` that has no value, [stops the host from starting](webhook-hardening.md#a-key-that-nothing-checks). The one exception: when the trigger also sets
 `webhookSignatureScheme` and the signature **verified**, `webhookSecret` is acting as the HMAC key and the
 `X-Webhook-Key` check is skipped — publishers such as GitHub never send that header. A signature that did
 not verify (for example under `Audit`) still has to pass the `X-Webhook-Key` check.
