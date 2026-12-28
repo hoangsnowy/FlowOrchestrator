@@ -15,6 +15,7 @@ namespace FlowOrchestrator.Dashboard.Webhooks.Signature;
 internal sealed class WebhookCustomVerifierRegistry
 {
     private readonly HashSet<string> _schemes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _spellings = new(StringComparer.Ordinal);
 
     /// <summary>
     /// Returns <see langword="true"/> when <paramref name="schemeName"/> matches
@@ -26,9 +27,11 @@ internal sealed class WebhookCustomVerifierRegistry
 
     /// <summary>The name as it was registered, which is the key of the verifier in the container: that compares the case.</summary>
     /// <param name="schemeName">Manifest <c>webhookSignatureScheme</c> value, in any case.</param>
-    /// <returns>The registered spelling, or <see langword="null"/>.</returns>
+    /// <returns>The registered spelling, or <see langword="null"/>. Of two names that differ only in case, the one that is spelled the same.</returns>
     public string? NameOf(string? schemeName) =>
-        !string.IsNullOrEmpty(schemeName) && _schemes.TryGetValue(schemeName, out var registered) ? registered : null;
+        string.IsNullOrEmpty(schemeName) ? null
+        : _spellings.Contains(schemeName) ? schemeName
+        : _schemes.TryGetValue(schemeName, out var registered) ? registered : null;
 
     /// <summary>
     /// Registers <paramref name="schemeName"/> as a custom-verifier dispatch
@@ -52,5 +55,6 @@ internal sealed class WebhookCustomVerifierRegistry
                 nameof(schemeName));
         }
         _schemes.Add(schemeName);
+        _spellings.Add(schemeName);
     }
 }

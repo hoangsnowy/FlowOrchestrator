@@ -162,6 +162,9 @@ internal sealed class WebhookSecurityPipeline
             WebhookLog.TriggerMisconfigured(_logger, flowId, triggerKey, problem);
     }
 
+    // Bounded: registered flows, times the two reasons.
+    private readonly ConcurrentDictionary<(Guid FlowId, string Reason), long> _turnedAwayLoggedAt = new();
+
     /// <summary>Counts and logs a delivery that the endpoint turns away before the gates: it has no signature that was looked at, and gets no row in the delivery log.</summary>
     /// <param name="flowId">The flow.</param>
     /// <param name="triggerKey">The trigger.</param>
@@ -169,8 +172,14 @@ internal sealed class WebhookSecurityPipeline
     /// <param name="log">Writes the log event.</param>
     internal void CountTurnedAway(Guid flowId, string triggerKey, string reason, Action<ILogger, Guid, string> log)
     {
-        if (_logger is not null)
+        // Nothing limits these requests. Once a minute is enough to see them, and the metric counts them all.
+        var now = Environment.TickCount64;
+        if (_logger is not null && (!_turnedAwayLoggedAt.TryGetValue((flowId, reason), out var last) || now - last >= 60_000))
+        {
+            _turnedAwayLoggedAt[(flowId, reason)] = now;
             log(_logger, flowId, triggerKey);
+        }
+
         var flowTag = new KeyValuePair<string, object?>("flow", flowId.ToString());
         _telemetry?.WebhookReceivedCounter.Add(1, flowTag, new KeyValuePair<string, object?>("result", "rejected"), new KeyValuePair<string, object?>("scheme", "(none)"));
         _telemetry?.WebhookRejectedCounter.Add(1, flowTag, new KeyValuePair<string, object?>("reason", reason));
@@ -276,12 +285,17 @@ internal sealed class WebhookSecurityPipeline
         var ipRules = WebhookIpRules.Read(triggerInputs);
         if (ipRules.Problem is { } ipProblem)
             ReportMisconfigured(flowId, triggerKey, ipProblem);
-        // In Audit, a delivery that a gate objects to goes on to the signature: the endpoint asks for the shared key of one whose signature was not verified.
+        // On a host that has not checked it at startup. The value of the host applies then.
+        if (DescribeUnreadableLimit(triggerInputs) is { } limitProblem)
+            ReportMisconfigured(flowId, triggerKey, limitProblem);
+
+        // In Audit, a delivery that a gate objects to goes on to the signature if the trigger has a shared key: the endpoint asks for that key when the signature was not verified.
+        var needsSignature = WebhookTriggerInputs.GetText(triggerInputs, "webhookSecret") is not null;
         PipelineResult? objection = null;
         if (ipRules.Refuses(clientIp) is { } reason)
         {
             objection = await PersistRejectIpAsync(flowId, triggerKey, clientIp, reason, bodyBytes, headers, stopwatch, ct).ConfigureAwait(false);
-            if (objection.Value.Decision == Decision.Reject)
+            if (objection.Value.Decision == Decision.Reject || !needsSignature)
                 return objection.Value;
         }
 
@@ -300,7 +314,7 @@ internal sealed class WebhookSecurityPipeline
                 if (!rl.Allowed)
                 {
                     objection = await PersistRejectRateLimitAsync(flowId, triggerKey, key, rl.RetryAfter, clientIp, bodyBytes, headers, stopwatch, ct).ConfigureAwait(false);
-                    if (objection.Value.Decision == Decision.Reject)
+                    if (objection.Value.Decision == Decision.Reject || !needsSignature)
                         return objection.Value;
                 }
             }
@@ -377,7 +391,17 @@ internal sealed class WebhookSecurityPipeline
             {
                 using var scope = _scopeFactory!.CreateScope();
                 var customVerifier = scope.ServiceProvider.GetRequiredKeyedService<IWebhookSignatureVerifier>(_customRegistry!.NameOf(schemeName)!);
-                sigResult = customVerifier.Verify(sigCtx);
+                try
+                {
+                    sigResult = customVerifier.Verify(sigCtx);
+                }
+                catch (Exception ex) when (objection is not null && ex is not OutOfMemoryException)
+                {
+                    // Enforce would not have asked it about this delivery.
+                    if (_logger is not null)
+                        WebhookLog.HostVerifierFailed(_logger, ex, flowId, triggerKey);
+                    return objection.Value;
+                }
             }
             else
             {
@@ -631,7 +655,7 @@ internal sealed class WebhookSecurityPipeline
             try
             {
                 var rec = BuildRecord(flowId, triggerKey, reason: string.Empty, StatusCodes.Status200OK, ip, body: ReadOnlyMemory<byte>.Empty, headers, spec: null, processingMs, isAccepted: true);
-                _ = _rejectionStore.WriteAsync(rec with { BodyBytes = (int)bytes, BodyTruncated = null, Scheme = scheme }, default);
+                _ = WriteAcceptedAsync(_rejectionStore, rec with { BodyBytes = (int)bytes, BodyTruncated = null, Scheme = scheme }, flowId, triggerKey);
             }
             catch (Exception ex) when (_logger is not null)
             {
@@ -756,8 +780,8 @@ internal sealed class WebhookSecurityPipeline
     private static readonly (string Input, Func<object, bool> IsReadable, string Expected)[] LimitInputs =
     [
         ("webhookReplayToleranceSeconds", static value => ToDouble(value) is { } seconds and >= 0 and <= int.MaxValue && double.IsInteger(seconds), $"a whole number of seconds from 0, which turns replay protection off, to {int.MaxValue}"),
-        ("webhookRateLimitPermitsPerSecond", static value => ToDouble(value) is >= 0 and < double.PositiveInfinity, "a number of deliveries per second"),
-        ("webhookRateLimitBurstSize", static value => ToDouble(value) is { } size and >= 1 and <= int.MaxValue && double.IsInteger(size), "a whole number from 1"),
+        ("webhookRateLimitPermitsPerSecond", static value => ToDouble(value) is { } rate && !double.IsNaN(rate), "a number of deliveries per second; 0 or less turns the limit off"),
+        ("webhookRateLimitBurstSize", static value => ToDouble(value) is { } size && !double.IsNaN(size), "a whole number from 1"),
         ("webhookRateLimitPerIp", static value => ToFlag(value) is not null, "true or false"),
     ];
 
@@ -775,22 +799,34 @@ internal sealed class WebhookSecurityPipeline
             foreach (var (triggerKey, trigger) in flow.Manifest.Triggers.Where(t => t.Value.Type == TriggerType.Webhook))
             {
                 var inputs = WebhookTriggerInputs.Read(flow.Id, triggerKey, trigger.Inputs);
-                foreach (var (input, isReadable, expected) in LimitInputs)
-                {
-                    if (inputs.GetValueOrDefault(input) is { } value && !isReadable(value))
-                    {
-                        throw new InvalidOperationException(
-                            $"Flow '{flow.Id}' webhook trigger '{triggerKey}' sets {input} = {Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture)}. It has to be {expected}.");
-                    }
-                }
+                if (DescribeUnreadableLimit(inputs) is { } problem)
+                    throw new InvalidOperationException($"Flow '{flow.Id}' webhook trigger '{triggerKey}' {problem}.");
             }
         }
     }
 
+    private static string? DescribeUnreadableLimit(IReadOnlyDictionary<string, object?> inputs)
+    {
+        foreach (var (input, isReadable, expected) in LimitInputs)
+        {
+            if (IsSet(inputs, input, out var value) && !isReadable(value))
+                return $"sets {input} = {Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture)}, which has to be {expected}";
+        }
+
+        // Without a rate the burst is not used, and "rate 0, burst 0" is how some write "off".
+        return TryGetDouble(inputs, "webhookRateLimitPermitsPerSecond") > 0 && TryGetDouble(inputs, "webhookRateLimitBurstSize") < 1
+            ? "sets webhookRateLimitBurstSize to less than 1, so that no delivery could ever pass"
+            : null;
+    }
+
+    // A blank text is what a missing setting gives, and counts as not set.
+    private static bool IsSet(IReadOnlyDictionary<string, object?> inputs, string input, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out object? value)
+        => inputs.TryGetValue(input, out value) && value is not null && !(value is string text && string.IsNullOrWhiteSpace(text));
+
     private static int? TryGetInt(IReadOnlyDictionary<string, object?> map, string key)
-        // Clamp, never truncate: (int)4294967296L is 0, which silently disabled replay protection.
-        // ValidateTriggerInputs rejects such a value at startup; this guards flows it never saw.
-        => ToDouble(map.GetValueOrDefault(key)) is { } number ? (int)Math.Clamp(number, int.MinValue, int.MaxValue) : null;
+        // Clamp, never truncate: (int)4294967296L is 0, which silently disabled replay protection, as 0.5 and -1 would.
+        // ValidateTriggerInputs rejects such a value at startup; for flows it never saw, one that is no whole number counts as not set.
+        => ToDouble(map.GetValueOrDefault(key)) is { } number and >= 0 && (double.IsInteger(number) || double.IsPositiveInfinity(number)) ? (int)Math.Min(number, int.MaxValue) : null;
 
     private static double? TryGetDouble(IReadOnlyDictionary<string, object?> map, string key) => ToDouble(map.GetValueOrDefault(key));
 
@@ -806,7 +842,7 @@ internal sealed class WebhookSecurityPipeline
     {
         bool flag => flag,
         string text when bool.TryParse(text, out var parsed) => parsed,
-        _ => null,
+        _ => ToDouble(value) switch { 0 => false, 1 => true, _ => null },
     };
 
     private static string BuildAbsoluteUrl(HttpContext http)
@@ -865,16 +901,35 @@ internal sealed class WebhookSecurityPipeline
         return http.Connection.RemoteIpAddress;
     }
 
+    // A trigger that sets a rate has a limit of its own. One that sets only the other two changes these in the limit of the host.
     private WebhookRateLimitOptions ResolveRateLimit(IReadOnlyDictionary<string, object?> inputs)
     {
-        var pps = TryGetDouble(inputs, "webhookRateLimitPermitsPerSecond");
-        if (pps is null) return _options.RateLimit;
+        var rate = TryGetDouble(inputs, "webhookRateLimitPermitsPerSecond") is { } own && !double.IsNaN(own) ? own : (double?)null;
+        var burst = (int?)TryGetDouble(inputs, "webhookRateLimitBurstSize");
+        var perIp = ToFlag(inputs.GetValueOrDefault("webhookRateLimitPerIp"));
+        if (rate is null && burst is null && perIp is null)
+            return _options.RateLimit;
+
         return new WebhookRateLimitOptions
         {
-            PermitsPerSecond = pps.Value,
-            BurstSize = (int?)TryGetDouble(inputs, "webhookRateLimitBurstSize"),
-            PerIp = ToFlag(inputs.GetValueOrDefault("webhookRateLimitPerIp")) == true,
+            PermitsPerSecond = rate ?? _options.RateLimit.PermitsPerSecond,
+            BurstSize = burst ?? (rate is null ? _options.RateLimit.BurstSize : null),
+            PerIp = perIp ?? (rate is null && _options.RateLimit.PerIp),
         };
+    }
+
+    // The caller does not wait for the row, so a failure has to be reported here.
+    private async Task WriteAcceptedAsync(IWebhookRejectionStore store, WebhookRejectionRecord record, Guid flowId, string triggerKey)
+    {
+        try
+        {
+            await store.WriteAsync(record, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (_logger is not null)
+                WebhookLog.RejectionStoreFailed(_logger, ex, flowId, triggerKey);
+        }
     }
 
     /// <summary>Compact stopwatch-equivalent without allocation.</summary>

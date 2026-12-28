@@ -97,7 +97,7 @@ public sealed class TeamsWebhookFlow() : ProviderWebhookFlowBase(new Guid("d1f8a
 });
 
 /// <summary>
-/// Standard Webhooks / Svix delivery: <c>webhook-id</c>, <c>webhook-timestamp</c>,
+/// Standard Webhooks delivery: <c>webhook-id</c>, <c>webhook-timestamp</c>,
 /// <c>webhook-signature: v1,&lt;base64&gt;</c> over <c>{id}.{ts}.{body}</c> with the base64-decoded part after <c>whsec_</c>.
 /// </summary>
 /// <remarks>

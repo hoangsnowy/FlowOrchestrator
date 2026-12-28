@@ -1,4 +1,5 @@
 using FlowOrchestrator.Dashboard.Webhooks.RateLimit;
+using Microsoft.Extensions.Time.Testing;
 
 namespace FlowOrchestrator.Dashboard.UnitTests.RateLimit;
 
@@ -132,7 +133,7 @@ public sealed class TokenBucketWebhookRateLimiterTests
     public void Rate_below_one_per_second_gives_its_next_permit_after_the_whole_time(double permitsPerSecond, int seconds)
     {
         // Arrange - it used to be rounded up to one per second.
-        using var limiter = new TokenBucketWebhookRateLimiter();
+        using var limiter = new TokenBucketWebhookRateLimiter(new FakeTimeProvider());
         var options = new WebhookRateLimitOptions { PermitsPerSecond = permitsPerSecond, BurstSize = 1 };
 
         // Act
@@ -161,5 +162,96 @@ public sealed class TokenBucketWebhookRateLimiterTests
 
         // Assert
         Assert.True(first.Allowed);
+    }
+
+    [Theory]
+    [InlineData(0.1, null, 5)]
+    [InlineData(0.5, 1, 21)]
+    [InlineData(1.0, null, 41)]
+    [InlineData(1.1, 1, 45)]
+    [InlineData(1.5, null, 62)]
+    [InlineData(1.5, 1, 61)]
+    [InlineData(2.5, 2, 102)]
+    [InlineData(10.0, 1, 401)]
+    [InlineData(50.0, 10, 2010)]
+    public void Sustained_rate_is_the_one_that_was_set(double permitsPerSecond, int? burst, int allowedIn40Seconds)
+    {
+        // Arrange - a caller that asks every 10 ms. A burst below the rate used to cap the rate: 10 per second with a burst of 1 let one pass.
+        var clock = new FakeTimeProvider();
+        using var limiter = new TokenBucketWebhookRateLimiter(clock);
+        var options = new WebhookRateLimitOptions { PermitsPerSecond = permitsPerSecond, BurstSize = burst };
+
+        // Act
+        var allowed = 0;
+        for (var i = 0; i <= 4000; i++)
+        {
+            allowed += limiter.TryAcquire("k", options).Allowed ? 1 : 0;
+            clock.Advance(TimeSpan.FromMilliseconds(10));
+        }
+
+        // Assert - the first burst, and 40 s at the rate. A caller that comes every 10 ms can be that late for a permit.
+        Assert.InRange(allowed, allowedIn40Seconds - 2, allowedIn40Seconds + 1);
+    }
+
+    [Fact]
+    public void Changed_rate_with_the_same_burst_is_followed()
+    {
+        // Arrange
+        var clock = new FakeTimeProvider();
+        using var limiter = new TokenBucketWebhookRateLimiter(clock);
+        limiter.TryAcquire("k", new WebhookRateLimitOptions { PermitsPerSecond = 0.5, BurstSize = 1 });
+        var slower = new WebhookRateLimitOptions { PermitsPerSecond = 0.1, BurstSize = 1 };
+
+        // Act - a changed limit begins with a full bucket.
+        var first = limiter.TryAcquire("k", slower);
+        clock.Advance(TimeSpan.FromSeconds(9));
+        var tooEarly = limiter.TryAcquire("k", slower);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        var inTime = limiter.TryAcquire("k", slower);
+
+        // Assert
+        Assert.Equal((true, false, true), (first.Allowed, tooEarly.Allowed, inTime.Allowed));
+    }
+
+    [Fact]
+    public void Buckets_of_callers_that_are_gone_are_removed_and_the_others_keep_their_count()
+    {
+        // Arrange - one bucket per address, and somebody with ever new addresses.
+        var clock = new FakeTimeProvider();
+        using var limiter = new TokenBucketWebhookRateLimiter(clock);
+        var fast = new WebhookRateLimitOptions { PermitsPerSecond = 1, BurstSize = 1 };
+        var slow = new WebhookRateLimitOptions { PermitsPerSecond = 0.01, BurstSize = 1 };
+        limiter.TryAcquire("slow", slow);
+        for (var i = 0; i < 1000; i++)
+            limiter.TryAcquire($"address-{i}", fast);
+
+        // Act
+        clock.Advance(TokenBucketWebhookRateLimiter.SweepInterval);
+        var stillLimited = limiter.TryAcquire("slow", slow);
+
+        // Assert
+        Assert.False(stillLimited.Allowed);
+        Assert.Equal(1, limiter.Count);
+    }
+
+    [Fact]
+    public async Task Parallel_callers_get_no_more_than_the_burst_while_buckets_are_swept()
+    {
+        // Arrange - the clock jumps between the rounds, so that each round sweeps the buckets of the one before.
+        var clock = new FakeTimeProvider();
+        using var limiter = new TokenBucketWebhookRateLimiter(clock);
+        var options = new WebhookRateLimitOptions { PermitsPerSecond = 1, BurstSize = 5 };
+
+        // Act
+        var perRound = new List<int>();
+        for (var round = 0; round < 200; round++)
+        {
+            clock.Advance(TokenBucketWebhookRateLimiter.SweepInterval);
+            var results = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() => Enumerable.Range(0, 5).Count(_ => limiter.TryAcquire("k", options).Allowed))));
+            perRound.Add(results.Sum());
+        }
+
+        // Assert
+        Assert.All(perRound, allowed => Assert.Equal(5, allowed));
     }
 }

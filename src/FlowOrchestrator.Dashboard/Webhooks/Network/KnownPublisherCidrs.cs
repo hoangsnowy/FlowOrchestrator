@@ -14,9 +14,12 @@ namespace FlowOrchestrator.Dashboard.Webhooks.Network;
 /// </remarks>
 public static class KnownPublisherCidrs
 {
-    /// <summary>GitHub published webhook source ranges (api.github.com/meta — <c>"hooks"</c>).</summary>
+    /// <summary>Webhook addresses of GitHub: <c>hooks</c> in <c>https://api.github.com/meta</c>, read on 2026-12-29.</summary>
     public static readonly IReadOnlyList<string> GitHub = new[]
     {
+        "9.234.106.48/28",
+        "9.234.98.160/28",
+        "9.234.98.176/28",
         "192.30.252.0/22",
         "185.199.108.0/22",
         "140.82.112.0/20",
@@ -25,15 +28,18 @@ public static class KnownPublisherCidrs
         "2606:50c0::/32",
     };
 
-    /// <summary>Stripe published webhook source range. Source: Stripe webhook docs.</summary>
+    /// <summary>Webhook addresses of Stripe: <c>https://stripe.com/files/ips/ips_webhooks.json</c>, read on 2026-12-29.</summary>
     public static readonly IReadOnlyList<string> Stripe = new[]
     {
         "3.18.12.63/32",
+        "3.69.109.8/32",
+        "3.120.168.93/32",
         "3.130.192.231/32",
         "13.235.14.237/32",
         "13.235.122.149/32",
         "18.211.135.69/32",
         "35.154.171.200/32",
+        "35.157.207.129/32",
         "52.15.183.38/32",
         "54.88.130.119/32",
         "54.88.130.237/32",
@@ -42,14 +48,19 @@ public static class KnownPublisherCidrs
         "54.187.216.72/32",
     };
 
-    /// <summary>Shopify webhook source range. Source: Shopify partner help center.</summary>
+    /// <summary>Webhook addresses of Shopify: <c>https://egress-ips.shopify.com</c>, read on 2026-12-29.</summary>
     public static readonly IReadOnlyList<string> Shopify = new[]
     {
-        "23.227.38.0/24",
-        "104.16.0.0/12",
+        "34.67.66.64/27",
+        "34.66.226.96/27",
+        "34.75.178.64/26",
+        "35.227.11.224/27",
+        "23.227.58.0/23",
+        "23.227.62.0/23",
     };
 
-    /// <summary>Twilio webhook source range. Source: Twilio "Network Connectivity" docs.</summary>
+    /// <summary>Addresses that were seen for Twilio. Kept for flows that name the preset; do not rely on it.</summary>
+    /// <remarks>Twilio has no fixed addresses for webhooks. Genuine deliveries can come from elsewhere, and some ranges belong to a cloud provider, so others can call from them as well. Verify the signature instead.</remarks>
     public static readonly IReadOnlyList<string> Twilio = new[]
     {
         "54.172.60.0/23",
@@ -60,7 +71,8 @@ public static class KnownPublisherCidrs
         "35.156.191.128/25",
     };
 
-    /// <summary>Square webhook source IPs. Source: Square developer docs.</summary>
+    /// <summary>Addresses that were seen for Square. Kept for flows that name the preset; do not rely on it.</summary>
+    /// <remarks>Square publishes no list. Genuine deliveries can come from elsewhere, and some ranges belong to a cloud provider, so others can call from them as well. Verify the signature instead.</remarks>
     public static readonly IReadOnlyList<string> Square = new[]
     {
         "23.21.0.0/16",
@@ -68,28 +80,111 @@ public static class KnownPublisherCidrs
         "107.20.0.0/16",
     };
 
-    /// <summary>Atlassian Cloud webhook source range. Source: ip-ranges.atlassian.com.</summary>
+    /// <summary>Addresses that Jira and Confluence Cloud call from: <c>https://ip-ranges.atlassian.com</c>, read on 2026-12-29. For Bitbucket see <see cref="Bitbucket"/>.</summary>
     public static readonly IReadOnlyList<string> Atlassian = new[]
     {
-        "13.52.5.0/25",
+        "13.52.5.96/28",
+        "13.200.41.128/25",
         "13.236.8.224/28",
+        "16.63.53.128/25",
+        "18.136.214.96/28",
         "18.184.99.224/28",
         "18.234.32.224/28",
-        "52.215.192.128/25",
+        "18.246.31.224/28",
+        "18.246.188.0/25",
+        "43.202.69.0/25",
+        "44.220.40.128/25",
+        "52.215.192.224/28",
         "104.192.136.0/21",
+        "131.162.88.0/21",
+        "185.166.140.0/22",
+        "2401:1d80:3000::/36",
+        "2406:da18:809:e04::/63",
+        "2406:da18:809:e06::/64",
+        "2406:da1c:1e0:a204::/63",
+        "2406:da1c:1e0:a206::/64",
+        "2600:1f14:824:304::/63",
+        "2600:1f14:824:306::/64",
+        "2600:1f18:2146:e304::/63",
+        "2600:1f18:2146:e306::/64",
+        "2600:1f1c:cc5:2304::/63",
+        "2a05:d014:f99:dd04::/63",
+        "2a05:d014:f99:dd06::/64",
+        "2a05:d018:34d:5804::/63",
+        "2a05:d018:34d:5806::/64",
     };
 
-    /// <summary>Bitbucket Cloud webhook source range. Same data as <see cref="Atlassian"/>.</summary>
-    public static readonly IReadOnlyList<string> Bitbucket = Atlassian;
+    /// <summary>Addresses that Bitbucket Cloud calls from: <c>https://ip-ranges.atlassian.com</c>, read on 2026-12-29.</summary>
+    public static readonly IReadOnlyList<string> Bitbucket = new[]
+    {
+        "3.208.100.243/32",
+        "3.216.235.48/32",
+        "3.221.151.112/32",
+        "13.52.5.96/28",
+        "13.200.41.128/25",
+        "13.236.8.224/28",
+        "18.136.214.96/28",
+        "18.184.99.224/28",
+        "18.185.129.8/32",
+        "18.234.32.224/28",
+        "18.246.31.224/28",
+        "34.196.8.197/32",
+        "34.199.54.113/32",
+        "34.216.18.129/32",
+        "34.218.156.209/32",
+        "34.218.168.212/32",
+        "34.231.96.243/32",
+        "34.232.25.90/32",
+        "34.232.119.183/32",
+        "34.233.65.54/32",
+        "34.236.25.177/32",
+        "35.155.178.254/32",
+        "35.160.177.10/32",
+        "35.171.175.212/32",
+        "44.194.7.14/32",
+        "44.199.3.254/32",
+        "44.199.45.64/32",
+        "44.199.127.226/32",
+        "44.216.119.79/32",
+        "52.29.151.190/32",
+        "52.41.219.63/32",
+        "52.54.90.98/32",
+        "52.59.89.40/32",
+        "52.72.137.240/32",
+        "52.202.195.162/32",
+        "52.203.14.55/32",
+        "52.204.96.37/32",
+        "52.205.184.192/32",
+        "52.215.192.224/28",
+        "104.192.136.0/21",
+        "174.129.205.191/32",
+        "185.166.140.0/22",
+        "2401:1d80:3000::/36",
+        "2406:da18:809:e04::/63",
+        "2406:da18:809:e06::/64",
+        "2406:da1c:1e0:a204::/63",
+        "2406:da1c:1e0:a206::/64",
+        "2600:1f14:824:304::/63",
+        "2600:1f14:824:306::/64",
+        "2600:1f18:2146:e304::/63",
+        "2600:1f18:2146:e306::/64",
+        "2600:1f1c:cc5:2304::/63",
+        "2a05:d014:f99:dd04::/63",
+        "2a05:d014:f99:dd06::/64",
+        "2a05:d018:34d:5804::/63",
+        "2a05:d018:34d:5806::/64",
+    };
 
-    /// <summary>Slack webhook source range. Source: Slack API "Slack ranges" article.</summary>
+    /// <summary>Addresses that were seen for Slack. Kept for flows that name the preset; do not rely on it.</summary>
+    /// <remarks>Slack publishes no list. Genuine deliveries can come from elsewhere, and some ranges belong to a cloud provider, so others can call from them as well. Verify the signature instead.</remarks>
     public static readonly IReadOnlyList<string> Slack = new[]
     {
         "54.241.0.0/22",
         "34.192.0.0/12",
     };
 
-    /// <summary>Mailgun webhook source range. Source: Mailgun control panel docs.</summary>
+    /// <summary>Addresses that were seen for Mailgun. Kept for flows that name the preset; do not rely on it.</summary>
+    /// <remarks>Not compared with a published list. Genuine deliveries can come from elsewhere, and some ranges belong to a cloud provider, so others can call from them as well. Verify the signature instead.</remarks>
     public static readonly IReadOnlyList<string> Mailgun = new[]
     {
         "3.19.228.0/22",
@@ -98,7 +193,8 @@ public static class KnownPublisherCidrs
         "34.198.122.37/32",
     };
 
-    /// <summary>Zoom webhook source range. Source: Zoom marketplace publisher docs.</summary>
+    /// <summary>Addresses that were seen for Zoom. Kept for flows that name the preset; do not rely on it.</summary>
+    /// <remarks>Not compared with a published list. Genuine deliveries can come from elsewhere, and some ranges belong to a cloud provider, so others can call from them as well. Verify the signature instead.</remarks>
     public static readonly IReadOnlyList<string> Zoom = new[]
     {
         "3.7.35.0/25",

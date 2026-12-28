@@ -109,7 +109,8 @@ found in access tokens (useful with `AddJwtBearer` for API clients).
 | `Authorization.AdditionalAuthenticationSchemes` | `[]` | Extra schemes tried after `AuthenticationScheme`, e.g. `["Bearer"]` from `AddJwtBearer` for machine clients. Same roles and policies apply. |
 | `Authorization.UnregisteredFlowSignals` | `Deny` | Signals for runs of flows this host does not register: `Deny` refuses them for everyone; `OperatorRule` lets operators deliver them (restrictions not enforced). |
 
-A misnamed scheme fails at startup (`MapFlowDashboard` throws), not on the first request.
+A misnamed scheme fails at startup (`MapFlowDashboard` throws), not on the first request. So does a host that maps the dashboard without
+`AddFlowDashboard`: Basic Auth and the gates of the webhooks are registered there.
 
 ### API clients (bearer tokens)
 
@@ -203,8 +204,8 @@ side. The demo realm is for local use only.
 ## Hardening notes
 
 - **Cross-site requests.** Every state-changing call (`POST` / `PUT`) is rejected with `403` when the
-  browser marks it cross-site (`Sec-Fetch-Site` other than `same-origin`) or sends an `Origin` for another
-  host. Keep the auth cookie `HttpOnly` and `SameSite=Lax` (or `Strict`); never `SameSite=None`.
+  browser marks it cross-site (`Sec-Fetch-Site` other than `same-origin` or `none`) or, without that header, sends an `Origin` for
+  another host. Keep the auth cookie `HttpOnly` and `SameSite=Lax` (or `Strict`); never `SameSite=None`.
 - **Secrets.** Viewers get flow manifests, run trigger bodies and headers, step / attempt inputs and
   outputs and the webhook delivery log with every value under a secret-looking name masked (`*secret*`,
   `*password*`, `*pwd*`, `*token*`, `*apikey*`, `*privatekey*`, `*subscriptionkey*`, `*functionskey*`,
