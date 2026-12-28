@@ -410,4 +410,60 @@ public sealed class FlowGraphPlannerValidationTests
         Assert.False(result.IsValid);
         Assert.Contains(result.Errors, e => e.Contains($"'{loopKey}.{childKey}'") && e.Contains("261 characters"));
     }
+
+    private static StepMetadata OnlyWhen(string when) => new() { Type = "Work", RunAfter = new RunAfterCollection { [""] = new RunAfterCondition { When = when } } };
+
+    private static IReadOnlyList<string> ErrorsOf(StepCollection steps)
+    {
+        var flow = Substitute.For<IFlowDefinition>();
+        flow.Manifest.Returns(new FlowManifest { Steps = steps });
+        return new FlowGraphPlanner().Validate(flow).Errors;
+    }
+
+    [Fact]
+    public void Validate_ConditionOnTheTrigger_IsAnEntryStep()
+    {
+        // Arrange - pattern 2 of conditional-execution.md, alone and beside a predecessor.
+        var steps = new StepCollection
+        {
+            ["a"] = OnlyWhen("@triggerBody()?.priority == 'high'"),
+            ["b"] = new StepMetadata { Type = "Work", RunAfter = new RunAfterCollection { ["a"] = [StepStatus.Succeeded], [""] = new RunAfterCondition { When = "@triggerBody()?.region == 'EU'" } } }
+        };
+
+        // Act
+        var errors = ErrorsOf(steps);
+
+        // Assert
+        Assert.Empty(errors);
+    }
+
+    [Fact]
+    public void Validate_ConditionOnTheTriggerInsideALoop_IsRefused()
+    {
+        // Arrange - the entry steps of an iteration are started without looking at their clauses.
+        var steps = new StepCollection { ["each"] = new LoopStepMetadata { Type = "ForEach", ForEach = new[] { 1 }, Steps = new StepCollection { ["a"] = OnlyWhen("1 == 1") } } };
+
+        // Act
+        var errors = ErrorsOf(steps);
+
+        // Assert
+        Assert.Contains(errors, e => e.Contains("each.a", StringComparison.Ordinal) && e.Contains("inside a loop", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Validate_EntryStepOnlyInsideALoop_IsNoEntryStepOfTheFlow()
+    {
+        // Arrange - every trigger of such a flow failed with "No entry step found for flow."
+        var steps = new StepCollection
+        {
+            ["each"] = new LoopStepMetadata { Type = "ForEach", ForEach = new[] { 1 }, RunAfter = new RunAfterCollection { ["b"] = [StepStatus.Succeeded] }, Steps = new StepCollection { ["a"] = new StepMetadata { Type = "Work" } } },
+            ["b"] = new StepMetadata { Type = "Work", RunAfter = new RunAfterCollection { ["each"] = [StepStatus.Succeeded] } }
+        };
+
+        // Act
+        var errors = ErrorsOf(steps);
+
+        // Assert
+        Assert.Contains(errors, e => e.Contains("no entry step", StringComparison.Ordinal));
+    }
 }

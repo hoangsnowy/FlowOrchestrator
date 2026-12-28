@@ -20,7 +20,7 @@ internal sealed partial class FlowGraphPlanner
             return new FlowGraphValidationResult { Errors = errors };
         }
 
-        if (!flat.Any(kvp => kvp.Value.RunAfter.Count == 0))
+        if (!flow.Manifest.Steps.Values.Any(IsEntryStep))
         {
             errors.Add("Flow has no entry step (step with empty runAfter).");
         }
@@ -50,6 +50,17 @@ internal sealed partial class FlowGraphPlanner
 
             foreach (var dependency in metadata.RunAfter.Keys)
             {
+                if (dependency.Length == 0)
+                {
+                    // A condition on the trigger. The entry steps of an iteration are started without looking at their clauses.
+                    if (stepKey.Contains('.', StringComparison.Ordinal))
+                    {
+                        errors.Add($"Step '{stepKey}' has a condition on the trigger (runAfter with an empty key), which is not evaluated inside a loop. Put it on the loop, or on a step that runs after another one.");
+                    }
+
+                    continue;
+                }
+
                 var templateDependency = ResolveTemplateDependencyKey(stepKey, dependency);
                 if (!flat.ContainsKey(templateDependency))
                 {

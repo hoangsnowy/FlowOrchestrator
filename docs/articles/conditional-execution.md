@@ -47,6 +47,9 @@ RunAfter = new RunAfterCollection
 }
 ```
 
+A condition without statuses, `["validate"] = []` or one with only a `When` clause, is met when the predecessor has ended in any way:
+`Succeeded`, `Failed` or `Skipped`. The step waits until then.
+
 ### 2 — When-only
 
 Step runs only if the trigger payload includes a `priority` field equal to `'high'`:

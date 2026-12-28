@@ -16,6 +16,10 @@ public interface IFlowOrchestrator
     /// <param name="context">
     /// Trigger context populated by the caller. <see cref="IExecutionContext.JobId"/> should be set
     /// to the runtime job or message ID before calling, if available.
+    /// Leave <see cref="IExecutionContext.RunId"/> empty unless the same trigger can be delivered again: the engine fills it in,
+    /// and closes the run when the trigger fails before its first step. A run with an id of yours is left open then, so that the
+    /// next delivery with that id goes on with it; with an idempotency key it is closed as well, and that id is refused from then on.
+    /// When the call throws, call again with the same context.
     /// </param>
     /// <param name="ct">Cancellation token.</param>
     /// <returns>An anonymous object with <c>runId</c> (Guid) and <c>duplicate</c> (bool).</returns>

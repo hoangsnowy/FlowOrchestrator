@@ -1,4 +1,6 @@
+using System.Text.Json;
 using FlowOrchestrator.Core.Abstractions;
+using FlowOrchestrator.Core.Execution;
 using FlowOrchestrator.Core.Storage;
 using static FlowOrchestrator.Core.Tests.Execution.ManifestDeployHarness;
 
@@ -362,5 +364,333 @@ public sealed class TriggerWhileTheStoreFailsTests
         Assert.Contains(runId.ToString(), failure.Message, StringComparison.Ordinal);
         Assert.Equal(("Running", "Other"), ((await sim.Store.GetRunAsync(runId))!.Status, (await sim.Store.GetRunAsync(runId))!.FlowName));
         Assert.Empty(sim.Executions);
+    }
+
+    private static TriggerContext Context(IFlowDefinition flow, Guid runId = default, string? key = null)
+        => new() { RunId = runId, Flow = flow, Trigger = new Trigger("manual", "Manual", new { order = 1 }, key is null ? null : new Dictionary<string, string> { ["Idempotency-Key"] = key }) };
+
+    [Theory]
+    [InlineData(nameof(IFlowRunControlStore.ConfigureRunAsync))]
+    [InlineData(nameof(IOutputsRepository.SaveTriggerDataAsync))]
+    [InlineData(nameof(IOutputsRepository.SaveTriggerHeadersAsync))]
+    [InlineData("Enqueue")]
+    public async Task ARunThatFailsBeforeItsFirstStep_IsClosed_AlsoWithoutAnIdempotencyKey(string failing)
+    {
+        // Arrange - the caller hears that the trigger failed, and sends the request again or not. It must not start later by itself.
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false) { OutputsAreRemote = true };
+        var flow = Flow(FlowId, "1", new StepCollection { ["a"] = Work() });
+        await sim.StartReplicaAsync(0, flow, recover: false);
+        sim.ShouldFail = (call, after) => call == failing && !after;
+
+        // Act
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, Context(flow)));
+        sim.ShouldFail = null;
+        var statuses = (await sim.Store.GetRunsAsync()).Select(r => r.Status).ToList();
+        await sim.StartReplicaAsync(1, flow, recover: true);
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.Equal(["Failed"], statuses);
+        Assert.Empty(sim.Executions);
+    }
+
+    [Fact]
+    public async Task AContextWhoseTriggerFailed_CanBeSentAgain()
+    {
+        // Arrange - a caller that repeats the call, such as a retry policy, uses the same context.
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false);
+        var flow = Flow(FlowId, "1", new StepCollection { ["a"] = Work() });
+        await sim.StartReplicaAsync(0, flow, recover: false);
+        var context = Context(flow);
+        sim.ShouldFail = static (call, after) => call == nameof(IFlowRunControlStore.ConfigureRunAsync) && !after;
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, context));
+        sim.ShouldFail = null;
+        var first = Assert.Single(await sim.Store.GetRunsAsync());
+
+        // Act
+        var again = await sim.TriggerDirectlyAsync(0, context);
+        sim.Drain(workers: 1);
+
+        // Assert - a run of its own: a database refuses the id of the first.
+        Assert.NotEqual(first.Id, again.RunId);
+        Assert.Equal(("Succeeded", context.RunId), (sim.RunStatus(again.RunId!.Value), again.RunId.Value));
+        Assert.Equal("Failed", sim.RunStatus(first.Id));
+        Assert.Single(sim.Executions);
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData(Key, false)]
+    [InlineData(null, true)]
+    [InlineData(Key, true)]
+    public async Task AContextWhoseRunCouldNotBeClosed_GoesOnWithThatRun(string? key, bool isAnswerOfTheFirstWriteLost)
+    {
+        // Arrange - the store is away until after the last try. The run is still open then: a second one beside it would do the work twice.
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false);
+        var flow = Flow(FlowId, "1", new StepCollection { ["a"] = Work() });
+        await sim.StartReplicaAsync(0, flow, recover: false);
+        var context = Context(flow, key: key);
+        var isAway = false;
+        sim.ShouldFail = (call, after) =>
+        {
+            isAway |= isAnswerOfTheFirstWriteLost ? call == nameof(IFlowRunStore.StartRunAsync) && after : call == nameof(IFlowRunControlStore.ConfigureRunAsync);
+            return isAway;
+        };
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, context));
+        var open = Assert.Single(await sim.Store.GetRunsAsync());
+        sim.ShouldFail = static (call, after) => call == nameof(IFlowRunStore.StartRunAsync) && !after;   // a database refuses the id the second time
+
+        // Act
+        var again = await sim.TriggerDirectlyAsync(0, context);
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.Equal((open.Id, false), (again.RunId, again.Duplicate));
+        Assert.Equal("Succeeded", sim.RunStatus(open.Id));
+        Assert.Single(await sim.Store.GetRunsAsync());
+        Assert.Single(sim.Executions);
+    }
+
+    [Fact]
+    public async Task ARunThatWasRecordedAlthoughEveryAnswerWasLost_IsClosed_WhenTheStoreIsBackInTime()
+    {
+        // Arrange - the write went through, and the connection was cut. A failover takes a moment.
+        var sim = await StartAsync();
+        var calls = 0;
+        sim.ShouldFail = (call, after) => call == nameof(IFlowRunStore.StartRunAsync) ? after || calls > 0 : call == nameof(IFlowRunStore.GetRunAsync) && !after && calls++ < 4;
+
+        // Act
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, Guid.Empty));
+
+        // Assert
+        Assert.Equal("Failed", Assert.Single(await sim.Store.GetRunsAsync()).Status);
+        Assert.NotEmpty(sim.Waited);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(Key)]
+    public async Task ARunThatIsClosed_IsCancelledToo_AlsoWhenItHadNoControlRecord(string? key)
+    {
+        // Arrange - without that record a cancel has nothing to write to. Another host that started meanwhile can have sent the first step already.
+        var sim = await StartAsync();
+        var isFirst = true;
+        sim.ShouldFail = (call, after) =>
+        {
+            var fails = call == nameof(IFlowRunControlStore.ConfigureRunAsync) && !after && isFirst;
+            isFirst &= !fails;
+            return fails;
+        };
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, Guid.Empty, key));
+        var closed = Assert.Single(await sim.Store.GetRunsAsync());
+
+        // Act - the step arrives
+        await sim.Dispatcher.EnqueueStepAsync(Context(sim.Flow(0), closed.Id), sim.Flow(0), new StepInstance("a", "Work") { RunId = closed.Id });
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.True((await sim.Store.GetRunControlAsync(closed.Id))?.CancelRequested);
+        Assert.Empty(sim.Executions);
+        Assert.Equal("Failed", sim.RunStatus(closed.Id));
+    }
+
+    [Fact]
+    public async Task ARunWhoseFirstEntryStepIsSkipped_AndWhoseSecondCannotBeSent_IsClosed()
+    {
+        // Arrange - a skipped step is no work. The webhook endpoint releases the replay key of a delivery as long as EntryStepsStarted is false.
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false);
+        var never = Work();
+        never.RunAfter = new RunAfterCollection { [""] = new RunAfterCondition { When = "1 == 2" } };
+        var flow = Flow(FlowId, "1", new StepCollection { ["a"] = never, ["b"] = Work() });
+        await sim.StartReplicaAsync(0, flow, recover: false);
+        sim.ShouldFail = static (call, after) => call == "Enqueue" && !after;
+        var context = Context(flow);
+
+        // Act
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, context));
+
+        // Assert
+        Assert.Equal("Failed", Assert.Single(await sim.Store.GetRunsAsync()).Status);
+        Assert.Equal((false, Guid.Empty), (context.EntryStepsStarted, context.RunId));
+    }
+
+    [Fact]
+    public async Task ATriggerOfADisabledFlow_LeavesNoIdBehind()
+    {
+        // Arrange - with an id, the next call with this context would count as one with an id of the caller.
+        var sim = await StartAsync();
+        await sim.FlowStore.SetEnabledAsync(FlowId, false);
+        var context = Context(sim.Flow(0));
+
+        // Act
+        var result = await sim.TriggerDirectlyAsync(0, context);
+
+        // Assert
+        Assert.Equal((true, (Guid?)null, Guid.Empty), (result.Disabled, result.RunId, context.RunId));
+    }
+
+    [Fact]
+    public async Task ThePayloadOnTheRecordOfARun_IsTheOneThatItsStepsRead()
+    {
+        // Arrange - recovery and a re-run take the payload from the record. A typed payload has names of its own.
+        var sim = await StartAsync();
+        var context = Context(sim.Flow(0));
+        context.Trigger = new Trigger("manual", "Manual", new { OrderId = 7, Lines = new[] { new { Sku = "A" } } });
+
+        // Act
+        var runId = (await sim.TriggerDirectlyAsync(0, context)).RunId!.Value;
+
+        // Assert
+        var read = Assert.IsType<JsonElement>(await sim.Outputs.GetTriggerDataAsync(runId));
+        Assert.Equal(read.GetRawText(), (await sim.Store.GetRunAsync(runId))!.TriggerDataJson);
+    }
+
+    [Fact]
+    public async Task ARunWithAnIdOfTheCaller_IsLeftOpen_AndGoesOnWhenTheTriggerIsDeliveredAgain()
+    {
+        // Arrange - a job keeps the id it was made with, and its runtime delivers it again. A closed run would refuse that.
+        var sim = await StartAsync();
+        var runId = Guid.NewGuid();
+        sim.ShouldFail = static (call, after) => call == nameof(IFlowRunControlStore.ConfigureRunAsync) && !after;
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, runId));
+        sim.ShouldFail = static (call, after) => call == nameof(IFlowRunStore.StartRunAsync) && !after;   // a database refuses the id the second time
+
+        // Act
+        var again = await sim.TriggerDirectlyAsync(0, runId);
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.Equal((runId, "Succeeded"), (again.RunId, sim.RunStatus(runId)));
+        Assert.Single(sim.Executions);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(Key)]
+    public async Task ARunThatFailsBeforeItsFirstStep_IsClosed_AlsoWhenTheStoreIsAwayForAMoment(string? key)
+    {
+        // Arrange - the outage that failed the trigger is still there when its run is to be closed.
+        var sim = await StartAsync();
+        var refused = 0;
+        sim.ShouldFail = (call, after) => !after && (call == nameof(IFlowRunControlStore.ConfigureRunAsync)
+            || (call is nameof(IFlowRunControlStore.RequestCancelAsync) or nameof(IFlowRunStore.CompleteRunIfActiveAsync) && refused++ < 3));
+
+        // Act
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, Guid.Empty, key));
+
+        // Assert
+        Assert.Equal("Failed", Assert.Single(await sim.Store.GetRunsAsync()).Status);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(Key)]
+    public async Task ARunThatCannotBeCancelled_IsClosedAllTheSame(string? key)
+    {
+        // Arrange - cancelling writes to another table than closing does, and it is that table which fails the trigger too.
+        var sim = await StartAsync();
+        sim.ShouldFail = static (call, after) => !after && call is nameof(IFlowRunControlStore.ConfigureRunAsync) or nameof(IFlowRunControlStore.RequestCancelAsync);
+
+        // Act
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, Guid.Empty, key));
+        var closed = Assert.Single(await sim.Store.GetRunsAsync());
+        sim.ShouldFail = null;
+        var again = await sim.TriggerDirectlyAsync(0, Guid.Empty, key);
+        sim.Drain(workers: 1);
+
+        // Assert - and the same request gets a run of its own.
+        Assert.Equal("Failed", closed.Status);
+        Assert.NotEqual(closed.Id, again.RunId);
+        Assert.Equal("Succeeded", sim.RunStatus(again.RunId!.Value));
+        Assert.Single(sim.Executions);
+    }
+
+    [Fact]
+    public async Task ARunIsClosed_AlsoWhenTheFailureDoesNotLookPassing()
+    {
+        // Arrange - a table that is being replaced is reported as missing, and is there again a moment later.
+        var sim = await StartAsync();
+        var refused = 0;
+        sim.FailureOf = static call => new InvalidOperationException($"{call}: the table does not exist.");
+        sim.ShouldFail = (call, after) => !after && (call == nameof(IFlowRunControlStore.ConfigureRunAsync)
+            || (call is nameof(IFlowRunControlStore.RequestCancelAsync) or nameof(IFlowRunStore.CompleteRunIfActiveAsync) && refused++ < 3));
+
+        // Act
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sim.TriggerDirectlyAsync(0, Guid.Empty));
+
+        // Assert
+        Assert.Equal("Failed", Assert.Single(await sim.Store.GetRunsAsync()).Status);
+    }
+
+    [Theory]
+    [InlineData("""{"order":7}""", 7)]
+    [InlineData(null, null)]
+    public async Task ARunWhoseTriggerDiedBeforeThePayloadWasSaved_StartsWithThePayloadOfItsRecord(string? recorded, int? order)
+    {
+        // Arrange - the process ended between the two writes. Startup recovery starts the run, and each step reads the payload from the store.
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false);
+        var seen = new List<object?>();
+        sim.OnExecute = step => seen.Add(step.TriggerData);
+        var runId = Guid.NewGuid();
+        await sim.Store.StartRunAsync(FlowId, "Flow", runId, "manual", recorded, null);
+
+        // Act
+        await sim.StartReplicaAsync(0, Flow(FlowId, "1", new StepCollection { ["a"] = Work(), ["b"] = Work("a") }), recover: true);
+        sim.Drain(workers: 1);
+
+        // Assert
+        int?[] orders = [.. seen.Select(data => data is JsonElement json ? json.GetProperty("order").GetInt32() : (int?)null)];
+        Assert.Equal([order, order], orders);
+        Assert.Equal("Succeeded", sim.RunStatus(runId));
+    }
+
+    [Theory]
+    [InlineData(nameof(IOutputsRepository.GetTriggerDataAsync))]
+    [InlineData(nameof(IOutputsRepository.GetTriggerHeadersAsync))]
+    public async Task ARecoveryThatCannotReadThePayloadAtOnce_ReadsItAgain(string failing)
+    {
+        // Arrange - with an empty payload the clause is false, and the step would be skipped for good.
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false) { OutputsAreRemote = true };
+        var step = Work("a");
+        step.RunAfter["a"].When = "@triggerBody().order == 7";
+        var runId = Guid.NewGuid();
+        await sim.Store.StartRunAsync(FlowId, "Flow", runId, "manual", """{"order":7}""", null);
+        await sim.Store.RecordStepStartAsync(runId, "a", "Work", null, null);
+        await sim.Store.RecordStepCompleteAsync(runId, "a", "Succeeded", null, null);
+        var refused = 0;
+        sim.ShouldFail = (call, after) => call == failing && !after && refused++ < 2;
+
+        // Act
+        await sim.StartReplicaAsync(0, Flow(FlowId, "1", new StepCollection { ["a"] = Work(), ["b"] = step }), recover: true);
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.Equal((StepStatus.Succeeded, "Succeeded"), (sim.Statuses(runId)["b"], sim.RunStatus(runId)));
+    }
+
+    [Theory]
+    [InlineData(nameof(IOutputsRepository.GetTriggerDataAsync))]
+    [InlineData(nameof(IOutputsRepository.GetTriggerHeadersAsync))]
+    [InlineData(nameof(IOutputsRepository.SaveTriggerDataAsync))]
+    public async Task ARunWhosePayloadCannotBeRestored_IsNotStartedWithoutIt(string failing)
+    {
+        // Arrange
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false) { OutputsAreRemote = true };
+        var flow = Flow(FlowId, "1", new StepCollection { ["a"] = Work() });
+        var runId = Guid.NewGuid();
+        await sim.Store.StartRunAsync(FlowId, "Flow", runId, "manual", """{"order":7}""", null);
+        sim.ShouldFail = (call, after) => call == failing && !after;
+
+        // Act
+        await sim.StartReplicaAsync(0, flow, recover: true);
+        sim.Drain(workers: 1);
+        var executedMeanwhile = sim.Executions.Count;
+        sim.ShouldFail = null;
+        await sim.StartReplicaAsync(1, flow, recover: true);
+        sim.Drain(workers: 1);
+
+        // Assert - the next host to start tries again.
+        Assert.Equal((0, 1), (executedMeanwhile, sim.Executions.Count));
+        Assert.Equal("Succeeded", sim.RunStatus(runId));
     }
 }

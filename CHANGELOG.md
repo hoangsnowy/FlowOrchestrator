@@ -63,6 +63,36 @@ This concerns callers with the role `flow-viewer`, and everybody on a dashboard 
 The page about [webhook hardening](docs/articles/webhook-hardening.md) has been compared with the code line by line. Three corrections matter if you followed it: Svix, Clerk and Resend send `svix-*` headers, which the `StandardWebhooks` scheme does not read,
 and Lemon Squeezy uses neither; the page has the settings for them now. An address on the deny list is refused also when it is on the allow list. `webhookNonceHeader` has no effect on a signed delivery.
 
+### Fixed — a trigger that failed could start its run later, without the payload
+
+When a trigger failed after its run had been recorded, and before the first step was sent, the caller was told so, but the run stayed `Running` without a step. The next host that started then ran it, often beside
+the run of the repeated request, and with an empty payload if that had not been saved yet. With an idempotency key the run was closed, but not when the database was away for more than a moment.
+
+- **`runTimeoutSeconds` in the payload did this every time when it was not a number:** `"60"` and `null` were answered with a `500`. Seconds may be given as text now, and anything that is not a positive whole number is ignored, as the documentation always said.
+- **Such a run is closed as `Failed` now, also without an idempotency key.** The engine tries for two seconds, so a trigger takes that much longer to fail while the database is away.
+- **A run that a host finds without its payload gets it from its own record** (EventId 5035), and is left for the next host when the storage does not answer. The record has no trigger headers: when the process ended before they were saved, they are lost.
+- **If you call `IFlowOrchestrator.TriggerAsync` yourself,** leave `TriggerContext.RunId` empty, and use the same context when you call again. A run with an id of yours is left open when the trigger fails, because the same trigger may be
+  delivered again and goes on with it. With an idempotency key it is closed as before, and its id is refused from then on.
+- `FlowRunRecord.TriggerDataJson` of a typed payload has the names that the steps read (`orderId`, not `OrderId`). A re-run took the other ones.
+- `DefaultRunTimeout = TimeSpan.MaxValue` means no timeout. It failed every trigger.
+
+### Fixed — a step with a `RunAfter` without statuses did not wait for its predecessor
+
+`RunAfter = { ["approve"] = new RunAfterCondition { When = "…" } }`, or `["approve"] = []`, means that `approve` may end in any way. But it was also met while `approve` was still `Running` or `Pending`, whenever the graph was looked at in between:
+
+- **when a host started** (a deploy, a restart, a new replica). A `When` clause then read an output that was not there yet, and the step was skipped for good, although the approval came later;
+- when `approve` was a `ForEach`: the step ran beside the iterations;
+- when another predecessor of the same step ended first.
+
+The step now waits until its predecessor has ended. Steps with statuses are not affected. A step that has been skipped by mistake stays skipped: run the flow again. While hosts of 2.3 are still running during a deploy, they go on as before.
+
+**Check your flows for a step that a loop waits for:** if `["loop"] = []` starts a step that sends the signal the iterations of that loop wait for, the two now wait for each other. Start it from a step before the loop.
+
+### Fixed — a condition on the trigger stopped the host
+
+`RunAfter = { [""] = new RunAfterCondition { When = "@triggerBody()?.priority == 'high'" } }`, which [the documentation](docs/articles/conditional-execution.md) shows for an entry step, was refused at startup as a missing step `''`. It works now. Inside a loop it is refused with a
+message that says so, as the first steps of an iteration are started without looking at their clauses. A flow whose only entry step is inside a loop is refused too; each of its triggers failed.
+
 ### Changed — Service Bus runs 32 steps of a flow at once, not 8
 
 The default of `ServiceBusRuntimeOptions.MaxConcurrentCallsPerSubscription` goes from 8 to 32. A step on this runtime mostly waits for the broker and the store, so with 8 messages waited while the host had
