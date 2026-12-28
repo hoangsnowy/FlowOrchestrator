@@ -19,6 +19,11 @@ internal static partial class RunCompletionAnnouncement
     /// <remarks>A notifier that fails is logged: the run is over, and the answer to the caller is the same.</remarks>
     public static async Task PublishAsync(IServiceProvider services, Guid runId, string status)
     {
+        if (services.GetService<ILoggerFactory>()?.CreateLogger("FlowOrchestrator.Dashboard.Events") is { } events)
+        {
+            RunCompleted(events, runId, status);
+        }
+
         if (services.GetService<FlowObservabilityOptions>() is { EnableOpenTelemetry: true })
         {
             services.GetService<FlowOrchestratorTelemetry>()?.RunCompletedCounter.Add(1, new KeyValuePair<string, object?>("status", status));
@@ -41,6 +46,10 @@ internal static partial class RunCompletionAnnouncement
             }
         }
     }
+
+    // The event of the engine, for a run that it did not end itself.
+    [LoggerMessage(EventId = 1001, Level = LogLevel.Information, Message = "Run {RunId} ended: {Status}.")]
+    private static partial void RunCompleted(ILogger logger, Guid runId, string status);
 
     [LoggerMessage(EventId = 4300, Level = LogLevel.Warning, Message = "Run {RunId} was completed by the dashboard, but the event notifier threw when it was told.")]
     private static partial void NotifierFailed(ILogger logger, Exception ex, Guid runId);

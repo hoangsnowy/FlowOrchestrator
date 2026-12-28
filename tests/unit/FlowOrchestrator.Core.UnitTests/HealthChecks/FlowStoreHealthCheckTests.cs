@@ -103,4 +103,21 @@ public class FlowStoreHealthCheckTests
         // Assert
         Assert.Contains(options.Registrations, r => r.Name == "flow-orchestrator-storage");
     }
+
+    [Fact]
+    public async Task FailureStatus_OfTheRegistration_IsReported()
+    {
+        // Arrange - a host that keeps serving when the store is away reports Degraded.
+        var store = Substitute.For<IFlowStore>();
+        store.GetAllAsync().Returns<IReadOnlyList<FlowDefinitionRecord>>(_ => throw new InvalidOperationException("away"));
+        var services = new ServiceCollection().AddLogging().AddSingleton(store);
+        services.AddHealthChecks().AddFlowOrchestratorHealthChecks(failureStatus: HealthStatus.Degraded);
+        await using var provider = services.BuildServiceProvider();
+
+        // Act
+        var report = await provider.GetRequiredService<HealthCheckService>().CheckHealthAsync();
+
+        // Assert
+        Assert.Equal(HealthStatus.Degraded, report.Status);
+    }
 }

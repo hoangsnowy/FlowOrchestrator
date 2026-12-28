@@ -35,6 +35,7 @@ internal sealed class LifecycleAnnouncer
     /// <param name="status">The status.</param>
     public ValueTask RunCompletedAsync(Guid runId, string status)
     {
+        EngineLog.RunCompleted(_logger, EngineLog.LevelOfEnd(status), runId, status);
         _telemetry?.RunCompletedCounter.Add(1, new KeyValuePair<string, object?>("status", status));
         return PublishAsync(new RunCompletedEvent { RunId = runId, Status = status }, CancellationToken.None);
     }

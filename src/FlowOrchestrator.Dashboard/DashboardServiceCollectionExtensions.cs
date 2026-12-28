@@ -428,6 +428,7 @@ public static partial class DashboardServiceCollectionExtensions
             var ctx = new TriggerContext
             {
                 Flow = flow,
+                PrincipalId = UserOf(http),
                 Trigger = new Trigger("manual", "Manual", body, headers)
             };
             // Honour the engine's outcome rather than reporting the caller-side run id
@@ -1151,6 +1152,36 @@ public static partial class DashboardServiceCollectionExtensions
         // every other caller gets the same 403 for a missing run as for a signal it may not deliver.
         // Authorization runs before the run-status and body checks, so only a caller already allowed to
         // deliver learns whether the run is still active or why its body was rejected.
+        // The signals a run waits for. The name of one can be an expression, or left out, and the inputs of the step show it as it is written: only the waiter has the real one.
+        // One point read for each parked WaitForSignal step; ?stepKey= looks at one step only.
+        group.MapGet("/api/runs/{runId:guid}/signals", async (HttpContext http, IFlowRunStore runStore, Guid runId) =>
+        {
+            var run = await runStore.GetRunDetailAsync(runId);
+            if (run is null)
+            {
+                http.Response.StatusCode = StatusCodes.Status404NotFound;
+                await WriteJsonAsync(http.Response, new { error = "Run not found." });
+                return;
+            }
+
+            string? stepKey = http.Request.Query.TryGetValue("stepKey", out var wanted) ? wanted.ToString() : null;
+            var waiting = new List<object>();
+            if (http.RequestServices.GetService<IFlowSignalStore>() is { } signalStore)
+            {
+                var parked = (run.Steps ?? []).Where(step =>
+                    string.Equals(step.StepType, WaitForSignalHandler.StepTypeName, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(step.Status, nameof(StepStatus.Pending), StringComparison.OrdinalIgnoreCase)
+                    && (stepKey is null || string.Equals(step.StepKey, stepKey, StringComparison.Ordinal)));
+                foreach (var step in parked)
+                {
+                    if (await signalStore.GetWaiterAsync(runId, step.StepKey, http.RequestAborted) is { DeliveredAt: null } waiter)
+                        waiting.Add(new { stepKey = step.StepKey, signalName = waiter.SignalName, waitingSince = waiter.CreatedAt, expiresAt = waiter.ExpiresAt });
+                }
+            }
+
+            await WriteJsonAsync(http.Response, waiting);
+        });
+
         group.MapPost("/api/runs/{runId:guid}/signals/{signalName}", async (HttpContext http, IFlowRunStore runStore, IFlowSignalDispatcher signals, Guid runId, string signalName, [Microsoft.AspNetCore.Mvc.FromServices] FlowOrchestratorTelemetry? telemetry) =>
         {
             // Same inbound-traceparent extraction as the webhook endpoint — keeps signal delivery
@@ -1339,6 +1370,7 @@ public static partial class DashboardServiceCollectionExtensions
             var ctx = new TriggerContext
             {
                 Flow = flow,
+                PrincipalId = UserOf(http),
                 Trigger = new Trigger(triggerKey, triggerKey, data, rehydratedHeaders),
                 SourceRunId = runId  // lineage — links the new run back to the one being re-run
             };
@@ -1409,6 +1441,9 @@ public static partial class DashboardServiceCollectionExtensions
             var states = await scheduleStateStore.GetAllAsync();
             var stateLookup = states.ToDictionary(s => s.JobId, StringComparer.Ordinal);
 
+            // Without PersistOverrides an override lasts until the host restarts, and its row is left over then.
+            var persistsOverrides = http.RequestServices.GetService<FlowOrchestrator.Core.Configuration.FlowSchedulerOptions>()?.PersistOverrides != false;
+
             var activeJobs = recurringJobs
                 .Where(j => j.Id.StartsWith(RecurringTriggerJobId.Prefix, StringComparison.Ordinal))
                 .Select(j =>
@@ -1416,7 +1451,7 @@ public static partial class DashboardServiceCollectionExtensions
                     RecurringTriggerJobId.TryParse(j.Id, out var flowId, out var triggerKey);
                     flowLookup.TryGetValue(flowId, out var flow);
                     stateLookup.TryGetValue(j.Id, out var state);
-                    var cron = string.IsNullOrWhiteSpace(state?.CronOverride) ? j.Cron : state!.CronOverride!;
+                    var cron = string.IsNullOrWhiteSpace(state?.CronOverride) || !persistsOverrides ? j.Cron : state!.CronOverride!;
                     return new
                     {
                         jobId = j.Id,
@@ -1443,7 +1478,7 @@ public static partial class DashboardServiceCollectionExtensions
                 flowId = s.FlowId,
                 flowName = s.FlowName,
                 triggerKey = s.TriggerKey,
-                cron = s.CronOverride ?? "",
+                cron = s.CronOverride ?? (flowLookup.TryGetValue(s.FlowId, out var flow) && flow.ManifestJson is { } manifest ? ExtractCronExpression(manifest, s.TriggerKey) : null) ?? "",
                 nextExecution = default(DateTime?),
                 lastExecution = default(DateTime?),
                 // Casts to string? are load-bearing for NRT — keep anonymous-type member shape
@@ -1493,9 +1528,6 @@ public static partial class DashboardServiceCollectionExtensions
             var flow = await store.GetByIdAsync(flowId);
             var flowName = flow?.Name ?? "Unknown";
             var existing = await scheduleStateStore.GetAsync(jobId);
-            var cron = existing?.CronOverride
-                ?? (flow?.ManifestJson is not null ? ExtractCronExpression(flow.ManifestJson, triggerKey) : null)
-                ?? "";
 
             await scheduleStateStore.SaveAsync(new FlowScheduleState
             {
@@ -1504,7 +1536,7 @@ public static partial class DashboardServiceCollectionExtensions
                 FlowName = flowName,
                 TriggerKey = triggerKey,
                 IsPaused = true,
-                CronOverride = string.IsNullOrWhiteSpace(cron) ? null : cron
+                CronOverride = OverrideOf(existing?.CronOverride, flow?.ManifestJson, triggerKey)
             });
             triggerDispatcher.Remove(jobId);
             await WriteJsonAsync(http.Response,new { success = true, message = $"Job '{jobId}' paused." });
@@ -1532,7 +1564,7 @@ public static partial class DashboardServiceCollectionExtensions
             // An override persisted by an older version may not parse (the cron endpoint did not validate it).
             // Fall back to the manifest cron and clear the override — what startup sync does for the same row —
             // instead of failing every Resume with a 500 until someone PUTs a valid expression.
-            var cronOverride = existing?.CronOverride;
+            var cronOverride = OverrideOf(existing?.CronOverride, flow.ManifestJson, triggerKey);
             if (cronOverride is not null && !Schedules.CronExpressionValidator.IsValid(cronOverride))
             {
                 cronOverride = null;
@@ -1644,7 +1676,7 @@ public static partial class DashboardServiceCollectionExtensions
                 FlowName = flow.Name,
                 TriggerKey = triggerKey,
                 IsPaused = paused,
-                CronOverride = newCron
+                CronOverride = OverrideOf(newCron, flow.ManifestJson, triggerKey)
             });
 
             await WriteJsonAsync(http.Response,new { success = true, message = $"Cron updated to '{newCron}'." });
@@ -2322,6 +2354,9 @@ public static partial class DashboardServiceCollectionExtensions
     private static string? ForLog(string? value)
         => value?.Replace("\r", string.Empty, StringComparison.Ordinal).Replace("\n", string.Empty, StringComparison.Ordinal);
 
+    /// <summary>The name of the caller, or <see langword="null"/> for an anonymous one.</summary>
+    private static string? UserOf(HttpContext http) => (http.Items[Security.DashboardAccess.ItemKey] as Security.DashboardAccess)?.UserName;
+
     /// <summary>Whether the caller resolved by the access filter may change state (and see secrets).</summary>
     private static bool CanOperate(HttpContext http)
         => (http.Items[Security.DashboardAccess.ItemKey] as Security.DashboardAccess ?? Security.DashboardAccess.Unprotected).CanOperate;
@@ -2356,6 +2391,18 @@ public static partial class DashboardServiceCollectionExtensions
         copy.Remove(idempotencyHeaderName);
         return copy;
     }
+
+    /// <summary>What to store as the override of a schedule: nothing, when it is the expression of the manifest anyway.</summary>
+    /// <param name="cron">The expression that was set, or <see langword="null"/>.</param>
+    /// <param name="manifestJson">The manifest of the flow.</param>
+    /// <param name="triggerKey">The cron trigger.</param>
+    /// <returns>The override, or <see langword="null"/>.</returns>
+    /// <remarks>
+    /// An override wins over the manifest for good. Pausing used to store the expression of the manifest as one, so that a later deploy with another expression had no effect.
+    /// Rows from that time are corrected here as well, and setting the expression of the manifest is how an override is removed.
+    /// </remarks>
+    private static string? OverrideOf(string? cron, string? manifestJson, string triggerKey)
+        => string.IsNullOrWhiteSpace(cron) || (manifestJson is not null && string.Equals(cron.Trim(), ExtractCronExpression(manifestJson, triggerKey)?.Trim(), StringComparison.Ordinal)) ? null : cron;
 
     private static string? ExtractCronExpression(string manifestJson, string triggerKey)
     {

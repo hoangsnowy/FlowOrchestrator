@@ -198,6 +198,7 @@ internal sealed partial class FlowOrchestratorEngine
                     skippedEntryKeys).ConfigureAwait(false);
             }
 
+            EngineLog.RunStarted(_logger, triggerContext.RunId, triggerContext.Flow.Id, triggerContext.Trigger.Key);
             if (_observabilityOptions.EnableOpenTelemetry)
             {
                 _telemetry.RunStartedCounter.Add(

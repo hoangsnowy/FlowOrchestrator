@@ -74,7 +74,7 @@ public class ForEachSourceResolverTests
         var resolved = ForEachSourceResolver.Resolve("@triggerHeaders()['X-Custom']", triggerData: null, headers);
 
         // Assert
-        Assert.Equal("matched", resolved);
+        Assert.Equal(["matched"], Assert.IsType<string[]>(resolved));
     }
 
     [Fact]

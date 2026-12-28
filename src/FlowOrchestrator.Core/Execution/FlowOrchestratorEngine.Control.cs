@@ -135,6 +135,8 @@ internal sealed partial class FlowOrchestratorEngine
             throw;
         }
 
+        EngineLog.DispatchEnqueued(_logger, step.Key);
+
         // Best-effort: record the runtime job/message ID. Besides observability, the annotation marks the
         // hand-off as completed; an annotation that fails leaves the row to the unsent-dispatch sweep, which
         // re-delivers it — a duplicate the execution claim absorbs. A runtime that returns no id still gets a

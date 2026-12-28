@@ -12,7 +12,7 @@ namespace FlowOrchestrator.Core.HealthChecks;
 /// (<see cref="IFlowStore.GetAllAsync"/>) and is wrapped in a configurable timeout so
 /// a hung connection pool never blocks `/health` for longer than the budget.
 /// Returns <see cref="HealthStatus.Healthy"/> with a <c>flow_count</c> data entry on success,
-/// <see cref="HealthStatus.Unhealthy"/> on timeout or any thrown exception.
+/// the failure status of its registration, <see cref="HealthStatus.Unhealthy"/> by default, on timeout or any thrown exception.
 /// </remarks>
 internal sealed class FlowStoreHealthCheck : IHealthCheck
 {
@@ -52,12 +52,14 @@ internal sealed class FlowStoreHealthCheck : IHealthCheck
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
-            return HealthCheckResult.Unhealthy(
-                $"Flow store probe timed out after {_timeout.TotalMilliseconds:N0} ms.");
+            return new HealthCheckResult(FailureStatusOf(context), $"Flow store probe timed out after {_timeout.TotalMilliseconds:N0} ms.");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return HealthCheckResult.Unhealthy("Flow store is unreachable.", ex);
+            return new HealthCheckResult(FailureStatusOf(context), "Flow store is unreachable.", ex);
         }
     }
+
+    // The status that the host asked for with failureStatus. Whoever calls the check without a registration gets the default.
+    private static HealthStatus FailureStatusOf(HealthCheckContext context) => context.Registration?.FailureStatus ?? HealthStatus.Unhealthy;
 }

@@ -443,4 +443,83 @@ public sealed class ScheduleEndpointTests : IDisposable
             Arg.Is<ITriggerContext>(ctx => ctx!.Trigger.Data != null),
             Arg.Any<CancellationToken>());
     }
+
+    private const string ManifestCron = "0 3 * * *";
+
+    private (Guid FlowId, string JobId) FlowWithCron(string cron, FlowScheduleState? state)
+    {
+        var flowId = Guid.NewGuid();
+        var jobId = JobId(flowId, "cron");
+        var record = new FlowDefinitionRecord { Id = flowId, Name = "Nightly", IsEnabled = true, ManifestJson = """{"triggers":{"cron":{"type":"Cron","inputs":{"cronExpression":"CRON"}}}}""".Replace("CRON", cron, StringComparison.Ordinal) };
+        _server.FlowStore.GetByIdAsync(flowId).Returns(record);
+        _server.FlowStore.GetAllAsync().Returns([record]);
+        if (state is not null)
+        {
+            (state.JobId, state.FlowId, state.TriggerKey, state.FlowName) = (jobId, flowId, "cron", "Nightly");
+        }
+
+        _server.ScheduleStateStore.GetAsync(jobId).Returns(state);
+        _server.ScheduleStateStore.GetAllAsync().Returns(state is null ? [] : [state]);
+        return (flowId, jobId);
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("0 6 * * *", "0 6 * * *")]
+    [InlineData(ManifestCron, null)]
+    public async Task Pause_KeepsAnOverride_AndMakesNone(string? before, string? after)
+    {
+        // Arrange - pausing used to store the expression of the manifest, which then won over every later deploy. The last row is one that an earlier version left behind.
+        var (_, jobId) = FlowWithCron(ManifestCron, before is null ? null : new FlowScheduleState { CronOverride = before });
+
+        // Act
+        var response = await _client.PostAsync($"/flows/api/schedules/{jobId}/pause", null);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        await _server.ScheduleStateStore.Received(1).SaveAsync(Arg.Is<FlowScheduleState>(s => s.IsPaused && s.CronOverride == after));
+    }
+
+    [Fact]
+    public async Task Resume_AfterADeployWithAnotherCron_UsesTheNewOne()
+    {
+        // Arrange
+        var (flowId, jobId) = FlowWithCron("30 6 * * *", new FlowScheduleState { IsPaused = true });
+
+        // Act
+        var response = await _client.PostAsync($"/flows/api/schedules/{jobId}/resume", null);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        _server.TriggerDispatcher.Received(1).RegisterOrUpdate(jobId, flowId, "cron", "30 6 * * *");
+        await _server.ScheduleStateStore.Received(1).SaveAsync(Arg.Is<FlowScheduleState>(s => !s.IsPaused && s.CronOverride == null));
+    }
+
+    [Fact]
+    public async Task SettingTheCronOfTheManifest_RemovesTheOverride()
+    {
+        // Arrange
+        var (_, jobId) = FlowWithCron(ManifestCron, new FlowScheduleState { CronOverride = "0 6 * * *" });
+
+        // Act
+        var response = await _client.PutAsync($"/flows/api/schedules/{jobId}/cron", new StringContent($$"""{"cronExpression":"{{ManifestCron}}"}""", System.Text.Encoding.UTF8, "application/json"));
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        await _server.ScheduleStateStore.Received(1).SaveAsync(Arg.Is<FlowScheduleState>(s => s.CronOverride == null));
+    }
+
+    [Fact]
+    public async Task PausedSchedule_ShowsTheCronOfTheManifest()
+    {
+        // Arrange
+        FlowWithCron(ManifestCron, new FlowScheduleState { IsPaused = true });
+        _server.TriggerInspector.GetJobsAsync().Returns([]);
+
+        // Act
+        var body = await _client.GetStringAsync("/flows/api/schedules");
+
+        // Assert
+        Assert.Contains($"\"cron\":\"{ManifestCron}\"", body, StringComparison.Ordinal);
+    }
 }

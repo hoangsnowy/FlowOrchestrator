@@ -24,7 +24,7 @@ namespace FlowOrchestrator.Core.Execution;
 /// status. That is what makes a step declaring <c>RunAfter = { loop: [Succeeded] }</c> run
 /// <b>after</b> the loop body instead of racing it. A loop with nothing to run (zero items, or
 /// an empty body) still returns <see cref="StepStatus.Succeeded"/> immediately — there is no
-/// barrier to wait on.
+/// barrier to wait on. A source that is there and is not a list fails the step.
 /// </para>
 /// </remarks>
 public sealed class ForEachStepHandler : IStepHandler
@@ -38,6 +38,17 @@ public sealed class ForEachStepHandler : IStepHandler
         }
 
         var source = ForEachSourceResolver.Resolve(loopMetadata.ForEach, context.TriggerData, context.TriggerHeaders);
+        if (ForEachSourceResolver.DescribeIfNotAList(source) is { } kind)
+        {
+            // Not zero iterations: the work would be left out, and the run succeed.
+            return ValueTask.FromResult<object?>(new StepResult
+            {
+                Key = step.Key,
+                Status = StepStatus.Failed,
+                FailedReason = $"The ForEach source{(loopMetadata.ForEach is string expression && expression.StartsWith('@') ? $" {expression}" : string.Empty)} is {kind}, not a list."
+            });
+        }
+
         var items = ForEachSourceResolver.ToItemList(source);
 
         // Nothing to wait for: no items, or a loop declared without a body. Settle immediately —

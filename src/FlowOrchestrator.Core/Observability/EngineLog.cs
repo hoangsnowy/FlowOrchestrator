@@ -1,3 +1,4 @@
+using FlowOrchestrator.Core.Abstractions;
 using Microsoft.Extensions.Logging;
 
 namespace FlowOrchestrator.Core.Observability;
@@ -18,6 +19,30 @@ internal static partial class EngineLog
 {
     [LoggerMessage(EventId = 1003, Level = LogLevel.Warning, Message = "Failed to record the start of a flow run. The trigger fails unless the run turns out to be there, or a second try records it.")]
     public static partial void RunStartTrackingFailed(ILogger logger, Exception ex);
+
+    [LoggerMessage(EventId = 1000, Level = LogLevel.Information, Message = "Run {RunId} of flow {FlowId} started ('{TriggerKey}').")]
+    public static partial void RunStarted(ILogger logger, Guid runId, Guid flowId, string triggerKey);
+
+    [LoggerMessage(EventId = 1001, Message = "Run {RunId} ended: {Status}.")]
+    public static partial void RunCompleted(ILogger logger, LogLevel level, Guid runId, string status);
+
+    /// <summary>The level of <see cref="RunCompleted"/>: a run that did not get to its end is worth a look.</summary>
+    public static LogLevel LevelOfEnd(string status) => status is "Failed" or "TimedOut" ? LogLevel.Warning : LogLevel.Information;
+
+    [LoggerMessage(EventId = 2000, Level = LogLevel.Debug, Message = "Step {StepKey} started.")]
+    public static partial void StepStarted(ILogger logger, string stepKey);
+
+    [LoggerMessage(EventId = 2001, Level = LogLevel.Debug, Message = "Step {StepKey} ended: {Status}.")]
+    public static partial void StepCompleted(ILogger logger, string stepKey, StepStatus status);
+
+    [LoggerMessage(EventId = 2002, Level = LogLevel.Error, Message = "Step {StepKey} failed: {Reason}")]
+    public static partial void StepReturnedFailure(ILogger logger, string stepKey, string? reason);
+
+    [LoggerMessage(EventId = 2003, Level = LogLevel.Debug, Message = "Step {StepKey} skipped: {Reason}")]
+    public static partial void StepSkipped(ILogger logger, string stepKey, string? reason);
+
+    [LoggerMessage(EventId = 3000, Level = LogLevel.Debug, Message = "Step {StepKey} handed to the runtime.")]
+    public static partial void DispatchEnqueued(ILogger logger, string stepKey);
 
     [LoggerMessage(EventId = 2002, Level = LogLevel.Error, Message = "Step execution failed for {StepKey}")]
     public static partial void StepExecutionFailed(ILogger logger, Exception ex, string stepKey);

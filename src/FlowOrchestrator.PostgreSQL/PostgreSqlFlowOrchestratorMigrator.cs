@@ -428,8 +428,8 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
     private partial void LogPinColumnsWaiting(string reason);
 
     // Every CREATE INDEX / ADD COLUMN below goes through EnsureIndex / EnsureColumn: see EnsureIndex for why a
-    // plain IF NOT EXISTS is not enough. CREATE TABLE IF NOT EXISTS takes no lock on an existing table.
-    internal static readonly string MigrationSql = $"""
+    // plain IF NOT EXISTS is not enough. The tables are guarded by GuardTables.
+    internal static readonly string MigrationSql = GuardTables($"""
         CREATE TABLE IF NOT EXISTS flow_definitions (
             id            UUID         NOT NULL PRIMARY KEY,
             name          VARCHAR(256) NOT NULL,
@@ -683,7 +683,7 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
             PRIMARY KEY (run_id, step_key)
         );
         {EnsureIndex("flow_step_parks", "ix_flow_step_parks_next_attempt_at", "(next_attempt_at)")}
-        """;
+        """);
 
     /// <summary>
     /// The columns 2.2 adds to tables of earlier versions. Not part of <see cref="MigrationSql"/>: adding a column needs the whole table for a moment,
@@ -748,6 +748,20 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
         {EnsureIndex("flow_steps", "ix_flow_steps_error_message_trgm", "USING gin (error_message gin_trgm_ops)")}
         {EnsureIndex("flow_steps", "ix_flow_steps_output_json_trgm", "USING gin (output_json gin_trgm_ops)")}
         """;
+
+    /// <summary>Puts each <c>CREATE TABLE</c> of a script into a <c>DO</c> block that runs it only when there is no such table.</summary>
+    /// <param name="script">The script; a table ends with a line that holds only <c>);</c>.</param>
+    /// <returns>The script with guarded tables.</returns>
+    /// <remarks>
+    /// <c>CREATE TABLE IF NOT EXISTS</c> needs the <c>CREATE</c> right on the schema also when the table is there: PostgreSQL checks the right first. An account that only
+    /// reads and writes could not start a host then, although there was nothing to create.
+    /// </remarks>
+    private static string GuardTables(string script)
+        => System.Text.RegularExpressions.Regex.Replace(
+            script,
+            @"CREATE TABLE IF NOT EXISTS (\w+) \(.*?^\s*\);",
+            static table => $"DO $$\nBEGIN\n    IF to_regclass('{table.Groups[1].Value}') IS NULL THEN\n        {table.Value}\n    END IF;\nEND\n$$;",
+            System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.Multiline);
 
     /// <summary>
     /// A <c>DO</c> block that creates <paramref name="index"/> on <paramref name="table"/> only when no relation

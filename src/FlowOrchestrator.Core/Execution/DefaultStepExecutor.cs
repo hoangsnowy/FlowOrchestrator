@@ -69,7 +69,7 @@ internal sealed class DefaultStepExecutor : IStepExecutor, IStepHandlerLookup
     /// <summary>
     /// Resolves inputs (trigger and step-output expressions), saves them to the output store,
     /// then invokes the handler registered for <paramref name="step"/>'s type.
-    /// Returns <see cref="StepStatus.Skipped"/> if the step metadata or its handler cannot be found.
+    /// Returns <see cref="StepStatus.Skipped"/> if the step metadata cannot be found, and <see cref="StepStatus.Failed"/> if no handler is registered for its type.
     /// </summary>
     /// <exception cref="StepNotRunException">The storage failed for the moment, and the step has done nothing yet.</exception>
     /// <param name="context">The execution context for the current run.</param>
@@ -116,8 +116,9 @@ internal sealed class DefaultStepExecutor : IStepExecutor, IStepHandlerLookup
             return new StepResult
             {
                 Key = step.Key,
-                Status = StepStatus.Skipped,
-                FailedReason = $"No handler registered for type '{metadata.Type}'."
+                // Not skipped: the work was not done, and once the handler is there the step can be retried.
+                Status = StepStatus.Failed,
+                FailedReason = $"No handler registered for type '{metadata.Type}'. Register it with AddStepHandler<T>(\"{metadata.Type}\") on every host that runs steps, then retry the step."
             };
         }
 

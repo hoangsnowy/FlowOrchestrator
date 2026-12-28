@@ -102,6 +102,10 @@ public static class FlowOrchestratorServiceCollectionExtensions
         // The one flow registry, built once from every AddFlow<T>() registration on first resolve.
         services.TryAddSingleton(sp => new FlowRegistry(sp.GetServices<IFlowDefinition>()));
 
+        // A custom backend may do without signals, but the handler and the dispatcher of WaitForSignal are always registered, and a container that validates its services
+        // at startup, as ASP.NET Core does in Development, refuses them without a store.
+        services.TryAddSingleton<IFlowSignalStore, MissingFlowSignalStore>();
+
         // Process-local fallback; SQL Server / PostgreSQL register a durable store inside configure.
         services.TryAddSingleton<IFlowScheduleStateStore, InMemoryFlowScheduleStateStore>();
 

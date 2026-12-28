@@ -2636,17 +2636,14 @@ async function retryStep(runId, stepKey, ev) {
 }
 
 async function sendSignal(runId, stepKey, ev) {
-  // Resolve the configured signalName from the step input so the user does not have to know it.
+  // Ask for the name the step waits for: the one in its inputs can be an expression, or left out.
   // BASE already ends in '/api' — do NOT prefix '/api/' again.
-  let signalName = stepKey;
+  let signalName = null;
   try {
-    const detail = await (await fetch(BASE+'/runs/'+runId)).json();
-    const step = (detail.steps||[]).find(x=>x.stepKey===stepKey);
-    if (step && step.inputJson) {
-      try { const inputs = JSON.parse(step.inputJson); if (inputs && inputs.signalName) signalName = inputs.signalName; }
-      catch {}
-    }
+    const waiting = await (await fetch(BASE+'/runs/'+runId+'/signals?stepKey='+encodeURIComponent(stepKey))).json();
+    if (Array.isArray(waiting) && waiting.length) signalName = waiting[0].signalName;
   } catch {}
+  if (!signalName) { showError('Step "'+stepKey+'" does not wait for a signal any more'); await selectRun(runId, true); return; }
 
   const raw = prompt('Payload JSON for signal "'+signalName+'":', '{"approved":true}');
   if (raw === null) return;

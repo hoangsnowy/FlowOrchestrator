@@ -843,6 +843,7 @@ internal sealed partial class FlowOrchestratorEngine
             return false;
         }
 
+        EngineLog.StepSkipped(_logger, skip.StepKey, skip.Reason);
         if (_observabilityOptions.EnableOpenTelemetry)
         {
             _telemetry.StepSkippedCounter.Add(
@@ -1445,6 +1446,7 @@ internal sealed partial class FlowOrchestratorEngine
             return WhenOutcome.TakenByAnotherWorker;
         }
 
+        EngineLog.StepSkipped(_logger, skip.StepKey, skip.Reason);
         whenActivity?.SetTag("flow.when.expression", trace.Expression);
         whenActivity?.SetTag("flow.when.resolved", trace.Resolved);
         whenActivity?.SetTag("flow.when.result", false);

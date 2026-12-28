@@ -48,7 +48,7 @@ public class DefaultStepExecutorTests
     }
 
     [Fact]
-    public async Task ExecuteAsync_NoHandlerRegistered_ReturnsSkipped()
+    public async Task ExecuteAsync_NoHandlerRegistered_ReturnsFailed()
     {
         // Arrange
         var steps = new StepCollection
@@ -64,7 +64,7 @@ public class DefaultStepExecutorTests
         var result = await executor.ExecuteAsync(ctx, flow, step);
 
         // Assert
-        Assert.Equal(StepStatus.Skipped, result.Status);
+        Assert.Equal(StepStatus.Failed, result.Status);
         Assert.Contains("No handler", result.FailedReason ?? string.Empty);
     }
 

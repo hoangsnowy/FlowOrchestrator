@@ -11,7 +11,7 @@ using Microsoft.Extensions.Logging;
 namespace FlowOrchestrator.Core.Hosting;
 
 /// <summary>
-/// Checks the flows that this host pins before anything starts, and stores their versions once everything has.
+/// Checks the flows of this host before anything starts, those that it pins in full, and stores the versions of these once everything has.
 /// </summary>
 /// <remarks>
 /// The checks need no store and run in <see cref="StartingAsync"/>, which the host completes before it starts any service: a host that cannot pin
@@ -43,12 +43,24 @@ internal sealed class ManifestPinningHostedService : IHostedLifecycleService
     public async Task StartingAsync(CancellationToken cancellationToken)
     {
         var options = _manifests.Options;
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        var handled = scope.ServiceProvider.GetServices<IStepHandlerMetadata>().Select(handler => handler.Type).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        // Not an error: a host that only shows the dashboard registers the flows without their handlers. On any other, the steps fail.
+        foreach (var flow in _flows.Flows.Where(flow => !options.Enabled || !options.IsPinned(flow)))
+        {
+            var missing = StepTypes(flow.Manifest.Steps).Where(type => !handled.Contains(type)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            if (missing.Count > 0)
+            {
+                HostingLog.HandlersMissing(_logger, flow.DisplayName(), flow.Id, string.Join(", ", missing));
+            }
+        }
+
         if (!options.Enabled)
         {
             return;
         }
 
-        await using var scope = _scopeFactory.CreateAsyncScope();
         if (scope.ServiceProvider.GetService<IFlowManifestPinStore>() is null)
         {
             throw new InvalidOperationException(
@@ -62,7 +74,6 @@ internal sealed class ManifestPinningHostedService : IHostedLifecycleService
                 $"UseManifestPinning() names flows that are not registered: {string.Join(", ", unknown.Select(type => type.Name))}. Add them with AddFlow<T>(), or do not name them.");
         }
 
-        var handled = scope.ServiceProvider.GetServices<IStepHandlerMetadata>().Select(handler => handler.Type).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var flow in _flows.Flows.Where(options.IsPinned))
         {
             var current = _manifests.GetCurrent(flow);
