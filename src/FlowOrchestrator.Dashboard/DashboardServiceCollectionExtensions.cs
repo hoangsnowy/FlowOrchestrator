@@ -230,7 +230,8 @@ public static partial class DashboardServiceCollectionExtensions
     /// <param name="basePath">URL prefix for all dashboard routes; defaults to <c>/flows</c>.</param>
     public static IEndpointRouteBuilder MapFlowDashboard(this IEndpointRouteBuilder endpoints, string basePath = "/flows")
     {
-        if (endpoints.ServiceProvider.GetService<WebhookSecurityPipeline>() is null)
+        // Asked, not resolved: a store of the host may be scoped.
+        if (endpoints.ServiceProvider.GetService<IServiceProviderIsService>()?.IsService(typeof(WebhookSecurityPipeline)) == false)
             throw new InvalidOperationException(
                 "MapFlowDashboard() needs the services of the dashboard. Call builder.Services.AddFlowDashboard(builder.Configuration) before the application is built; "
                 + "without it webhooks would skip their gates, and Basic Auth would not be read from the configuration.");
@@ -2104,9 +2105,8 @@ public static partial class DashboardServiceCollectionExtensions
         var restrictedSignals = startupRegistry is { } registry
             ? Security.SignalAuthorization.ValidateFlows(registry, services)
             : 0;
-        // Webhook inputs read as int (webhookReplayToleranceSeconds): an out-of-range value fails here
-        // rather than being misread on every delivery.
-        if (startupRegistry is not null)
+        // A limit of a webhook that cannot be read fails here rather than being ignored on every delivery. In Off there are no limits.
+        if (startupRegistry is not null && options.WebhookSecurity.EnforcementMode != WebhookEnforcementMode.Off)
             WebhookSecurityPipeline.ValidateTriggerInputs(startupRegistry);
         if (restrictedSignals > 0 && !authorization.IsEnabled && logger is not null)
             Security.DashboardAuthLog.RestrictedSignalsWithoutIdentitySignIn(logger, restrictedSignals);

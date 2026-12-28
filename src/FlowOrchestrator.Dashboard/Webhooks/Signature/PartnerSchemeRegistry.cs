@@ -204,7 +204,7 @@ public static class PartnerSchemeRegistry
         });
 
         // Standard Webhooks — https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md
-        // (used by Svix, Clerk, Resend, Lemon Squeezy, …). From the spec:
+        // Svix, and Clerk and Resend, which deliver through it, sign the same way and call the headers svix-id, svix-timestamp and svix-signature: a trigger for them needs a Custom scheme. From the spec:
         //  • headers "webhook-id", "webhook-timestamp" ("integer unix timestamp (seconds since epoch)") and
         //    "webhook-signature" ("a space delimited list of signatures");
         //  • symmetric signed content "msg_id.timestamp.payload" — "the message's: ID, timestamp and body are

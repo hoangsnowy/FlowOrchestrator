@@ -17,11 +17,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **An IP list that cannot be read:** an unknown preset (`githb`), an entry that is not an address in full (`203.0.113` means 203.0.0.113 to .NET), or an allow list without entries. Such entries were dropped, and an allow list with nothing left in
   it admitted everybody.
 - **An input that is set twice in different spellings** (`webhookSecret` and `WebhookSecret`).
-- **A limit that cannot be read:** `webhookReplayToleranceSeconds = "5m"` or a `TimeSpan`, a rate or burst that is not a number, a `webhookRateLimitPerIp` that is neither true nor false. Such a value was ignored, and the endpoint had no
-  such protection. The replay tolerance is a whole number of seconds.
+- **A limit that cannot be read:** `webhookReplayToleranceSeconds = "5m"`, a `TimeSpan` or a negative number, a rate or burst that is not a number, a burst below 1 beside a rate, a `webhookRateLimitPerIp` that is neither true nor false. Such a
+  value was ignored, and the endpoint had no such protection. A blank text still counts as not set. Not checked with `EnforcementMode = Off`.
 - **`MapFlowDashboard()` without `AddFlowDashboard(...)`.** The dashboard came up, but webhooks skipped their gates and Basic Auth was not read from the configuration.
 
-On a host that has not seen the flow at startup, the deliveries are refused instead: `401` with `signature_scheme_missing`, `key_not_configured` or `secret_not_configured`, `403` with `ip_rules_invalid`. EventId 4015 says once what is wrong.
+On a host that has not seen the flow at startup, the deliveries are refused instead: `401` with `signature_scheme_missing`, `key_not_configured` or `secret_not_configured`, `403` with `ip_rules_invalid`. For a limit that cannot be read, the
+value of the host applies. EventId 4015 says once what is wrong.
 
 **These protections now work where they did not, so requests that got through may be refused:**
 
@@ -30,6 +31,7 @@ On a host that has not seen the flow at startup, the deliveries are refused inst
 - Callers behind a proxy that appends the port in `X-Forwarded-For`, as Azure Application Gateway does. The rules were applied to the address of the proxy.
 - A `webhookSecret` or IP list in a manifest that was read from JSON, and a `webhookSecret` in another case or given as a number. All of them were ignored.
 - A blank `webhookHmacKey` or `webhookHmacKeyPrevious` beside a scheme. A signature made with that blank text was accepted.
+- The body of a Twilio webhook that is no form. Twilio signs the URL then, with the hash of the body in it, and nobody compared the hash. A JSON body without `bodySHA256` in the URL is refused.
 
 ### Security — viewers could read what the dashboard masks
 
@@ -46,10 +48,20 @@ This concerns callers with the role `flow-viewer`, and everybody on a dashboard 
 - **Audit mode refused genuine deliveries** with `401` if the key is in `webhookSecret` and the IP, rate or replay gate objected to them. It records the objection and lets them through, as it always did with the key in `webhookHmacKey`.
 - **`webhookSignatureScheme = "Custom"` with a signed timestamp** read `webhookTimestampHeader` only when `webhookRequireTimestamp` was set, and refused every delivery otherwise.
 - **A verifier of your own** (`AddWebhookSignatureVerifier`) that the manifest names in another case answered `500`.
-- **A rate below one per second** was rounded up to one per second. `0.1` is one delivery in ten seconds now.
+- **IP presets refused genuine deliveries.** `github`, `stripe`, `shopify`, `atlassian` and `bitbucket` were out of date, `shopify` entirely, and have the lists that the publishers show on 2026-12-29. `twilio`, `square`, `slack`, `mailgun` and
+  `zoom` are unchanged: there is no such list, or it was not compared. Do not rely on them, and verify the signature.
+- **The rate limit did not keep the rate that was set.** A rate below one per second was rounded up to one, and a burst below the rate capped it: 10 per second with a burst of 1 let one delivery through. If you set a small burst to get a lower rate,
+  lower the rate instead.
+- **A burst or `webhookRateLimitPerIp` on a trigger without a rate** was ignored. They change the limit of the host now.
+- **With `perIp`, the limiter kept a bucket and a timer for every address** until the process ended. It has no timers now and drops the buckets of callers that are gone.
 - **`webhookRateLimitPerIp` given as a text**, as `appsettings.json` gives it, was ignored, as were a rate or tolerance of the type `decimal` or `float`.
-- **Deliveries to a disabled flow (`403`) and bodies over the limit (`413`)** left no trace. They are logged (EventId 4016 and 4004) and counted in `webhook_received_total` and `webhook_rejected_total`, with the reasons `flow_disabled` and
+- **Deliveries to a disabled flow (`403`) and bodies over the limit (`413`)** left no trace. They are logged (EventId 4016 and 4004, once a minute at the most) and counted in `webhook_received_total` and `webhook_rejected_total`, with the reasons `flow_disabled` and
   `payload_too_large`. They still get no row in the delivery log.
+- **A row of the delivery log that could not be written** for an accepted delivery was lost without a word. It is logged (EventId 4008).
+- **`webhookAcceptedVersions`** in a manifest read from JSON was ignored.
+
+The page about [webhook hardening](docs/articles/webhook-hardening.md) has been compared with the code line by line. Three corrections matter if you followed it: Svix, Clerk and Resend send `svix-*` headers, which the `StandardWebhooks` scheme does not read,
+and Lemon Squeezy uses neither; the page has the settings for them now. An address on the deny list is refused also when it is on the allow list. `webhookNonceHeader` has no effect on a signed delivery.
 
 ### Changed — Service Bus runs 32 steps of a flow at once, not 8
 

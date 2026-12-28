@@ -281,6 +281,16 @@ internal sealed class HmacSignatureVerifier : IWebhookSignatureVerifier
         return true;
     }
 
+    /// <summary>Whether <c>bodySHA256</c> in the query of the URL is the hash of the body.</summary>
+    private static bool IsHashInUrl(string url, ReadOnlySpan<byte> body)
+    {
+        var query = url.IndexOf('?', StringComparison.Ordinal);
+        if (query < 0 || Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(url[query..])["bodySHA256"] is not [{ Length: 64 } hash])
+            return false;
+
+        return CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(hash.ToLowerInvariant()), Encoding.ASCII.GetBytes(Convert.ToHexStringLower(SHA256.HashData(body))));
+    }
+
     private bool TryBuildSignedPayload(
         WebhookSignatureContext context,
         WebhookSignatureSpec spec,
@@ -341,6 +351,12 @@ internal sealed class HmacSignatureVerifier : IWebhookSignatureVerifier
                 if (string.IsNullOrEmpty(context.AbsoluteUrl))
                 {
                     failure = WebhookSignatureFailureReason.AbsoluteUrlRequired;
+                    return false;
+                }
+                // Only a form is part of the signed content. For any other body, Twilio puts the hash of it into the URL, which is signed.
+                if (context.FormFields is null && !context.Body.IsEmpty && !IsHashInUrl(context.AbsoluteUrl, context.Body.Span))
+                {
+                    failure = WebhookSignatureFailureReason.DigestMismatch;
                     return false;
                 }
                 payload = SignedPayloadBuilder.UrlPlusSortedForm(

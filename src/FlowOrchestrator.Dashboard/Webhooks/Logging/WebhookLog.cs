@@ -57,6 +57,9 @@ internal static partial class WebhookLog
     [LoggerMessage(EventId = 4015, Level = LogLevel.Error, Message = "Webhook flow {FlowId} ('{TriggerKey}') {Problem}. Its deliveries are refused; in Audit mode, those with an unchecked HMAC key or an unreadable IP list are only recorded.")]
     public static partial void TriggerMisconfigured(ILogger logger, Guid flowId, string triggerKey, string problem);
 
-    [LoggerMessage(EventId = 4016, Level = LogLevel.Warning, Message = "Webhook refused: flow {FlowId} ('{TriggerKey}') is disabled.")]
+    [LoggerMessage(EventId = 4016, Level = LogLevel.Warning, Message = "Webhook refused: flow {FlowId} ('{TriggerKey}') is disabled. Logged once a minute at the most.")]
     public static partial void FlowDisabled(ILogger logger, Guid flowId, string triggerKey);
+
+    [LoggerMessage(EventId = 4017, Level = LogLevel.Warning, Message = "The signature verifier of the host failed for a delivery to flow {FlowId} ('{TriggerKey}') that another gate had already objected to. Audit mode: the delivery goes on without a verified signature.")]
+    public static partial void HostVerifierFailed(ILogger logger, Exception exception, Guid flowId, string triggerKey);
 }

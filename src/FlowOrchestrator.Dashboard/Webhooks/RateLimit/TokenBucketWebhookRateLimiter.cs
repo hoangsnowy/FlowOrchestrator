@@ -1,127 +1,118 @@
 using System.Collections.Concurrent;
-using System.Threading.RateLimiting;
 
 namespace FlowOrchestrator.Dashboard.Webhooks.RateLimit;
 
-/// <summary>
-/// In-process token-bucket implementation of <see cref="IWebhookRateLimiter"/>.
-/// One <see cref="TokenBucketRateLimiter"/> per key, lazily created and cached
-/// in a <see cref="ConcurrentDictionary{TKey, TValue}"/>.
-/// </summary>
+/// <summary>In-process token-bucket implementation of <see cref="IWebhookRateLimiter"/>, with one bucket per key.</summary>
 /// <remarks>
-/// Per-key isolation guarantees a noisy publisher cannot drain another trigger's
-/// budget. A key's bucket follows the options it is called with: when they
-/// change (a different rate or burst for the same key), the bucket is rebuilt
-/// with the new parameters instead of keeping the ones it was first created
-/// with. The dictionary grows monotonically with the active key set; bound it
-/// with the <c>PerIp</c> opt-in only when that's actually needed.
+/// A bucket is filled when it is asked, for the time that has passed since: there is no timer, and any rate holds, also a fraction, and one above the burst. When the options of a key change,
+/// it starts again with a full bucket. A bucket that is full again is the same as none, and is removed, so that callers with ever new addresses do not fill the memory.
 /// </remarks>
-internal sealed class TokenBucketWebhookRateLimiter : IWebhookRateLimiter, IDisposable
+/// <param name="clock">The clock; the system's by default.</param>
+internal sealed class TokenBucketWebhookRateLimiter(TimeProvider? clock = null) : IWebhookRateLimiter, IDisposable
 {
-    private readonly ConcurrentDictionary<string, Bucket> _buckets = new();
+    /// <summary>How often buckets that are full again are looked for.</summary>
+    internal static readonly TimeSpan SweepInterval = TimeSpan.FromSeconds(10);
 
-    // 0 = live, 1 = disposed. Dispose() runs on the host's shutdown thread while requests are still in
-    // TryAcquire, so every read goes through Volatile.Read (IsDisposed) and the write is an Interlocked
-    // exchange; a plain bool field read twice in one method may legally be read once.
+    private readonly ConcurrentDictionary<string, Bucket> _buckets = new(StringComparer.Ordinal);
+    private readonly TimeProvider _clock = clock ?? TimeProvider.System;
+    private long _lastSweep = (clock ?? TimeProvider.System).GetTimestamp();
+
+    // Read by requests while the host's shutdown thread writes it.
     private int _disposed;
 
-    private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+    /// <summary>The number of buckets that are held now.</summary>
+    internal int Count => _buckets.Count;
 
     /// <inheritdoc/>
     public RateLimitDecision TryAcquire(string key, WebhookRateLimitOptions options)
     {
-        if (!options.IsEnabled || IsDisposed)
+        if (!options.IsEnabled || Volatile.Read(ref _disposed) != 0)
             return new RateLimitDecision(true, TimeSpan.Zero);
 
-        var (tokenLimit, tokensPerPeriod, period) = Parameters(options);
+        // An infinite rate has to stay a number.
+        var rate = Math.Min(options.PermitsPerSecond, int.MaxValue);
+        var capacity = Math.Max(1, options.BurstSize ?? Math.Ceiling(rate));
+        var now = _clock.GetTimestamp();
+        SweepWhenDue(now);
 
-        // Two attempts: a concurrent parameter change may dispose the bucket this call just read.
-        for (var attempt = 0; ; attempt++)
+        while (true)
         {
-            var bucket = _buckets.GetOrAdd(key, static (_, p) => Bucket.Create(p.tokenLimit, p.tokensPerPeriod, p.period), (tokenLimit, tokensPerPeriod, period));
-            if (bucket.TokenLimit != tokenLimit || bucket.TokensPerPeriod != tokensPerPeriod || bucket.Period != period)
+            var bucket = _buckets.GetOrAdd(key, static _ => new Bucket());
+            lock (bucket)
             {
-                var rebuilt = Bucket.Create(tokenLimit, tokensPerPeriod, period);
-                if (_buckets.TryUpdate(key, rebuilt, bucket))
+                // Swept between the two lines above. The next round makes a new one.
+                if (bucket.IsRemoved)
+                    continue;
+
+                bucket.Fill(rate, capacity, now, _clock);
+
+                // The sum of many small fractions may end just below a whole permit.
+                if (bucket.Permits >= 1 - 1e-9)
                 {
-                    DisposeQuietly(bucket.Limiter);
-                    bucket = rebuilt;
-                }
-                else
-                {
-                    DisposeQuietly(rebuilt.Limiter);
-                    continue;   // someone else replaced it; re-read
-                }
-            }
-
-            RateLimitLease lease;
-            try
-            {
-                lease = bucket.Limiter.AttemptAcquire(permitCount: 1);
-            }
-            catch (ObjectDisposedException) when (attempt == 0 || IsDisposed)
-            {
-                // Dispose() won the race after the entry check: fail open exactly like that check,
-                // instead of letting ObjectDisposedException escape into the request during shutdown.
-                if (IsDisposed)
+                    bucket.Permits = Math.Max(0, bucket.Permits - 1);
                     return new RateLimitDecision(true, TimeSpan.Zero);
+                }
 
-                continue;   // a concurrent parameter change disposed the bucket this call read; re-read once
-            }
-
-            using (lease)
-            {
-                if (lease.IsAcquired)
-                    return new RateLimitDecision(true, TimeSpan.Zero);
-
-                var retry = lease.TryGetMetadata(MetadataName.RetryAfter, out TimeSpan retryAfter)
-                    ? retryAfter
-                    : TimeSpan.FromSeconds(1);
-                return new RateLimitDecision(false, retry);
+                return new RateLimitDecision(false, TimeSpan.FromSeconds(Math.Min((1 - bucket.Permits) / rate, TimeSpan.SecondsPerDay * 365)));
             }
         }
     }
 
-    // Whole tokens only, so a rate with a fraction gets a longer period: 0.1 per second is one in ten seconds, 1.5 are two in 1.33 seconds.
-    private static (int TokenLimit, int TokensPerPeriod, TimeSpan Period) Parameters(WebhookRateLimitOptions options)
+    // O(buckets), by one caller every ten seconds.
+    private void SweepWhenDue(long now)
     {
-        var tokensPerPeriod = Math.Max(1, (int)Math.Ceiling(options.PermitsPerSecond));
-        // The limiter throws outside of these bounds, which would answer every delivery with 500. A timer takes 49 days at most.
-        var seconds = Math.Clamp(tokensPerPeriod / options.PermitsPerSecond, 1, TimeSpan.SecondsPerDay * 40);
-        return (Math.Max(1, options.BurstSize ?? tokensPerPeriod), tokensPerPeriod, TimeSpan.FromSeconds(seconds));
+        var last = Volatile.Read(ref _lastSweep);
+        if (_clock.GetElapsedTime(last, now) < SweepInterval || Interlocked.CompareExchange(ref _lastSweep, now, last) != last)
+            return;
+
+        foreach (var entry in _buckets)
+        {
+            lock (entry.Value)
+            {
+                entry.Value.Fill(entry.Value.Rate, entry.Value.Capacity, now, _clock);
+                if (entry.Value.Permits >= entry.Value.Capacity)
+                {
+                    entry.Value.IsRemoved = true;
+                    _buckets.TryRemove(entry);
+                }
+            }
+        }
     }
 
-    private static void DisposeQuietly(TokenBucketRateLimiter limiter)
-    {
-        // Dispose path: any exception (incl. OCE) must not break the request or shutdown.
-        try { limiter.Dispose(); } catch (Exception ex) when (ex is not null) { /* swallow */ }
-    }
-
-    /// <summary>Disposes every internal limiter; further calls are no-ops.</summary>
+    /// <summary>From now on every call is allowed: a host that shuts down does not refuse deliveries for it.</summary>
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        foreach (var bucket in _buckets.Values)
-        {
-            DisposeQuietly(bucket.Limiter);
-        }
+        Interlocked.Exchange(ref _disposed, 1);
         _buckets.Clear();
     }
 
-    /// <summary>A limiter plus the parameters it was built with, so a parameter change is detectable.</summary>
-    private sealed record Bucket(int TokenLimit, int TokensPerPeriod, TimeSpan Period, TokenBucketRateLimiter Limiter)
+    /// <summary>What is left for one key. Every access holds the lock on it.</summary>
+    private sealed class Bucket
     {
-        public static Bucket Create(int tokenLimit, int tokensPerPeriod, TimeSpan period) => new(
-            tokenLimit,
-            tokensPerPeriod,
-            period,
-            new TokenBucketRateLimiter(new TokenBucketRateLimiterOptions
+        private long _filledAt;
+
+        public double Rate { get; private set; }
+
+        public double Capacity { get; private set; }
+
+        public double Permits { get; set; }
+
+        public bool IsRemoved { get; set; }
+
+        public void Fill(double rate, double capacity, long now, TimeProvider clock)
+        {
+            if (Rate != rate || Capacity != capacity)
             {
-                TokenLimit = tokenLimit,
-                QueueLimit = 0,
-                ReplenishmentPeriod = period,
-                TokensPerPeriod = tokensPerPeriod,
-                AutoReplenishment = true,
-            }));
+                (Rate, Capacity, Permits, _filledAt) = (rate, capacity, capacity, now);
+                return;
+            }
+
+            // Another request may have come here first with a later time.
+            if (now > _filledAt)
+            {
+                Permits = Math.Min(capacity, Permits + (clock.GetElapsedTime(_filledAt, now).TotalSeconds * rate));
+                _filledAt = now;
+            }
+        }
     }
 }

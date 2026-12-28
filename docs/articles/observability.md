@@ -242,20 +242,22 @@ LogEvents.ParkTimedOut                       = 3049   // a run is ended because 
 // Webhook hardening pipeline EventIds (4000–4099 reserved, v1.25+). These are emitted by the internal
 // FlowOrchestrator.Dashboard.Webhooks.Logging.WebhookLog — there is no public constant class, so filter
 // on EventId.Id. Names below are descriptive only.
-WebhookReceived               = 4000   // every receive — info
+WebhookReceived               = 4000   // reserved
 SignatureRejected             = 4001   // HMAC mismatch / malformed header — warning
 ReplayRejected                = 4002   // skew or nonce reused — warning
 RateLimited                   = 4003   // token bucket empty — warning
-PayloadTooLarge               = 4004   // body cap exceeded — warning
+PayloadTooLarge               = 4004   // body cap exceeded, once a minute at the most — warning
 IpDenied                      = 4005   // CIDR allow/deny miss — warning
 SecretInvalid                 = 4006   // legacy X-Webhook-Key / bearer-secret mismatch — warning
 DeliveryAccepted              = 4007   // run dispatched — info
 RejectionStoreFailed          = 4008   // DLQ write failed — warning
-ReplayStoreFailed             = 4009   // replay store error — warning
+ReplayStoreFailed             = 4009   // reserved
 RotationUsedPreviousKey       = 4010   // accepted with rotated-out key — info
 ConflictingKeyFields          = 4011   // both webhookHmacKey and webhookSecret configured — warning
 SignatureSchemeUnknown        = 4012   // webhookSignatureScheme names a scheme nothing can verify — error
-TriggerMisconfigured          = 4015   // a key that nothing checks, or an IP list that cannot be read (2.4) — error
+TriggerMisconfigured          = 4015   // a key that nothing checks, or an IP list or limit that cannot be read (2.4) — error
+FlowDisabled                  = 4016   // delivery to a disabled flow, once a minute at the most (2.4) — warning
+HostVerifierFailed            = 4017   // Audit: your own verifier threw after another gate had objected (2.4) — warning
 
 // Dashboard API storage events (4200–4299 reserved, 2.0.1+), emitted by the internal DashboardStorageLog.
 ParksNotWoken                 = 4210   // a cancelled run's parked steps could not be made due at once; it ends a little later (2.2) — warning

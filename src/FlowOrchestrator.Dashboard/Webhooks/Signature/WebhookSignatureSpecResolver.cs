@@ -67,7 +67,6 @@ internal static class WebhookSignatureSpecResolver
             HeaderValuePrefix = GetString(inputs, "webhookHeaderValuePrefix"),
             CustomStrategyName = GetString(inputs, "webhookCustomStrategyName"),
             RequireTimestamp = GetBool(inputs, "webhookRequireTimestamp"),
-            AcceptMultipleSignatures = GetBool(inputs, "webhookAcceptMultipleSignatures"),
             IgnoreMalformedEntries = GetBool(inputs, "webhookIgnoreMalformedSignatureEntries"),
         };
     }
@@ -96,6 +95,7 @@ internal static class WebhookSignatureSpecResolver
         {
             IReadOnlyList<string> list => list,
             IEnumerable<string> seq => seq.ToArray(),
+            IEnumerable<object?> seq => seq.OfType<string>().ToArray(),   // a list from a JSON manifest
             string single => new[] { single },
             _ => null,
         };

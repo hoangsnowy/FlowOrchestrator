@@ -4,11 +4,15 @@ using System.Security.Cryptography;
 using System.Text;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Execution;
+using FlowOrchestrator.Core.Observability;
 using FlowOrchestrator.Core.Storage;
 using FlowOrchestrator.Dashboard.Webhooks;
+using FlowOrchestrator.Dashboard.Webhooks.Network;
 using FlowOrchestrator.Dashboard.Webhooks.Signature;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace FlowOrchestrator.Dashboard.Tests;
@@ -23,6 +27,8 @@ public sealed class WebhookDocumentedGateTests
     {
         public List<(int Id, string Text)> Lines { get; } = [];
 
+        public Action<int>? OnLine { get; init; }
+
         public ILogger CreateLogger(string categoryName) => this;
 
         public IDisposable? BeginScope<TState>(TState state)
@@ -36,6 +42,8 @@ public sealed class WebhookDocumentedGateTests
             {
                 Lines.Add((eventId.Id, formatter(state, exception)));
             }
+
+            OnLine?.Invoke(eventId.Id);
         }
 
         public void Dispose()
@@ -83,7 +91,7 @@ public sealed class WebhookDocumentedGateTests
     [Theory]
     [InlineData("webhookReplayToleranceSeconds", 300)]
     [InlineData("webhookIpAllowList", "203.0.113.0/24")]
-    [InlineData("webhookRateLimitPermitsPerSecond", 1)]
+    [InlineData("webhookRateLimitPermitsPerSecond", 0.001)]
     public async Task Audit_accepts_a_signed_delivery_that_another_gate_objects_to_also_with_the_key_in_webhookSecret(string gate, object value)
     {
         // Arrange - the same body twice within a second, from an address that is not on the list: a replay, a miss, and one too many.
@@ -163,7 +171,8 @@ public sealed class WebhookDocumentedGateTests
         { "webhookReplayToleranceSeconds", 0.5 },
         { "webhookReplayToleranceSeconds", TimeSpan.FromMinutes(5) },
         { "webhookRateLimitPermitsPerSecond", "ten" },
-        { "webhookRateLimitPermitsPerSecond", -1 },
+        { "webhookRateLimitPermitsPerSecond", double.NaN },
+        { "webhookReplayToleranceSeconds", -1 },
         { "webhookRateLimitBurstSize", "many" },
         { "webhookRateLimitPerIp", "yes" },
     };
@@ -214,6 +223,316 @@ public sealed class WebhookDocumentedGateTests
         Assert.Equal((HttpStatusCode.Forbidden, HttpStatusCode.RequestEntityTooLarge), (toDisabledFlow, tooLarge));
         Assert.Contains(log.Lines, l => l.Id == 4016);
         Assert.Contains(log.Lines, l => l.Id == 4004);
+    }
+
+    [Fact]
+    public async Task Deliveries_that_are_turned_away_early_are_all_counted_and_logged_once_a_minute()
+    {
+        // Arrange - nothing limits these requests, so a line for each would let everybody fill the log.
+        var log = new Log();
+        var flow = Flow();
+        var flowId = flow.Id.ToString();
+        var counted = new System.Collections.Concurrent.ConcurrentBag<string>();
+        using var listener = new System.Diagnostics.Metrics.MeterListener();
+        listener.InstrumentPublished = (instrument, l) => { if (instrument.Name is "webhook_received_total" or "webhook_rejected_total") l.EnableMeasurementEvents(instrument); };
+        listener.SetMeasurementEventCallback<long>((instrument, _, tags, _) =>
+        {
+            var all = tags.ToArray().ToDictionary(t => t.Key, t => t.Value?.ToString());
+            if (all["flow"] == flowId)
+                counted.Add($"{instrument.Name}:{all.GetValueOrDefault("reason") ?? all.GetValueOrDefault("result")}");
+        });
+        listener.Start();
+        using var server = Server(flow, WebhookEnforcementMode.Enforce, s => s.AddLogging(b => b.AddProvider(log)).AddSingleton<FlowOrchestratorTelemetry>(), isEnabled: false);
+
+        // Act
+        for (var i = 0; i < 3; i++)
+            await SendAsync(server, "{}");
+
+        // Assert
+        Assert.Single(log.Lines, l => l.Id == 4016);
+        Assert.Equal(["webhook_received_total:rejected 3", "webhook_rejected_total:flow_disabled 3"], counted.GroupBy(c => c).Select(c => $"{c.Key} {c.Count()}").Order());
+    }
+
+    public static TheoryData<string, object?, string, object?> LimitsThatAreOff() => new()
+    {
+        { "webhookRateLimitPermitsPerSecond", 0, "webhookRateLimitBurstSize", 0 },
+        { "webhookRateLimitPermitsPerSecond", -1, "webhookRateLimitBurstSize", null },
+        { "webhookRateLimitPermitsPerSecond", "", "webhookRateLimitBurstSize", " " },
+        { "webhookReplayToleranceSeconds", "", "webhookRateLimitPerIp", "" },
+        { "webhookRateLimitPermitsPerSecond", double.PositiveInfinity, "webhookRateLimitPerIp", 0 },
+        { "webhookRateLimitPermitsPerSecond", 5, "webhookRateLimitBurstSize", 2.5m },
+    };
+
+    [Theory]
+    [MemberData(nameof(LimitsThatAreOff))]
+    public async Task Limit_that_was_always_read_as_off_or_not_set_does_not_stop_the_host(string first, object? a, string second, object? b)
+    {
+        // Arrange
+        using var server = Server(Flow((first, a), (second, b)), WebhookEnforcementMode.Enforce);
+
+        // Act
+        var status = await SendAsync(server, "{}");
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, status);
+    }
+
+    [Fact]
+    public async Task Off_mode_does_not_look_at_limits()
+    {
+        // Arrange
+        using var server = Server(Flow(("webhookReplayToleranceSeconds", "5m"), ("webhookRateLimitPerIp", "yes")), WebhookEnforcementMode.Off);
+
+        // Act
+        var status = await SendAsync(server, "{}");
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, status);
+    }
+
+    [Theory]
+    [InlineData(0.5)]
+    [InlineData(-1.0)]
+    [InlineData(double.NaN)]
+    [InlineData("5m")]
+    public async Task Tolerance_that_the_startup_check_has_not_seen_leaves_that_of_the_host_in_force(object tolerance)
+    {
+        // Arrange - the registry is filled after the dashboard was mapped.
+        var log = new Log();
+        using var server = DashboardTestServer.WithServices(s =>
+        {
+            s.AddLogging(b => b.AddProvider(log));
+            s.AddFlowDashboard(o => o.UseWebhookSecurity(w => w.UseEnforcementMode(WebhookEnforcementMode.Enforce).UseReplayProtection(300)));
+        });
+        var flow = Flow(("webhookReplayToleranceSeconds", tolerance));
+        server.Flows = new FlowRegistry([flow]);
+
+        // Act - without a timestamp, which the protection of the host asks for.
+        var statuses = new[] { await SendAsync(server, "{}"), await SendAsync(server, "{}") };
+
+        // Assert
+        Assert.Equal([HttpStatusCode.Conflict, HttpStatusCode.Conflict], statuses);
+        Assert.Contains("webhookReplayToleranceSeconds", Assert.Single(log.Lines, l => l.Id == 4015).Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task PerIp_and_burst_of_a_trigger_change_the_limit_of_the_host()
+    {
+        // Arrange - they were ignored without a rate on the trigger.
+        void Limit(IServiceCollection s) => s.Configure<FlowDashboardOptions>(o => o.UseWebhookSecurity(w => w.UseRateLimit(0.001, burstSize: 1)));
+        using var shared = Server(Flow(), WebhookEnforcementMode.Enforce, Limit);
+        using var perIp = Server(Flow(("webhookRateLimitPerIp", true)), WebhookEnforcementMode.Enforce, Limit);
+        using var burst = Server(Flow(("webhookRateLimitBurstSize", 2)), WebhookEnforcementMode.Enforce, Limit);
+
+        // Act
+        async Task<string> SendTwo(DashboardTestServer server) =>
+            $"{(int)await SendAsync(server, "{}", ("X-Forwarded-For", "203.0.113.1"))} {(int)await SendAsync(server, "{}", ("X-Forwarded-For", "203.0.113.2"))}";
+
+        // Assert
+        Assert.Equal(("200 429", "200 200", "200 200"), (await SendTwo(shared), await SendTwo(perIp), await SendTwo(burst)));
+    }
+
+    private sealed class NoVerifier : IWebhookSignatureVerifier
+    {
+        public WebhookSignatureResult Verify(WebhookSignatureContext context) => WebhookSignatureResult.Failure(WebhookSignatureFailureReason.DigestMismatch);
+    }
+
+    [Theory]
+    [InlineData("acme", HttpStatusCode.OK)]
+    [InlineData("Acme", HttpStatusCode.Unauthorized)]
+    public async Task Of_two_verifiers_that_differ_in_case_the_one_that_is_named_decides(string scheme, HttpStatusCode expected)
+    {
+        // Arrange
+        using var server = Server(Flow(("webhookSignatureScheme", scheme)), WebhookEnforcementMode.Enforce, s => s.AddWebhookSignatureVerifier<YesVerifier>("acme").AddWebhookSignatureVerifier<NoVerifier>("Acme"));
+
+        // Act
+        var status = await SendAsync(server, "{}");
+
+        // Assert
+        Assert.Equal(expected, status);
+    }
+
+    private sealed class CountingVerifier(CountingVerifier.Calls calls) : IWebhookSignatureVerifier
+    {
+        public sealed class Calls
+        {
+            public int Count;
+        }
+
+        public WebhookSignatureResult Verify(WebhookSignatureContext context)
+        {
+            Interlocked.Increment(ref calls.Count);
+            throw new InvalidOperationException("no header");
+        }
+    }
+
+    [Theory]
+    [InlineData(null, HttpStatusCode.OK, 0)]
+    [InlineData(Key, HttpStatusCode.Unauthorized, 1)]
+    public async Task Audit_does_not_bother_the_verifier_of_the_host_after_an_objection_unless_a_shared_key_depends_on_it(string? secret, HttpStatusCode expected, int calls)
+    {
+        // Arrange - the verifier may call a key vault, and may throw at a delivery that Enforce would never have shown it.
+        var counter = new CountingVerifier.Calls();
+        var inputs = new List<(string, object?)> { ("webhookSignatureScheme", "Acme"), ("webhookIpAllowList", "203.0.113.0/24") };
+        if (secret is not null)
+            inputs.Add(("webhookSecret", secret));
+        using var server = Server(Flow([.. inputs]), WebhookEnforcementMode.Audit, s => s.AddSingleton(counter).AddWebhookSignatureVerifier<CountingVerifier>("Acme"));
+
+        // Act
+        var status = await SendAsync(server, "{}", ("X-Forwarded-For", "198.51.100.9"));
+
+        // Assert
+        Assert.Equal((expected, calls), (status, counter.Count));
+    }
+
+    [Fact]
+    public void Scoped_delivery_log_of_the_host_does_not_stop_the_start_in_Development()
+    {
+        // Arrange
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Development" });
+        builder.Services.AddSingleton(new FlowRegistry([])).AddSingleton(Substitute.For<IFlowStore>());
+        builder.Services.AddScoped(_ => Substitute.For<IWebhookRejectionStore>());
+        builder.Services.AddFlowDashboard();
+        builder.Host.UseDefaultServiceProvider(o => (o.ValidateScopes, o.ValidateOnBuild) = (true, false));
+        var app = builder.Build();
+
+        // Act
+        var ex = Record.Exception(() => app.MapFlowDashboard());
+
+        // Assert
+        Assert.Null(ex);
+    }
+
+    [Fact]
+    public async Task Twilio_signs_the_hash_of_a_body_that_is_no_form()
+    {
+        // Arrange - for JSON only the URL is signed, and it has the hash of the body. Nothing compared it, so a signature that somebody had seen was good for any body.
+        const string body = """{"MessageStatus":"delivered"}""";
+        using var server = Server(Flow(("webhookHmacKey", Key), ("webhookSignatureScheme", "Twilio")), WebhookEnforcementMode.Enforce,
+            s => s.Configure<FlowDashboardOptions>(o => o.UseWebhookSecurity(w => w.AllowLegacySha1())));
+        var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(body)));
+
+        async Task<HttpStatusCode> SendSignedAsync(string query, string content, string type = "application/json")
+        {
+            var path = "/flows/api/webhook/orders" + query;
+            using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = new StringContent(content, Encoding.UTF8, type) };
+            request.Headers.Add("X-Twilio-Signature", Convert.ToBase64String(HMACSHA1.HashData(Encoding.UTF8.GetBytes(Key), Encoding.UTF8.GetBytes($"{server.Client.BaseAddress!.ToString().TrimEnd('/')}{path}{(type == "application/json" ? "" : "ab")}"))));
+            using var response = await server.Client.SendAsync(request);
+            return response.StatusCode;
+        }
+
+        // Act
+        var genuine = await SendSignedAsync($"?bodySHA256={hash}", body);
+        var otherBody = await SendSignedAsync($"?bodySHA256={hash}", body.Replace("delivered", "failed", StringComparison.Ordinal));
+        var withoutHash = await SendSignedAsync("", body);
+        var form = await SendSignedAsync("", "a=b", "application/x-www-form-urlencoded");
+
+        // Assert
+        Assert.Equal((HttpStatusCode.OK, HttpStatusCode.Unauthorized, HttpStatusCode.Unauthorized, HttpStatusCode.OK), (genuine, otherBody, withoutHash, form));
+    }
+
+    private static readonly byte[] _svixKey = Encoding.UTF8.GetBytes("0123456789abcdef01234567");
+
+    private static (string, string)[] SvixHeaders(string body, string id) =>
+    [
+        ("svix-id", id), ("svix-timestamp", Now), ("svix-signature", "v1a,AAAA v1," + Convert.ToBase64String(HMACSHA256.HashData(_svixKey, Encoding.UTF8.GetBytes($"{id}.{Now}.{body}")))),
+    ];
+
+    private static readonly string Now = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Svix_recipes_of_the_documentation_work(bool perTrigger)
+    {
+        // Arrange - both ways: described in the trigger, and once for the host.
+        const string body = """{"type":"user.created"}""";
+        var key = "whsec_" + Convert.ToBase64String(_svixKey);
+        var flow = perTrigger
+            ? Flow(
+                ("webhookHmacKey", key), ("webhookHmacKeyEncoding", "Base64"), ("webhookSignatureScheme", "Custom"), ("webhookSignatureHeader", "svix-signature"), ("webhookSignatureEncoding", "Base64"),
+                ("webhookSignatureMultiValueDelimiter", " "), ("webhookSignatureKeyValueSeparator", ","), ("webhookSignatureValueKey", "v1"), ("webhookIgnoreMalformedSignatureEntries", true),
+                ("webhookMessageIdHeader", "svix-id"), ("webhookTimestampHeader", "svix-timestamp"), ("webhookSignedPayloadStrategy", "MessageIdTimestampBody"), ("webhookReplayToleranceSeconds", 300))
+            : Flow(("webhookHmacKey", key), ("webhookSignatureScheme", "Svix"), ("webhookReplayToleranceSeconds", 300));
+        using var server = Server(flow, WebhookEnforcementMode.Enforce, s => s.Configure<FlowDashboardOptions>(o => o.UseWebhookSecurity(sec =>
+            sec.RegisterScheme("Svix", PartnerSchemeRegistry.TryGet(WebhookSignatureScheme.StandardWebhooks)! with { HeaderName = "svix-signature", TimestampHeaderName = "svix-timestamp", MessageIdHeaderName = "svix-id" }))));
+
+        // Act
+        var genuine = await SendAsync(server, body, SvixHeaders(body, "msg_1"));
+        var again = await SendAsync(server, body, SvixHeaders(body, "msg_1"));
+        var forged = await SendAsync(server, "{}", SvixHeaders(body, "msg_2"));
+
+        // Assert
+        Assert.Equal((HttpStatusCode.OK, HttpStatusCode.Conflict, HttpStatusCode.Unauthorized), (genuine, again, forged));
+    }
+
+    [Fact]
+    public async Task Lemon_Squeezy_recipe_of_the_documentation_works()
+    {
+        // Arrange
+        const string body = """{"meta":{"event_name":"order_created"}}""";
+        using var server = Server(Flow(("webhookHmacKey", Key), ("webhookSignatureScheme", "Custom"), ("webhookSignatureHeader", "X-Signature"), ("webhookReplayToleranceSeconds", 300)), WebhookEnforcementMode.Enforce);
+
+        // Act
+        var genuine = await SendAsync(server, body, ("X-Signature", Hex(body)));
+        var forged = await SendAsync(server, "{}", ("X-Signature", Hex(body)));
+
+        // Assert
+        Assert.Equal((HttpStatusCode.OK, HttpStatusCode.Unauthorized), (genuine, forged));
+    }
+
+    [Fact]
+    public async Task Dropbox_handshake_of_the_documentation_stands_beside_the_endpoint()
+    {
+        // Arrange
+        var flow = Flow(("webhookSlug", "dropbox-events"));
+        using var server = DashboardTestServer.WithServices(
+            s => s.AddFlowDashboard(),
+            mapBeside: app => app.MapGet("/flows/api/webhook/dropbox-events", (HttpContext http, string challenge) =>
+            {
+                http.Response.Headers.XContentTypeOptions = "nosniff";
+                return Results.Text(challenge);
+            }));
+        server.Flows = new FlowRegistry([flow]);
+
+        // Act
+        var answer = await server.Client.GetStringAsync("/flows/api/webhook/dropbox-events?challenge=abc");
+        using var delivery = await server.Client.PostAsync("/flows/api/webhook/dropbox-events", new StringContent("{}", Encoding.UTF8, "application/json"));
+
+        // Assert
+        Assert.Equal("abc", answer);
+        Assert.Equal(HttpStatusCode.OK, delivery.StatusCode);
+    }
+
+    [Fact]
+    public async Task Row_of_an_accepted_delivery_that_cannot_be_written_is_reported()
+    {
+        // Arrange - the caller does not wait for it, so nobody heard of the failure.
+        var reported = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var log = new Log { OnLine = id => { if (id == 4008) reported.TrySetResult(); } };
+        var store = Substitute.For<IWebhookRejectionStore>();
+        store.WriteAsync(Arg.Any<WebhookRejectionRecord>(), Arg.Any<CancellationToken>()).Returns(ValueTask.FromException(new InvalidOperationException("permission denied")));
+        using var server = Server(Flow(), WebhookEnforcementMode.Enforce, s => { s.AddLogging(b => b.AddProvider(log)); s.AddSingleton(store); });
+
+        // Act
+        var status = await SendAsync(server, "{}");
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, status);
+        await reported.Task.WaitAsync(TimeSpan.FromSeconds(30));
+    }
+
+    [Fact]
+    public void Presets_have_the_addresses_that_the_providers_publish()
+    {
+        // Arrange - one address from each published list of December 2026 that the presets did not have.
+        (string Preset, string Address)[] expected = [("github", "9.234.106.50"), ("stripe", "3.69.109.8"), ("shopify", "23.227.58.10"), ("atlassian", "185.166.140.5"), ("bitbucket", "34.199.54.113")];
+
+        // Act
+        var missing = expected.Where(e => !KnownPublisherCidrs.TryGet(e.Preset)!.Any(cidr => IPNetwork.Parse(cidr).Contains(IPAddress.Parse(e.Address))));
+
+        // Assert
+        Assert.Empty(missing);
     }
 
     [Fact]

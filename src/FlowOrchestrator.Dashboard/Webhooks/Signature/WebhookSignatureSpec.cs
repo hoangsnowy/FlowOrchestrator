@@ -77,7 +77,7 @@ public sealed record WebhookSignatureSpec
     /// <summary>When <see langword="true"/> the verifier rejects the request if no timestamp is present.</summary>
     public bool RequireTimestamp { get; init; }
 
-    /// <summary>Allow processing more than one signature value from the header (Stripe).</summary>
+    /// <summary>Has no effect: every signature in the header is checked, whatever this says. Kept for source compatibility.</summary>
     public bool AcceptMultipleSignatures { get; init; }
 
     /// <summary>

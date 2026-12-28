@@ -102,8 +102,9 @@ public sealed class DashboardTestServer : IDisposable
     /// <param name="registerDashboard">Registers the dashboard and any extra services.</param>
     /// <returns>The started server.</returns>
     /// <param name="environmentName">Host environment; defaults to <see cref="Environments.Development"/>.</param>
-    public static DashboardTestServer WithServices(Action<IServiceCollection> registerDashboard, string? environmentName = null)
-        => new(registerDashboard, environmentName ?? Environments.Development);
+    /// <param name="mapBeside">Maps endpoints of the host beside the dashboard.</param>
+    public static DashboardTestServer WithServices(Action<IServiceCollection> registerDashboard, string? environmentName = null, Action<WebApplication>? mapBeside = null)
+        => new(registerDashboard, environmentName ?? Environments.Development, mapBeside);
 
     /// <summary>Spins up the dashboard in the given host environment, e.g. <see cref="Environments.Production"/>.</summary>
     /// <param name="environmentName">Host environment name.</param>
@@ -118,7 +119,7 @@ public sealed class DashboardTestServer : IDisposable
                 services.AddFlowDashboard();
         }, environmentName);
 
-    private DashboardTestServer(Action<IServiceCollection> registerDashboard, string environmentName)
+    private DashboardTestServer(Action<IServiceCollection> registerDashboard, string environmentName, Action<WebApplication>? mapBeside = null)
     {
         // Configure Hangfire in-memory so any background job infrastructure works during tests.
         GlobalConfiguration.Configuration.UseInMemoryStorage();
@@ -155,6 +156,7 @@ public sealed class DashboardTestServer : IDisposable
 
         _app = builder.Build();
         _app.MapFlowDashboard("/flows");
+        mapBeside?.Invoke(_app);
         _app.StartAsync().GetAwaiter().GetResult();
     }
 
