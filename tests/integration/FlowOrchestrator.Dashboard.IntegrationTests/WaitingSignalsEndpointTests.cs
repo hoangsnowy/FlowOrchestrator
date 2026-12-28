@@ -95,27 +95,39 @@ public sealed class WaitingSignalsEndpointTests
         await server.FlowOrchestrator.Received(2).TriggerAsync(Arg.Is<ITriggerContext>(c => c.PrincipalId == "ops" && c.RunId == Guid.Empty), Arg.Any<CancellationToken>());
     }
 
-    [Theory]
-    [InlineData("""{"signalName":"@triggerBody()?.approvalToken"}""", "***redacted***")]
-    [InlineData("""{"signalName":" @steps('a').output"}""", "***redacted***")]
-    [InlineData("not json", "***redacted***")]
-    [InlineData(null, "***redacted***")]
-    [InlineData("""{"signalName":"tok-7"}""", "tok-7")]
-    [InlineData("""{}""", "tok-7")]
-    public async Task Viewer_does_not_get_the_value_of_an_expression(string? inputs, string expected)
+    public static TheoryData<object?, bool> Names() => new()
     {
-        // Arrange - the run page masks the payload that it comes from.
+        { "@triggerBody()?.approvalToken", false },
+        { " @steps('a').output", false },
+        { "tok-7", true },
+        { null, true },
+    };
+
+    [Theory]
+    [MemberData(nameof(Names))]
+    public async Task Viewer_gets_a_name_that_the_manifest_has_and_not_the_value_of_an_expression(object? name, bool isShown)
+    {
+        // Arrange - a step that has looked for its signal once has the name as a plain text in its recorded inputs, whatever the manifest says.
         var signals = Substitute.For<IFlowSignalStore>();
         signals.GetWaiterAsync(RunId, "approve", Arg.Any<CancellationToken>()).Returns(new FlowSignalWaiter { RunId = RunId, StepKey = "approve", SignalName = "tok-7" });
+        var flowId = Guid.NewGuid();
+        var flow = Substitute.For<IFlowDefinition>();
+        flow.Id.Returns(flowId);
+        flow.Manifest.Returns(new FlowManifest { Steps = new StepCollection { ["approve"] = new StepMetadata { Type = "WaitForSignal", Inputs = new Dictionary<string, object?> { ["signalName"] = name } } } });
         using var server = DashboardTestServer.WithServices(s => { s.AddSingleton(signals); s.AddFlowDashboard(); }, environmentName: "Production");
+        server.Flows = new FlowRegistry([flow]);
         var step = Step("approve", "Pending");
-        step.InputJson = inputs;
-        server.FlowRunStore.GetRunDetailAsync(RunId).Returns(new FlowRunRecord { Id = RunId, Status = "Running", StartedAt = DateTimeOffset.UtcNow, Steps = [step] });
+        step.InputJson = """{"signalName":"tok-7","timeoutSeconds":30}""";
+        step.ErrorMessage = "Signal 'tok-7' not received within 30s.";
+        server.FlowRunStore.GetRunDetailAsync(RunId).Returns(new FlowRunRecord { Id = RunId, FlowId = flowId, Status = "Running", StartedAt = DateTimeOffset.UtcNow, Steps = [step] });
 
         // Act
         var waiting = await server.Client.GetFromJsonAsync<JsonElement>($"/flows/api/runs/{RunId}/signals");
+        var pages = await Task.WhenAll(new[] { "", "/steps", "/events" }.Select(path => server.Client.GetStringAsync($"/flows/api/runs/{RunId}{path}")));
 
         // Assert
-        Assert.Equal(expected, Assert.Single(waiting.EnumerateArray()).GetProperty("signalName").GetString());
+        Assert.Equal(isShown ? "tok-7" : "***redacted***", Assert.Single(waiting.EnumerateArray()).GetProperty("signalName").GetString());
+        Assert.All(pages, page => Assert.DoesNotContain("tok-7", page, StringComparison.Ordinal));
+        Assert.Contains("timeoutSeconds", pages[0], StringComparison.Ordinal);
     }
 }

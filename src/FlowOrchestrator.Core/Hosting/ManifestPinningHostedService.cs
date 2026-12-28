@@ -59,7 +59,7 @@ internal sealed class ManifestPinningHostedService : IHostedLifecycleService
 
         foreach (var flow in _flows.Flows)
         {
-            ReportUnreadableClauses(flow, flow.Manifest.Steps);
+            ReportUnreadableClauses(flow, flow.Manifest.Steps, StepKeys(flow.Manifest.Steps).ToHashSet(StringComparer.OrdinalIgnoreCase));
         }
 
         if (!options.Enabled)
@@ -131,14 +131,17 @@ internal sealed class ManifestPinningHostedService : IHostedLifecycleService
     /// <inheritdoc/>
     public Task StoppedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
+    private static IEnumerable<string> StepKeys(StepCollection steps)
+        => steps.SelectMany(static step => step.Value is LoopStepMetadata loop ? StepKeys(loop.Steps).Prepend(step.Key) : [step.Key]);
+
     // A warning and no error: such a flow has always started, and its other steps run.
-    private void ReportUnreadableClauses(IFlowDefinition flow, StepCollection steps)
+    private void ReportUnreadableClauses(IFlowDefinition flow, StepCollection steps, HashSet<string> keys)
     {
         foreach (var (key, step) in steps)
         {
             foreach (var condition in step.RunAfter.Values)
             {
-                if (!string.IsNullOrWhiteSpace(condition?.When) && BooleanExpressionEvaluator.FindError(condition.When) is { } problem)
+                if (!string.IsNullOrWhiteSpace(condition?.When) && BooleanExpressionEvaluator.FindError(condition.When, step => step.Contains('.', StringComparison.Ordinal) || keys.Contains(step)) is { } problem)
                 {
                     HostingLog.WhenClauseUnreadable(_logger, key, flow.DisplayName(), flow.Id, problem);
                 }
@@ -146,7 +149,7 @@ internal sealed class ManifestPinningHostedService : IHostedLifecycleService
 
             if (step is LoopStepMetadata loop)
             {
-                ReportUnreadableClauses(flow, loop.Steps);
+                ReportUnreadableClauses(flow, loop.Steps, keys);
             }
         }
     }

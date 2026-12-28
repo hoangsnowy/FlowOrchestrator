@@ -291,7 +291,12 @@ internal sealed class HmacSignatureVerifier : IWebhookSignatureVerifier
     {
         var query = url.IndexOf('?', StringComparison.Ordinal);
         if (query < 0 || !Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(url[query..]).TryGetValue("bodySHA256", out var hashes))
-            return context.FormFields is not null || context.Body.IsEmpty;
+        {
+            // The signed text has no separators: the hash of a signed URL can be moved into a form that gives the same text.
+            return context.FormFields is { } fields
+                ? !SignedPayloadBuilder.UrlPlusSortedForm(url, fields).AsSpan().ContainsHashOfBody()
+                : context.Body.IsEmpty;
+        }
 
         return hashes is [{ Length: 64 } hash]
             && CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(hash.ToLowerInvariant()), Encoding.ASCII.GetBytes(Convert.ToHexStringLower(SHA256.HashData(context.Body.Span))));
@@ -476,5 +481,25 @@ internal sealed class HmacSignatureVerifier : IWebhookSignatureVerifier
         {
             return false;
         }
+    }
+}
+
+/// <summary>Looks for the hash of a body in a signed text.</summary>
+file static class SignedTextExtensions
+{
+    private const int HexLength = 64;
+
+    /// <summary>Whether the text has <c>bodySHA256=</c> and 64 hexadecimal digits after it, at any place.</summary>
+    public static bool ContainsHashOfBody(this Span<byte> text)
+    {
+        var rest = Encoding.UTF8.GetString(text).AsSpan();
+        for (var at = rest.IndexOf("bodySHA256=", StringComparison.OrdinalIgnoreCase); at >= 0; at = rest.IndexOf("bodySHA256=", StringComparison.OrdinalIgnoreCase))
+        {
+            rest = rest[(at + "bodySHA256=".Length)..];
+            if (rest.Length >= HexLength && !rest[..HexLength].ContainsAnyExcept("0123456789abcdefABCDEF"))
+                return true;
+        }
+
+        return false;
     }
 }

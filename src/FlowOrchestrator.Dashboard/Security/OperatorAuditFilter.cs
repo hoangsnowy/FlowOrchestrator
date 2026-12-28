@@ -33,10 +33,18 @@ internal sealed class OperatorAuditFilter(ILogger? logger) : IEndpointFilter
         {
             var http = context.HttpContext;
             var access = http.Items[DashboardAccess.ItemKey] as DashboardAccess ?? DashboardAccess.Unprotected;
-            DashboardAuthLog.OperatorAction(logger, OneLine(access.UserName ?? "anonymous"), access.Method, http.Request.Method, OneLine(http.Request.Path.Value ?? "/"), outcome);
+            DashboardAuthLog.OperatorAction(logger, outcome, OneLine(access.UserName ?? "anonymous").Replace('\'', '_'), access.Method, http.Request.Method, OneLine(http.Request.Path.Value ?? "/"));
         }
     }
 
-    // The path is decoded, and the name comes from a token: neither may start a line of its own in the log.
-    private static string OneLine(string value) => value.Replace('\r', '_').Replace('\n', '_');
+    // The path is decoded, and the name comes from a token: neither may start a line of its own in the log, nor send commands to a terminal. The path is last in the line, so that it cannot
+    // pretend to be another part of it.
+    private static string OneLine(string value)
+        => string.Create(value.Length, value, static (line, text) =>
+        {
+            for (var i = 0; i < line.Length; i++)
+            {
+                line[i] = char.IsControl(text[i]) || text[i] is '\u2028' or '\u2029' ? '_' : text[i];
+            }
+        }).Replace('\r', '_').Replace('\n', '_');
 }

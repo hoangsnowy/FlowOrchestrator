@@ -438,11 +438,13 @@ public sealed class WebhookDocumentedGateTests
         // Somebody who has seen the signed URL, and sends something that adds nothing to the signed text.
         var nothing = await SendSignedAsync($"?bodySHA256={hash}", "");
         var emptyForm = await SendSignedAsync($"?bodySHA256={hash}", "&", "application/x-www-form-urlencoded", signedFields: "");
+        // The hash moved from the signed URL into a form: the signed text is the same.
+        var moved = await SendSignedAsync("", $"%3FbodySHA256%3D={hash}", "application/x-www-form-urlencoded", signedFields: $"?bodySHA256={hash}");
         var twice = await SendSignedAsync($"?bodySHA256={hash}&bodySHA256={hash}", body);
 
         // Assert
         Assert.Equal((HttpStatusCode.OK, HttpStatusCode.OK, HttpStatusCode.OK), (genuine, form, formWithQuery));
-        Assert.All([otherBody, withoutHash, otherQuery, nothing, emptyForm, twice], status => Assert.Equal(HttpStatusCode.Unauthorized, status));
+        Assert.All([otherBody, withoutHash, otherQuery, nothing, emptyForm, moved, twice], status => Assert.Equal(HttpStatusCode.Unauthorized, status));
     }
 
     private static readonly byte[] _svixKey = Encoding.UTF8.GetBytes("0123456789abcdef01234567");

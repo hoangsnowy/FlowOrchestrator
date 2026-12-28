@@ -131,7 +131,7 @@ So do this:
    WHERE r.id = d.run_id AND r.status = 'Running' AND d.dispatch_job_id IS NOT NULL;
    ```
 
-3. Start the hosts. Within about a minute they send these steps again, and the runs go on where they were. A step that was still in the queue comes twice then; the second message does nothing.
+3. Start the hosts. Within about a minute they send these steps again, and the runs go on where they were. A step that was still in the queue comes twice then; the second message does nothing, but a step that polls can be asked twice as often until it ends.
    This needs `RunControl.UnsentDispatchTimeout`, which is on by default.
 4. Look at `GET /flows/api/runs/active` after a few minutes. If a run still does not go on, cancel it and re-run it. A re-run begins with the first step and has a new run id, so the systems that its handlers call see new requests.
 
@@ -281,7 +281,7 @@ The events of one step (2000, 2001, 2003, 3000) are logged as debug. The [list o
 ### Who changed what
 
 Each call that changes something through the dashboard or its API is logged: trigger, re-run, retry, cancel, signal, enable, disable and schedule changes. The line has EventId 4111, the level
-information and the category `FlowOrchestrator.Dashboard.Audit`, and says who it was, how they signed in, the method, the path, and the status of the answer. The body is left out.
+information and the category `FlowOrchestrator.Dashboard.Audit`, and says who it was, how they signed in, the method, the path, and the status of the answer, or `failed` when the call ended with an error or `503`; look then whether the change was made. The body is left out.
 
 - **Nothing of this is in the database.** Send the category to a store that keeps it for as long as you need an audit trail, and check that your log settings let `Information` through.
 - With Basic Auth everybody has the same name. Only [identity sign-in](dashboard-security.md) tells people apart.
@@ -314,7 +314,7 @@ The full instrument list lives in [Observability — What is emitted](observabil
 ### Suggested alerts
 
 - **Missing step handlers.** EventId 5036 (Warning, when a host starts): the host has no handler for a step type of one of its flows. On a host that runs steps, each such step fails. Register the handler, then retry the steps.
-- **Conditions that cannot be evaluated.** EventId 2005 (Error): the `When` clause of a step has an error, and the step is skipped. The run can end `Succeeded` without it. EventId 5037 (Warning, when a host starts) names the clauses that can never be evaluated.
+- **Conditions that cannot be evaluated.** EventId 2005 (Error): the `When` clause of a step has an error, and the step is skipped. The run can end `Succeeded` without it. EventId 5037 (Warning, when a host starts) names clauses with a mistake that can be seen without a payload.
 - **Stuck runs.** `count(active_runs WHERE status='Running' AND age > 1h) > 0` — usually a handler that does not return, or a step that waits for a signal nobody sends. `DefaultRunTimeout` [does not interrupt a handler](configuration.md#flowruncontroloptions). Leave out flows that take that long on purpose.
 - **Failed-run rate.** `rate(flow_runs_completed{status=~"Failed|TimedOut"}[5m]) > 1` — tune to your volume. The status begins with a capital letter, and the Prometheus exporter adds `_total` to the name. Without metrics, count EventId 1001 with level Warning, and 2002 (Error) for each failed step.
 - **Cron lag.** `now() - last_recurring_fire > 2 × schedule_interval` — Hangfire server unhealthy or paused inadvertently.
@@ -388,7 +388,7 @@ app.MapHealthChecks("/alive", new HealthCheckOptions { Predicate = _ => false })
 - **Webhook keys.** A webhook trigger has its key in its inputs: `webhookHmacKey` for a signature, or `webhookSecret`. Supply it from a secret store. To change it, deploy the new value; the endpoint uses it as soon as the host has started, and nothing has to be paused. With `webhookHmacKeyPrevious` the old key is accepted as well until every publisher has the new one; EventId 4010 says when it is still used.
 - **The database holds these keys.** At each start a host writes the whole manifest of every flow into `FlowDefinitions.ManifestJson` as plain text, the keys included, and operators see it on the page of the flow. Protect the database and its backups like a secret store.
 - **Payloads are not encrypted either.** Turn on the encryption of the database (TDE on SQL Server) or of the disk.
-- **New webhooks:** set `webhookSignatureScheme` and `webhookHmacKey` when the sender signs its requests, and `webhookSecret` when it does not. Stay on `Enforce`, the default. A key that nothing checks stops the host from starting. EventId 4018 (Warning, when a host starts) names each webhook that anybody can call; set its `webhookSignatureScheme` to `None` when that is meant.
+- **New webhooks:** set `webhookSignatureScheme` and `webhookHmacKey` when the sender signs its requests, and `webhookSecret` when it does not. Stay on `Enforce`, the default. A key that nothing checks stops the host from starting. EventId 4018 (Warning, when a host starts, not in `Off`) names each webhook that anybody can call; set its `webhookSignatureScheme` to `None` when that is meant.
 - **Existing webhooks whose senders you do not know:** follow the [recommended rollout](webhook-hardening.md#recommended-rollout), which begins with `Audit`. While you are on `Audit`, a forged delivery is recorded and still starts a run. So do not stay there longer than you need.
 - **Addresses of the senders.** `webhookIpAllowList` takes CIDR (`10.0.0.0/8`), ranges (`10.0.0.10-10.0.0.42`), wildcards (`10.0.*.*`) and single addresses. There are presets for `github`, `stripe`, `shopify`, `atlassian` and `bitbucket`; compare them with the current list of the publisher first. An address list does not replace the signature. Behind reverse proxies, set `WebhookSecurityOptions.ForwardedHeaderDepth` to their exact number.
 - **Several hosts:** keep the seen deliveries in the database (`AddSqlServerWebhookHardening` or `AddPostgreSqlWebhookHardening`). In memory, each host only knows its own, so a repeated delivery gets through on another one. The rate limit counts for each host in any case. All publishers and inputs are in [Webhook hardening](webhook-hardening.md).

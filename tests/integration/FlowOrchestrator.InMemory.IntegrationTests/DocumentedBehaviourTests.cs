@@ -324,10 +324,15 @@ public sealed class DocumentedBehaviourTests
     [InlineData("@triggerBody()?.amount >", true)]
     [InlineData("@triggerBdy()?.amount > 10", true)]
     [InlineData("@triggerBody()?.amount > 10 &&& true", true)]
+    [InlineData("@steps('typo').status == 'Succeeded'", true)]
+    [InlineData("@steps('a').result == 1", true)]
+    [InlineData("@triggerBody()['amount'] == 20", true)]
+    [InlineData("@triggerHeaders().X == '1'", true)]
+    [InlineData("@steps('b').status == null || @triggerBody() == null || @triggerBody().amount == 20", false)]
     [InlineData("@triggerBody()?.amount > 10 && (@triggerHeaders()['X'] == null || @steps('a').status == 'Succeeded')", false)]
-    public async Task When_ThatCanNeverBeEvaluated_IsNamedWhenTheHostStarts(string clause, bool isNamed)
+    public async Task When_WithAMistake_IsNamedWhenTheHostStarts(string clause, bool isNamed)
     {
-        // Arrange - inside a loop as well. Such a step is skipped in every run, and the run succeeds.
+        // Arrange - inside a loop as well. Such a step is skipped, and the run succeeds.
         var condition = new RunAfterCollection { ["a"] = new RunAfterCondition { When = clause } };
         var steps = new StepCollection
         {

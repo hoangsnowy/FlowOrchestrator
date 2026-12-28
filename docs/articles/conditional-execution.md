@@ -136,7 +136,7 @@ When a payload has no `amount`, or it is not a number (`"1500"` is a text), **bo
 ends `Succeeded` without an approval.
 
 > [!WARNING]
-> A clause that cannot be evaluated skips its step and does not fail the run. The host warns at startup about a clause that can never be evaluated (EventId 5037). Whether the types fit is only known with a payload, so test each
+> A clause that cannot be evaluated skips its step and does not fail the run. The host warns at startup about mistakes that can be seen without a payload, such as an unknown step or expression (EventId 5037). Whether the types fit is only known with one, so test each
 > clause with real ones, set an alert on EventId 2005, and add a step for the case that no branch was taken.
 
 See

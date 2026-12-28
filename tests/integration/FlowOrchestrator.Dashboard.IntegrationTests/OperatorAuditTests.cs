@@ -67,11 +67,11 @@ public sealed class OperatorAuditTests
 
         // Act
         await server.Client.PostAsync($"/flows/api/flows/{flowId}/disable", null);
-        await server.Client.PostAsync("/flows/api/schedules/no%0Ajob/pause", null);
+        await server.Client.PostAsync("/flows/api/schedules/no%0A%1B[31mjob/pause", null);
         await server.Client.GetAsync("/flows/api/flows");
 
         // Assert - a line break in the path cannot forge a line of the log. Reading is not logged.
-        Assert.Equal([$"Dashboard: 'ops' (basic) POST /flows/api/flows/{flowId}/disable -> 200", "Dashboard: 'ops' (basic) POST /flows/api/schedules/no_job/pause -> 400"], log.Of(4111));
+        Assert.Equal([$"Dashboard change, 200, by 'ops' (basic): POST /flows/api/flows/{flowId}/disable", "Dashboard change, 400, by 'ops' (basic): POST /flows/api/schedules/no__[31mjob/pause"], log.Of(4111));
     }
 
     [Fact]
@@ -87,7 +87,7 @@ public sealed class OperatorAuditTests
         await Record.ExceptionAsync(() => server.Client.PostAsync($"/flows/api/flows/{Guid.NewGuid()}/disable", null));
 
         // Assert
-        Assert.EndsWith("-> failed", Assert.Single(log.Of(4111)), StringComparison.Ordinal);
+        Assert.StartsWith("Dashboard change, failed, by 'ops'", Assert.Single(log.Of(4111)), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -118,15 +118,30 @@ public sealed class OperatorAuditTests
         server.FlowRunStore.GetRunDetailAsync(runId).Returns(new FlowRunRecord { Id = runId, FlowId = flowId, Status = "Running" });
         server.SignalDispatcher.DispatchAsync(runId, "approve", Arg.Any<string>(), Arg.Any<CancellationToken>()).Returns(new SignalDeliveryResult(SignalDeliveryStatus.Delivered, "approve", DateTimeOffset.UtcNow));
 
-        async Task<HttpStatusCode> SendAsync(string body) => (await server.Client.PostAsync($"/flows/api/runs/{runId}/signals/approve", new StringContent(body, Encoding.UTF8, "application/json"))).StatusCode;
+        async Task<HttpStatusCode> SendAsync(byte[] body) => (await server.Client.PostAsync($"/flows/api/runs/{runId}/signals/approve", new ByteArrayContent(body))).StatusCode;
+        // What was accepted before there was a cap: an empty body and one of white space, null, an encoding that a byte order mark names, and bytes that are no UTF-8.
+        (byte[] Body, string Payload)[] accepted =
+        [
+            ("{\"a\": 1.50}"u8.ToArray(), "{\"a\": 1.50}"),
+            ([], "{}"),
+            ("\r\n"u8.ToArray(), "{}"),
+            ("null"u8.ToArray(), "null"),
+            ([.. Encoding.Unicode.GetPreamble(), .. Encoding.Unicode.GetBytes("[1]")], "[1]"),
+            ([(byte)'"', 0xE9, (byte)'"'], "\"\uFFFD\""),
+        ];
 
         // Act
-        var statuses = new[] { await SendAsync("{\"a\": 1.50}"), await SendAsync(""), await SendAsync("{\"a\":\"" + new string('x', 200) + "\"}"), await SendAsync("{") };
+        var statuses = new List<HttpStatusCode>();
+        foreach (var (body, _) in accepted)
+            statuses.Add(await SendAsync(body));
+        var tooLarge = await SendAsync(Encoding.UTF8.GetBytes($"\"{new string('x', 200)}\""));
+        var malformed = await SendAsync("{"u8.ToArray());
 
         // Assert - the payload is passed on as it was sent.
-        Assert.Equal([HttpStatusCode.OK, HttpStatusCode.OK, HttpStatusCode.RequestEntityTooLarge, HttpStatusCode.BadRequest], statuses);
-        await server.SignalDispatcher.Received(1).DispatchAsync(runId, "approve", "{\"a\": 1.50}", Arg.Any<CancellationToken>());
-        await server.SignalDispatcher.Received(1).DispatchAsync(runId, "approve", "{}", Arg.Any<CancellationToken>());
+        Assert.All(statuses, status => Assert.Equal(HttpStatusCode.OK, status));
+        Assert.Equal((HttpStatusCode.RequestEntityTooLarge, HttpStatusCode.BadRequest), (tooLarge, malformed));
+        var payloads = server.SignalDispatcher.ReceivedCalls().Where(call => call.GetMethodInfo().Name == nameof(IFlowSignalDispatcher.DispatchAsync)).Select(call => (string)call.GetArguments()[2]!);
+        Assert.Equal(accepted.Select(a => a.Payload), payloads);
     }
 
     public static TheoryData<string, string?, WebhookEnforcementMode, bool> Triggers() => new()
@@ -136,6 +151,7 @@ public sealed class OperatorAuditTests
         { "webhookSecret", "a-key", WebhookEnforcementMode.Enforce, false },
         { "webhookSignatureScheme", "None", WebhookEnforcementMode.Enforce, false },
         { "webhookIpAllowList", "203.0.113.0/24", WebhookEnforcementMode.Enforce, false },
+        { "webhookIpAllowLists", "203.0.113.0/24", WebhookEnforcementMode.Enforce, true },
     };
 
     [Theory]

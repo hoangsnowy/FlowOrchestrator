@@ -80,7 +80,7 @@ internal static partial class HostingLog
     [LoggerMessage(EventId = 5036, Level = LogLevel.Warning, Message = "No step handler is registered on this host for the types {Types} of flow {FlowName} ({FlowId}). If this host runs steps, they fail; register the handlers with AddStepHandler<T>().")]
     public static partial void HandlersMissing(ILogger logger, string flowName, Guid flowId, string types);
 
-    [LoggerMessage(EventId = 5037, Level = LogLevel.Warning, Message = "Step '{StepKey}' of flow {FlowName} ({FlowId}) has a When clause that can never be evaluated, so the step is always skipped: {Problem}")]
+    [LoggerMessage(EventId = 5037, Level = LogLevel.Warning, Message = "Step '{StepKey}' of flow {FlowName} ({FlowId}) has a mistake in a When clause. When a run comes to it, the step is skipped: {Problem}")]
     public static partial void WhenClauseUnreadable(ILogger logger, string stepKey, string flowName, Guid flowId, string problem);
 
     [LoggerMessage(EventId = 5033, Level = LogLevel.Information, Message = "FlowRunRecoveryHostedService: re-enqueued step '{StepKey}' for run {RunId} — it was queued on a runtime whose queue does not survive a restart.")]

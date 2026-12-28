@@ -50,10 +50,11 @@ internal sealed class BooleanExpressionEvaluator
     /// </returns>
     public delegate ValueTask<object?> LhsResolverAsync(string lhsExpression);
 
-    /// <summary>Says why an expression could not be evaluated whatever the values are: it does not follow the grammar, or it reads something that does not exist.</summary>
+    /// <summary>Finds a mistake in an expression that can be seen without the values: it does not follow the grammar, or it reads something that does not exist.</summary>
     /// <param name="expression">The expression text from the manifest.</param>
-    /// <returns>The reason; <see langword="null"/> when it can be evaluated.</returns>
-    public static string? FindError(string expression)
+    /// <param name="isStep">Whether the flow has a step with a key.</param>
+    /// <returns>The mistake; <see langword="null"/> when none is seen. Whether the types fit is only known with the values.</returns>
+    public static string? FindError(string expression, Func<string, bool> isStep)
     {
         try
         {
@@ -61,11 +62,23 @@ internal sealed class BooleanExpressionEvaluator
             var parser = new BooleanExpressionParser(tokens, expression);
             parser.ParseExpression();
             parser.ExpectEnd();
-            var unknown = tokens.Where(token => token.Kind == TokenKind.Lhs).Select(token => token.Text).FirstOrDefault(text =>
-                !StepOutputResolver.IsStepExpression(text)
-                && !text.StartsWith("@triggerBody()", StringComparison.OrdinalIgnoreCase)
-                && !text.StartsWith("@triggerHeaders()", StringComparison.OrdinalIgnoreCase));
-            return unknown is null ? null : $"'{unknown}' is no known expression. Expected '@steps(...)', '@triggerBody()' or '@triggerHeaders()'.";
+            foreach (var text in tokens.Where(token => token.Kind == TokenKind.Lhs).Select(token => token.Text))
+            {
+                if (StepOutputResolver.TryGetStepKey(text, out var step))
+                {
+                    if (!isStep(step))
+                    {
+                        return $"'{text}' reads the step '{step}', which the flow does not have.";
+                    }
+                }
+                else if (StepOutputResolver.IsStepExpression(text)
+                    || (!TriggerExpressionResolver.TryResolveTriggerBodyExpression(text, null, out _) && !TriggerExpressionResolver.TryResolveTriggerHeadersExpression(text, null, out _)))
+                {
+                    return $"'{text}' is no known expression. Expected @steps('key').output, .status or .error, @triggerBody()?.field, or @triggerHeaders()['Name'].";
+                }
+            }
+
+            return null;
         }
         catch (FlowExpressionException ex)
         {

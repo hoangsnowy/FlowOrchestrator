@@ -306,22 +306,16 @@ public sealed class ScheduleEndpointTests : IDisposable
         await _server.ScheduleStateStore.DidNotReceive().SaveAsync(Arg.Any<FlowScheduleState>());
     }
 
-    [Fact]
-    public async Task PUT_schedules_cron_returns_400_and_persists_nothing_when_the_runtime_rejects_the_expression()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("0 6 * * *")]
+    public async Task PUT_schedules_cron_returns_400_and_puts_the_state_back_when_the_runtime_rejects_the_expression(string? before)
     {
         // Arrange — the expression parses here, but the runtime's own validation refuses it.
-        var flowId = Guid.NewGuid();
-        var jobId = JobId(flowId, "cron");
         const string newCron = "0 0 * * *";
-        _server.FlowStore.GetByIdAsync(flowId)
-            .Returns(new FlowDefinitionRecord
-            {
-                Id = flowId,
-                Name = "NightlyFlow",
-                IsEnabled = true,
-                ManifestJson = """{"triggers":{"cron":{"inputs":{"cronExpression":"0 * * * *"}}}}"""
-            });
-        _server.ScheduleStateStore.GetAsync(jobId).Returns(default(FlowScheduleState?));
+        var (flowId, jobId) = FlowWithCron(ManifestCron, before is null ? null : new FlowScheduleState { CronOverride = before });
+        var saved = new List<string?>();
+        _server.ScheduleStateStore.When(s => s.SaveAsync(Arg.Any<FlowScheduleState>())).Do(call => saved.Add(call.Arg<FlowScheduleState>().CronOverride));
         _server.TriggerDispatcher
             .When(d => d.RegisterOrUpdate(jobId, flowId, "cron", newCron))
             .Do(_ => throw new ArgumentException("CRON expression is invalid."));
@@ -331,9 +325,28 @@ public sealed class ScheduleEndpointTests : IDisposable
             $"/flows/api/schedules/{jobId}/cron",
             JsonBody(new { cronExpression = newCron }));
 
-        // Assert
+        // Assert - stored first, for the hosts that follow the stored state, and taken back.
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
-        await _server.ScheduleStateStore.DidNotReceive().SaveAsync(Arg.Any<FlowScheduleState>());
+        Assert.Equal([newCron, before], saved);
+    }
+
+    [Theory]
+    [InlineData("pause")]
+    [InlineData("resume")]
+    [InlineData("cron")]
+    public async Task Change_of_a_schedule_that_cannot_be_stored_changes_nothing(string action)
+    {
+        // Arrange - the runtime used to be told first: the caller got an error, and the schedule had changed.
+        var (_, jobId) = FlowWithCron(ManifestCron, new FlowScheduleState());
+        _server.ScheduleStateStore.SaveAsync(Arg.Any<FlowScheduleState>()).Returns(Task.FromException(new InvalidOperationException("away")));
+
+        // Act
+        await Record.ExceptionAsync(() => action == "cron"
+            ? _client.PutAsync($"/flows/api/schedules/{jobId}/cron", JsonBody(new { cronExpression = "0 0 * * *" }))
+            : _client.PostAsync($"/flows/api/schedules/{jobId}/{action}", null));
+
+        // Assert
+        Assert.Empty(_server.TriggerDispatcher.ReceivedCalls());
     }
 
     [Fact]

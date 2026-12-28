@@ -41,6 +41,6 @@ internal static partial class DashboardAuthLog
     [LoggerMessage(EventId = 4110, Level = LogLevel.Warning, Message = "Signal '{SignalName}' for run {RunId} was answered 503: the run is pinned, and its signal restrictions cannot be checked on this host ({Reason}). Deploy what is missing, or unpin the run.")]
     public static partial void SignalRestrictionUnavailable(ILogger logger, string signalName, Guid runId, string reason);
 
-    [LoggerMessage(EventId = 4111, Level = LogLevel.Information, Message = "Dashboard: '{User}' ({SignIn}) {Method} {Path} -> {Outcome}")]
-    public static partial void OperatorAction(ILogger logger, string user, string signIn, string method, string path, string outcome);
+    [LoggerMessage(EventId = 4111, Level = LogLevel.Information, Message = "Dashboard change, {Outcome}, by '{User}' ({SignIn}): {Method} {Path}")]
+    public static partial void OperatorAction(ILogger logger, string outcome, string user, string signIn, string method, string path);
 }

@@ -203,7 +203,7 @@ Use it over HTTPS only. There is no limit on wrong passwords, and they are not l
 ## Who changed what
 
 Each change through the dashboard or its API is logged with EventId `4111`, level information, in the category `FlowOrchestrator.Dashboard.Audit`: the user, the method, the path (which names the flow, run, step, signal or
-schedule) and the status code. The body is not logged. Nothing is stored in the database, so keep this category for as long as your rules ask for. The dashboard of Hangfire is not covered.
+schedule) and the status code, or `failed` when the call ended with an error or `503`. The body is not logged. Nothing is stored in the database, so keep this category for as long as your rules ask for. The dashboard of Hangfire is not covered.
 
 There is no access per flow or per team: a viewer sees all flows, and an operator can change all of them. Only signals can be [restricted](wait-for-signal.md#restricted-signals) to certain people.
 

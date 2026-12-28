@@ -113,7 +113,7 @@ run `Failed` or `TimedOut`. The others are at level debug. EventId 2002 (error) 
 - **Each change through the dashboard or its API is logged with the user** (EventId 4111, information, category `FlowOrchestrator.Dashboard.Audit`): trigger, re-run, retry, cancel, signal, enable, disable, unpin and schedules, with method, path and
   status code. The body is not logged, and nothing is stored in the database.
 - **A webhook that everybody can call** is named when the host starts (EventId 4018). If that is meant, set `webhookSignatureScheme` to `None`.
-- **A `When` clause that can never be evaluated** is named when the host starts (EventId 5037): a typing error in it skips the step in every run, and the run succeeds. The text of EventId 2005 said that such a step fails; it is skipped.
+- **A `When` clause with a mistake** that can be seen without a payload is named when the host starts (EventId 5037): it skips the step, and the run succeeds. The text of EventId 2005 said that such a step fails; it is skipped.
 
 ### Fixed — a schedule that had been paused once ignored later deploys
 
@@ -123,7 +123,7 @@ Pausing stored the cron of the manifest as an override, and an override wins ove
 `PUT /flows/api/schedules/{jobId}/cron`.
 
 **Service Bus:** all hosts of a schedule now follow the cron that the database has for it: the override, or else the manifest of the version that was started last. A host that had not heard of a change could keep a replaced schedule alive, or, when
-the override was changed on one host and removed on another, the schedule could stop for good while the dashboard showed it as active. A schedule that a flow lost when its last host with it stopped comes back within two minutes.
+the override was changed on one host and removed on another, the schedule could stop for good while the dashboard showed it as active. Each host compares the schedules of the database with the queue once a minute, and starts what is missing after two minutes. When the database does not answer, a run waits until it is known that the schedule is not paused.
 
 With `PersistOverrides = false`, the list of schedules shows the cron that a job really has, and pause and resume do not bring back an override from before the last restart.
 

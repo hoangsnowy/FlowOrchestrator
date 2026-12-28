@@ -155,9 +155,9 @@ internal static class ManifestSecretRedactor
         StepKey = step.StepKey,
         StepType = step.StepType,
         Status = step.Status,
-        InputJson = RedactJson(step.InputJson),
+        InputJson = RedactInputs(step.InputJson, step.StepType),
         OutputJson = RedactJson(step.OutputJson),
-        ErrorMessage = RedactError(HideSignalName(step.ErrorMessage, step.InputJson)),
+        ErrorMessage = RedactError(HideSignalName(step.ErrorMessage)),
         JobId = step.JobId,
         StartedAt = step.StartedAt,
         CompletedAt = step.CompletedAt,
@@ -169,9 +169,9 @@ internal static class ManifestSecretRedactor
             Attempt = a.Attempt,
             StepType = a.StepType,
             Status = a.Status,
-            InputJson = RedactJson(a.InputJson),
+            InputJson = RedactInputs(a.InputJson, a.StepType),
             OutputJson = RedactJson(a.OutputJson),
-            ErrorMessage = RedactError(HideSignalName(a.ErrorMessage, a.InputJson)),
+            ErrorMessage = RedactError(HideSignalName(a.ErrorMessage)),
             JobId = a.JobId,
             ServerId = a.ServerId,
             StartedAt = a.StartedAt,
@@ -200,33 +200,37 @@ internal static class ManifestSecretRedactor
         return redacted;
     }
 
-    /// <summary>Hides the name of a signal in the reason of a wait that has timed out, when the name comes from an expression: its value is masked where it comes from.</summary>
+    /// <summary>Hides the name of a signal in the reason of a wait that has timed out.</summary>
     /// <param name="error">The error as stored.</param>
-    /// <param name="inputJson">The inputs of the step as they were recorded; <see langword="null"/> when they are not known, and then the name is hidden.</param>
     /// <returns>The error, with <see cref="Mask"/> for the name.</returns>
-    internal static string? HideSignalName(string? error, string? inputJson)
+    /// <remarks>
+    /// The name can come from the payload, where it is masked, and a step that has waited has it in its recorded inputs as a plain text: nothing in the record of the run tells the two apart. The page of the flow
+    /// shows a name that is written there, and <c>GET /runs/{id}/signals</c> gives it.
+    /// </remarks>
+    internal static string? HideSignalName(string? error)
         => error is not null
             && error.StartsWith("Signal '", StringComparison.Ordinal)
             && error.LastIndexOf("' not received within ", StringComparison.Ordinal) is > 0 and var end
-            && !HasPlainSignalName(inputJson)
                 ? $"Signal {Mask}{error[(end + 1)..]}"
                 : error;
 
-    /// <summary>Whether the inputs of a <c>WaitForSignal</c> step name its signal as a text, or not at all, and not with an expression.</summary>
-    /// <param name="inputJson">The inputs as they were recorded.</param>
-    /// <returns><see langword="false"/> also when that cannot be told.</returns>
-    internal static bool HasPlainSignalName(string? inputJson)
+    private static string? RedactInputs(string? inputJson, string? stepType)
     {
+        var redacted = RedactJson(inputJson);
+        if (redacted is null || !string.Equals(stepType, Core.Execution.WaitForSignalHandler.StepTypeName, StringComparison.OrdinalIgnoreCase))
+            return redacted;
+
         try
         {
-            return inputJson is not null
-                && JsonSerializer.Deserialize<JsonElement>(inputJson) is { ValueKind: JsonValueKind.Object } inputs
-                && inputs.EnumerateObject().Where(input => string.Equals(input.Name, "signalName", StringComparison.OrdinalIgnoreCase))
-                    .All(input => input.Value.ValueKind == JsonValueKind.Null || (input.Value.ValueKind == JsonValueKind.String && !input.Value.GetString()!.TrimStart().StartsWith('@')));
+            if (System.Text.Json.Nodes.JsonNode.Parse(redacted) is not System.Text.Json.Nodes.JsonObject inputs)
+                return redacted;
+            foreach (var name in inputs.Select(input => input.Key).Where(key => string.Equals(key, "signalName", StringComparison.OrdinalIgnoreCase)).ToList())
+                inputs[name] = Mask;
+            return inputs.ToJsonString();
         }
         catch (JsonException)
         {
-            return false;
+            return Mask;
         }
     }
 

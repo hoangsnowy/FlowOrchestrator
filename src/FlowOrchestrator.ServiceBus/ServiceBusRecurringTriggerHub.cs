@@ -32,8 +32,8 @@ namespace FlowOrchestrator.ServiceBus;
 ///   <item>Re-registering a job with the cron it already runs on looks for its tick on the queue and schedules one only
 ///         when there is none. The registration alone does not prove that the chain is alive: its first tick may not have
 ///         been sent, or another replica may have replaced the chain and this one is asked to change it back.</item>
-///   <item><see cref="ReviveLostChainsAsync"/>, which the consumer calls once a minute, does the same for every job. Whatever
-///         ended a chain, the schedule fires again a few minutes later instead of after the next restart.</item>
+///   <item><see cref="ReconcileAsync"/>, which the consumer calls once a minute where the state of the schedules is shared, starts a chain for every
+///         schedule that has none on its cron. Whatever ended a chain, the schedule fires again a few minutes later instead of after the next restart.</item>
 ///   <item>Registering a different cron cancels the pending tick this process knows about and seeds a new
 ///         chain with a higher epoch; the consumer drops any tick of an older chain it still receives
 ///         (<see cref="ObserveTick"/>), and a replica that receives a tick of a NEWER chain than it knows
@@ -75,6 +75,9 @@ internal sealed partial class ServiceBusRecurringTriggerHub
     private readonly ConcurrentDictionary<string, DateTimeOffset> _latestEpoch = new(StringComparer.Ordinal);
     private readonly Lazy<ServiceBusSender> _sender;
 
+    // Checks in a row that found a schedule without a tick (ReconcileAsync). Bounded by the cron triggers of the registered flows.
+    private readonly ConcurrentDictionary<string, int> _checksWithoutTick = new(StringComparer.Ordinal);
+
     // Startup adoption: ticks found on the cron queue by the one peek made when the first job registers, keyed
     // by job id. Consulted only for registrations made before the consumer starts processing
     // (CompleteStartupAsync) — afterwards the snapshot is stale, because the consumer completes ticks.
@@ -107,6 +110,7 @@ internal sealed partial class ServiceBusRecurringTriggerHub
     {
         // Parse before touching any state: a rejected expression must leave a live job on its previous chain.
         var nextFire = ParseAndComputeNext(cronExpression, _timeProvider.GetUtcNow());
+        var neverFires = nextFire == DateTimeOffset.MaxValue;
 
         long? supersededSequence = null;
         var seed = false;
@@ -129,8 +133,11 @@ internal sealed partial class ServiceBusRecurringTriggerHub
                     existing.LastSequenceNumber = null;
                     existing.EffectiveCron = cronExpression;
                     existing.NextExecution = nextFire;
-                    epoch = NextEpochLocked(jobId, nextFire, out previousEpoch);
-                    seed = true;
+                    if (!neverFires)
+                    {
+                        epoch = NextEpochLocked(jobId, nextFire, out previousEpoch);
+                        seed = true;
+                    }
                 }
                 else if (_startupComplete)
                 {
@@ -161,6 +168,13 @@ internal sealed partial class ServiceBusRecurringTriggerHub
         if (supersededSequence is { } seq)
         {
             _ = TryCancelScheduledAsync(seq);
+        }
+
+        if (neverFires)
+        {
+            // "0 0 31 2 *". There is no instant to schedule, and one at the end of time would outrank every later chain.
+            LogRegistered(_logger, Sanitize(jobId), Sanitize(cronExpression));
+            return;
         }
 
         if (!seed)
@@ -329,9 +343,16 @@ internal sealed partial class ServiceBusRecurringTriggerHub
     /// What the persisted state says: <see langword="true"/> paused or disabled (the tick is muted),
     /// <see langword="false"/> live, <see langword="null"/> unknown (the registration's flag is left as it is).
     /// </param>
+    /// <param name="isCurrent">
+    /// Whether the shared state says that the job runs on the cron of this tick. Then the age of its chain does not matter: which chain is the right one is known, and this one is.
+    /// </param>
     /// <returns>What the consumer must do with the tick.</returns>
-    /// <remarks>O(1): one dictionary lookup and a few comparisons, under the hub's gate.</remarks>
-    internal TickVerdict ObserveTick(CronEnvelope envelope, bool registerIfMissing, bool? paused = null)
+    /// <remarks>
+    /// O(1): one dictionary lookup and a few comparisons, under the hub's gate.
+    /// The epoch of a chain is the instant of its first tick, so one that once ran on a monthly cron is "newer" than any that is started this month. With shared state, two chains on the right cron
+    /// become one by themselves: both schedule their next tick under the newest epoch that is known (<see cref="EpochOf"/>), with the same message id.
+    /// </remarks>
+    internal TickVerdict ObserveTick(CronEnvelope envelope, bool registerIfMissing, bool? paused = null, bool isCurrent = false)
     {
         lock (_startupGate)
         {
@@ -355,6 +376,22 @@ internal sealed partial class ServiceBusRecurringTriggerHub
             if (paused is { } isPaused)
             {
                 state.Paused = isPaused;
+            }
+
+            if (isCurrent)
+            {
+                if (!string.Equals(state.EffectiveCron, envelope.Cron, StringComparison.Ordinal))
+                {
+                    state.EffectiveCron = envelope.Cron;
+                    state.LastSequenceNumber = null;
+                }
+
+                if (!_latestEpoch.TryGetValue(envelope.JobId, out var newest) || envelope.ChainEpoch > newest)
+                {
+                    _latestEpoch[envelope.JobId] = envelope.ChainEpoch;
+                }
+
+                return state.LastFiredFor >= envelope.ScheduledFor ? TickVerdict.CurrentMuted : TickVerdict.Current;
             }
 
             if (_latestEpoch.TryGetValue(envelope.JobId, out var latest))
@@ -595,53 +632,72 @@ internal sealed partial class ServiceBusRecurringTriggerHub
         return _sender.Value.ScheduleMessageAsync(copy, _timeProvider.GetUtcNow() + DelayedRedelivery.DelayFor(attempt), CancellationToken.None);
     }
 
+    /// <summary>The newest epoch that is known for a job, which the next tick of any of its chains carries.</summary>
+    /// <param name="jobId">The job.</param>
+    /// <param name="epoch">The epoch of the chain that schedules its next tick.</param>
+    /// <returns>The later one.</returns>
+    internal DateTimeOffset EpochOf(string jobId, DateTimeOffset epoch)
+        => _latestEpoch.TryGetValue(jobId, out var newest) && newest > epoch ? newest : epoch;
+
     /// <summary>Takes over the cron that the shared state has for a job, where this process holds the job on another one.</summary>
     /// <param name="jobId">The job; ignored when this process does not hold it.</param>
     /// <param name="cron">Its cron.</param>
-    /// <remarks>
-    /// The epoch of the replaced chain is forgotten: the right chain may have been started by a replica that did not know it, with an older one, and its ticks would be dropped here.
-    /// </remarks>
     internal void CorrectCron(string jobId, string cron)
     {
         lock (_startupGate)
         {
-            if (!_jobs.TryGetValue(jobId, out var state) || state.EffectiveCron.AsSpan().Trim().SequenceEqual(cron.AsSpan().Trim()))
+            if (_jobs.TryGetValue(jobId, out var state) && !IsSameCron(state.EffectiveCron, cron))
             {
-                return;
+                state.EffectiveCron = cron;
+                state.NextExecution = ComputeNext(cron, _timeProvider.GetUtcNow());
+                state.LastSequenceNumber = null;
             }
-
-            state.EffectiveCron = cron;
-            state.NextExecution = ComputeNext(cron, _timeProvider.GetUtcNow());
-            state.LastSequenceNumber = null;
-            _latestEpoch.TryRemove(jobId, out _);
         }
     }
 
+    /// <summary>A schedule as the shared state has it.</summary>
+    /// <param name="JobId">The job.</param>
+    /// <param name="FlowId">Its flow.</param>
+    /// <param name="TriggerKey">Its cron trigger.</param>
+    /// <param name="Cron">The cron that it runs on.</param>
+    /// <param name="IsOn">Whether it starts runs; not while it is paused or its flow is disabled.</param>
+    internal readonly record struct SharedSchedule(string JobId, Guid FlowId, string TriggerKey, string Cron, bool IsOn);
+
+    /// <summary>Two crons are the same schedule when they differ only in spaces at the ends.</summary>
+    /// <param name="one">A cron.</param>
+    /// <param name="other">Another one.</param>
+    /// <returns>Whether they are the same.</returns>
+    internal static bool IsSameCron(string? one, string? other) => one.AsSpan().Trim().SequenceEqual(other.AsSpan().Trim());
+
     /// <summary>
-    /// Looks on the cron queue for the tick of every job this process holds and starts a new chain for a job that has none.
+    /// Compares the schedules of the shared state with the ticks on the cron queue, and starts a chain for each schedule that is on and has no tick on its cron.
     /// </summary>
-    /// <param name="currentCron">
-    /// Reads the cron that a job runs on from the shared state (job id, flow, trigger key); <see langword="null"/> when that is not known. This process can know a replaced one: a chain on that
-    /// is dropped by every replica, and would be revived again and again.
-    /// </param>
-    /// <returns>A task that completes once every job was checked; it does not fail.</returns>
+    /// <param name="schedules">Every schedule of the flows that this process knows.</param>
+    /// <returns>A task that completes once every schedule was checked; it does not fail.</returns>
     /// <remarks>
     /// <para>
     /// A schedule is one message that schedules its successor, so whatever loses that message ends the schedule for good, and
-    /// nothing shows it: the dashboard still lists the job with a next execution. This is the safety net under all of those.
+    /// nothing shows it: the dashboard still lists the job with a next execution. This is the safety net under all of those: a broker that was away when the cron was
+    /// changed, a host that has started the wrong chain from what it remembered, one that has stopped with the only registration.
     /// </para>
     /// <para>
     /// A tick is on the queue at every moment of a live chain, also while a replica is firing it, because the successor is
-    /// scheduled before the tick is completed. A changed schedule has a short gap between the cancelled tick and the new one,
-    /// so a job counts as lost only when two checks in a row find nothing. A queue that could not be read to its end proves
-    /// nothing and is ignored. Replicas that revive the same job at the same time converge on the newest chain, as after a
-    /// cron change. One peek per 250 messages on the queue, usually one per check.
+    /// scheduled before the tick is completed. Only a tick on the right cron counts: one of a replaced daily schedule says nothing about the new one, and is dropped when it is due.
+    /// A changed schedule has a short gap between the cancelled tick and the new one, and its state may just be about to change,
+    /// so a schedule counts as lost only when two checks in a row find nothing. A queue that could not be read to its end proves
+    /// nothing and is ignored. Replicas that start a chain for the same job at the same time converge on one (<see cref="ObserveTick"/>).
+    /// One peek per 250 messages on the queue, usually one per check, whatever the number of schedules.
     /// </para>
     /// </remarks>
-    internal async Task ReviveLostChainsAsync(Func<string, Guid, string, Task<string?>> currentCron)
+    internal async Task ReconcileAsync(IReadOnlyCollection<SharedSchedule> schedules)
     {
-        if (_jobs.IsEmpty)
+        if (!schedules.Any(static schedule => schedule.IsOn))
         {
+            foreach (var schedule in schedules)
+            {
+                Mute(schedule.JobId);
+            }
+
             return;
         }
 
@@ -651,33 +707,34 @@ internal sealed partial class ServiceBusRecurringTriggerHub
             return;
         }
 
-        foreach (var (jobId, state) in _jobs)
+        foreach (var schedule in schedules)
         {
-            if (inventory.Ticks.ContainsKey(jobId))
+            var (jobId, flowId, triggerKey, cron, isOn) = schedule;
+            if (!isOn)
             {
-                state.ChecksWithoutTick = 0;
+                Mute(jobId);
+                _checksWithoutTick.TryRemove(jobId, out _);
                 continue;
             }
 
-            if (++state.ChecksWithoutTick < 2)
-            {
-                continue;
-            }
-
-            state.ChecksWithoutTick = 0;
-            if (await currentCron(jobId, state.FlowId, state.TriggerKey).ConfigureAwait(false) is { } shared)
-            {
-                CorrectCron(jobId, shared);
-            }
-
-            var cron = state.EffectiveCron;
             var nextFire = ComputeNext(cron, _timeProvider.GetUtcNow());
-            if (nextFire == DateTimeOffset.MaxValue)
+            var isAlive = nextFire == DateTimeOffset.MaxValue
+                || (inventory.Ticks.TryGetValue(jobId, out var ticks) && ticks.Any(tick => IsSameCron(tick.Cron, cron)));
+            if (!isAlive && _checksWithoutTick.AddOrUpdate(jobId, 1, static (_, checks) => checks + 1) < 2)
             {
-                continue;  // the cron has no further occurrence
+                continue;
             }
 
+            _checksWithoutTick.TryRemove(jobId, out _);
+            Hold(schedule, nextFire);
+            if (isAlive)
+            {
+                continue;
+            }
+
+            // Cancels what is left of replaced chains, and remembers their epochs, so that the new one outranks them for hosts of an older version too.
             LogChainRevived(_logger, Sanitize(jobId), nextFire);
+            await TryAdoptSurvivingTickAsync(jobId, cron, inventory.Ticks).ConfigureAwait(false);
             DateTimeOffset epoch;
             DateTimeOffset? previousEpoch;
             lock (_startupGate)
@@ -686,8 +743,35 @@ internal sealed partial class ServiceBusRecurringTriggerHub
             }
 
             await SeedAsync(
-                jobId, state.FlowId, state.TriggerKey, cron, nextFire, epoch, previousEpoch,
+                jobId, flowId, triggerKey, cron, nextFire, epoch, previousEpoch,
                 consultInventory: false, startupRegistration: false, onlyIfMissing: false).ConfigureAwait(false);
+        }
+    }
+
+    // The registration of this process, without a message: what the dashboard lists here, and what the consumer falls back on.
+    private void Hold(SharedSchedule schedule, DateTimeOffset nextFire)
+    {
+        lock (_startupGate)
+        {
+            if (!_jobs.TryGetValue(schedule.JobId, out var state))
+            {
+                _jobs[schedule.JobId] = new JobState { FlowId = schedule.FlowId, TriggerKey = schedule.TriggerKey, EffectiveCron = schedule.Cron, NextExecution = nextFire };
+                return;
+            }
+
+            state.Paused = false;
+            if (!IsSameCron(state.EffectiveCron, schedule.Cron))
+            {
+                (state.EffectiveCron, state.NextExecution, state.LastSequenceNumber) = (schedule.Cron, nextFire, null);
+            }
+        }
+    }
+
+    private void Mute(string jobId)
+    {
+        if (_jobs.TryGetValue(jobId, out var state))
+        {
+            state.Paused = true;
         }
     }
 
@@ -834,7 +918,7 @@ internal sealed partial class ServiceBusRecurringTriggerHub
                 newestEpoch = tick.ChainEpoch;
             }
 
-            if (string.Equals(tick.Cron, cron, StringComparison.Ordinal)
+            if (IsSameCron(tick.Cron, cron)
                 && (adopted is not { } best
                     || tick.ChainEpoch > best.ChainEpoch
                     || (tick.ChainEpoch == best.ChainEpoch && tick.ScheduledFor > best.ScheduledFor)))
@@ -1032,7 +1116,8 @@ internal sealed partial class ServiceBusRecurringTriggerHub
     {
         previous = _latestEpoch.TryGetValue(jobId, out var known) ? known : null;
         var epoch = firstFire;
-        if (_latestEpoch.TryGetValue(jobId, out var latest) && latest >= epoch)
+        // An older version gave a cron that never fires an epoch at the end of time.
+        if (_latestEpoch.TryGetValue(jobId, out var latest) && latest >= epoch && latest < DateTimeOffset.MaxValue)
         {
             epoch = latest.AddTicks(1);
         }
@@ -1158,6 +1243,5 @@ internal sealed partial class ServiceBusRecurringTriggerHub
         public bool Paused;
         public long? LastSequenceNumber;
         public DateTimeOffset? LastFiredFor;
-        public int ChecksWithoutTick;
     }
 }

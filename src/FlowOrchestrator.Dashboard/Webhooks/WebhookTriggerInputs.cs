@@ -99,7 +99,7 @@ internal static class WebhookTriggerInputs
     /// <returns><see langword="false"/> with a key, a scheme (<c>None</c> says that it is meant) or a list of allowed addresses.</returns>
     public static bool IsOpenToEverybody(IReadOnlyDictionary<string, object?> inputs)
         => GetText(inputs, Secret) is null && GetText(inputs, Scheme) is null
-            && !inputs.Keys.Any(name => name.StartsWith("webhookIpAllowList", StringComparison.OrdinalIgnoreCase));
+            && !inputs.ContainsKey("webhookIpAllowList") && !inputs.ContainsKey("webhookIpAllowListPreset") && !inputs.ContainsKey("webhookIpAllowListPresets");
 
     /// <summary>Says what is wrong with the keys of a trigger.</summary>
     /// <param name="inputs">What <see cref="Read"/> returned.</param>

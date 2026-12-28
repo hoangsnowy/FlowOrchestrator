@@ -1170,7 +1170,7 @@ public static partial class DashboardServiceCollectionExtensions
                 foreach (var step in parked)
                 {
                     if (await signalStore.GetWaiterAsync(runId, step.StepKey, http.RequestAborted) is { DeliveredAt: null } waiter)
-                        waiting.Add(new { stepKey = step.StepKey, signalName = CanOperate(http) || Security.ManifestSecretRedactor.HasPlainSignalName(step.InputJson) ? waiter.SignalName : Security.ManifestSecretRedactor.Mask, waitingSince = waiter.CreatedAt, expiresAt = waiter.ExpiresAt });
+                        waiting.Add(new { stepKey = step.StepKey, signalName = CanOperate(http) || HasPlainSignalName(http.RequestServices.GetService<FlowRegistry>(), run.FlowId, step.StepKey) ? waiter.SignalName : Security.ManifestSecretRedactor.Mask, waitingSince = waiter.CreatedAt, expiresAt = waiter.ExpiresAt });
                 }
             }
 
@@ -1274,23 +1274,35 @@ public static partial class DashboardServiceCollectionExtensions
 
             // Stored with the waiter and handed to the step, so it has the same cap as the payload of a trigger.
             var maxBodyBytes = ResolveMaxBodyBytes(http);
-            var (bodyStatus, payload) = await TryReadJsonBodyAsync(http.Request, maxBodyBytes);
-            if (bodyStatus == ReadBodyStatus.TooLarge)
+            if (await TryReadBodyAsync(http.Request, maxBodyBytes) is not { } content)
             {
                 http.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
                 await WriteJsonAsync(http.Response, new { error = $"Request body exceeds the configured cap of {maxBodyBytes} bytes." });
                 return;
             }
 
-            if (bodyStatus == ReadBodyStatus.InvalidJson)
+            string body;
+            using (content)
+            using (var reader = new StreamReader(content, Encoding.UTF8))
+            {
+                body = await reader.ReadToEndAsync();
+            }
+
+            if (string.IsNullOrWhiteSpace(body))
+            {
+                body = "{}";
+            }
+
+            try
+            {
+                using var _ = JsonDocument.Parse(body);
+            }
+            catch (JsonException)
             {
                 http.Response.StatusCode = StatusCodes.Status400BadRequest;
                 await WriteJsonAsync(http.Response, new { error = "Request body must be valid JSON." });
                 return;
             }
-
-            // Nothing, or null, is an empty payload.
-            var body = payload is JsonElement { ValueKind: not JsonValueKind.Null } json ? json.GetRawText() : "{}";
 
             // The dispatcher performs the durable write and the resume nudge with CancellationToken.None, so a
             // caller that disconnects here cannot strand the step; the request token is not honoured past it.
@@ -1586,18 +1598,19 @@ public static partial class DashboardServiceCollectionExtensions
                 return;
             }
 
-            // Register first, persist second (same order as the cron endpoint): a runtime that still rejects the
-            // expression leaves the stored state untouched.
-            triggerDispatcher.RegisterOrUpdate(jobId, flowId, triggerKey, cronExpr);
-            await scheduleStateStore.SaveAsync(new FlowScheduleState
-            {
-                JobId = jobId,
-                FlowId = flowId,
-                FlowName = flow.Name,
-                TriggerKey = triggerKey,
-                IsPaused = false,
-                CronOverride = cronOverride
-            });
+            await SaveThenRegisterAsync(
+                scheduleStateStore,
+                new FlowScheduleState
+                {
+                    JobId = jobId,
+                    FlowId = flowId,
+                    FlowName = flow.Name,
+                    TriggerKey = triggerKey,
+                    IsPaused = false,
+                    CronOverride = cronOverride
+                },
+                existing,
+                () => triggerDispatcher.RegisterOrUpdate(jobId, flowId, triggerKey, cronExpr));
             await WriteJsonAsync(http.Response,new { success = true, message = $"Job '{jobId}' resumed with cron '{cronExpr}'." });
         });
 
@@ -1661,13 +1674,24 @@ public static partial class DashboardServiceCollectionExtensions
             var existing = await scheduleStateStore.GetAsync(jobId);
             var paused = existing?.IsPaused ?? false;
 
-            // Schedule first, persist second: a runtime that still rejects the expression (each one validates
-            // in RegisterOrUpdate and leaves the job untouched) must not leave a persisted override behind.
-            if (!paused)
+            var changed = new FlowScheduleState
+            {
+                JobId = jobId,
+                FlowId = flowId,
+                FlowName = flow.Name,
+                TriggerKey = triggerKey,
+                IsPaused = paused,
+                CronOverride = OverrideOf(newCron, flow.ManifestJson, triggerKey)
+            };
+            if (paused)
+            {
+                await scheduleStateStore.SaveAsync(changed);
+            }
+            else
             {
                 try
                 {
-                    triggerDispatcher.RegisterOrUpdate(jobId, flowId, triggerKey, newCron);
+                    await SaveThenRegisterAsync(scheduleStateStore, changed, existing, () => triggerDispatcher.RegisterOrUpdate(jobId, flowId, triggerKey, newCron));
                 }
                 catch (Exception ex) when (ex is ArgumentException or FormatException)
                 {
@@ -1676,16 +1700,6 @@ public static partial class DashboardServiceCollectionExtensions
                     return;
                 }
             }
-
-            await scheduleStateStore.SaveAsync(new FlowScheduleState
-            {
-                JobId = jobId,
-                FlowId = flowId,
-                FlowName = flow.Name,
-                TriggerKey = triggerKey,
-                IsPaused = paused,
-                CronOverride = OverrideOf(newCron, flow.ManifestJson, triggerKey)
-            });
 
             await WriteJsonAsync(http.Response,new { success = true, message = $"Cron updated to '{newCron}'." });
         });
@@ -1966,6 +1980,35 @@ public static partial class DashboardServiceCollectionExtensions
         http.RequestServices.GetService<IOptions<FlowDashboardOptions>>()?.Value.WebhookSecurity.MaxBodyBytes
             ?? DefaultControlPlaneMaxBodyBytes;
 
+    /// <summary>Reads a request body into memory, up to a cap.</summary>
+    /// <param name="request">The request.</param>
+    /// <param name="maxBodyBytes">The cap; it also holds for a chunked body, which declares no length.</param>
+    /// <returns>The body, at its beginning; <see langword="null"/> when it is larger.</returns>
+    private static async ValueTask<MemoryStream?> TryReadBodyAsync(HttpRequest request, long maxBodyBytes)
+    {
+        // On the declared length, before a single byte is read.
+        if (request.ContentLength > maxBodyBytes)
+        {
+            return null;
+        }
+
+        var buffered = new MemoryStream();
+        var buffer = new byte[8192];
+        int read;
+        while ((read = await request.Body.ReadAsync(buffer.AsMemory(), request.HttpContext.RequestAborted).ConfigureAwait(false)) > 0)
+        {
+            if (buffered.Length + read > maxBodyBytes)
+            {
+                return null;
+            }
+
+            buffered.Write(buffer, 0, read);
+        }
+
+        buffered.Position = 0;
+        return buffered;
+    }
+
     /// <summary>
     /// Reads and deserialises a JSON request body, enforcing <paramref name="maxBodyBytes"/>.
     /// </summary>
@@ -1977,32 +2020,12 @@ public static partial class DashboardServiceCollectionExtensions
     /// </returns>
     private static async ValueTask<(ReadBodyStatus Status, object? Body)> TryReadJsonBodyAsync(HttpRequest request, long maxBodyBytes)
     {
-        if (request.ContentLength == 0)
-        {
-            return (ReadBodyStatus.Ok, null);
-        }
-
-        // Reject early on the declared Content-Length before reading a single byte.
-        if (request.ContentLength is { } declared && declared > maxBodyBytes)
-        {
-            return (ReadBodyStatus.TooLarge, null);
-        }
-
         try
         {
-            // Buffer once with a streaming cap so chunked requests (no Content-Length) are also bounded.
-            using var buffered = new MemoryStream();
-            var rentBuffer = new byte[8192];
-            var totalRead = 0L;
-            int read;
-            while ((read = await request.Body.ReadAsync(rentBuffer.AsMemory(), request.HttpContext.RequestAborted).ConfigureAwait(false)) > 0)
+            using var buffered = await TryReadBodyAsync(request, maxBodyBytes).ConfigureAwait(false);
+            if (buffered is null)
             {
-                totalRead += read;
-                if (totalRead > maxBodyBytes)
-                {
-                    return (ReadBodyStatus.TooLarge, null);
-                }
-                buffered.Write(rentBuffer, 0, read);
+                return (ReadBodyStatus.TooLarge, null);
             }
 
             if (buffered.Length == 0)
@@ -2403,6 +2426,30 @@ public static partial class DashboardServiceCollectionExtensions
         return copy;
     }
 
+    /// <summary>Stores a change of a schedule, and hands it to the runtime then.</summary>
+    /// <param name="store">The store.</param>
+    /// <param name="changed">The new state.</param>
+    /// <param name="previous">The state before, if there was one.</param>
+    /// <param name="register">Registers the schedule with the runtime.</param>
+    /// <remarks>
+    /// In this order, because the hosts of a Service Bus schedule follow the stored state: a tick of the new cron that comes before the state is stored is dropped as one of a replaced schedule. And when
+    /// the store fails, the caller gets an error and the schedule runs on as before. A runtime that rejects the expression leaves the job untouched, and the state is put back:
+    /// a stored override that is not valid would be applied again at every start.
+    /// </remarks>
+    private static async Task SaveThenRegisterAsync(IFlowScheduleStateStore store, FlowScheduleState changed, FlowScheduleState? previous, Action register)
+    {
+        await store.SaveAsync(changed);
+        try
+        {
+            register();
+        }
+        catch (Exception ex) when (ex is ArgumentException or FormatException)
+        {
+            await store.SaveAsync(previous ?? new FlowScheduleState { JobId = changed.JobId, FlowId = changed.FlowId, FlowName = changed.FlowName, TriggerKey = changed.TriggerKey });
+            throw;
+        }
+    }
+
     /// <summary>What to store as the override of a schedule: nothing, when it is the expression of the manifest anyway.</summary>
     /// <param name="cron">The expression that was set, or <see langword="null"/>.</param>
     /// <param name="manifestJson">The manifest of the flow.</param>
@@ -2426,6 +2473,15 @@ public static partial class DashboardServiceCollectionExtensions
         => !PersistsOverrides(http) && http.RequestServices.GetService<IRecurringTriggerInspector>() is { } inspector
             ? (await inspector.GetJobsAsync()).FirstOrDefault(job => string.Equals(job.Id, jobId, StringComparison.Ordinal))?.Cron
             : null;
+
+    /// <summary>Whether the manifest of a flow names the signal of a step as a text, or not at all, and not with an expression, whose value can be secret.</summary>
+    /// <returns><see langword="false"/> also when this host does not know the flow or the step.</returns>
+    private static bool HasPlainSignalName(FlowRegistry? flows, Guid flowId, string stepKey)
+        => flows is not null
+            && flows.TryGetFlow(flowId, out var flow)
+            && flow.Manifest.Steps.FindStep(stepKey) is { } step
+            && step.Inputs.Where(static input => string.Equals(input.Key, "signalName", StringComparison.OrdinalIgnoreCase))
+                .All(static input => input.Value is null || (input.Value is JsonElement json ? json.GetString() : input.Value as string) is { } name && !name.TrimStart().StartsWith('@'));
 
     private static string? ExtractCronExpression(string manifestJson, string triggerKey)
     {

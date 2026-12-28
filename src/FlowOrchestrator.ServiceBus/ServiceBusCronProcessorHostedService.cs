@@ -133,26 +133,44 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
         }
     }
 
-    /// <summary>Brings the schedules of this replica in line with the shared state, and revives those whose chain is lost; a failure is logged.</summary>
+    /// <summary>Compares the schedules of the shared state with the cron queue and starts what is missing (<see cref="ServiceBusRecurringTriggerHub.ReconcileAsync"/>); a failure is logged.</summary>
     /// <returns>A task that completes once the schedules were checked.</returns>
     /// <remarks>
-    /// A replica learns of a change only from the ticks that it happens to get. When a flow was enabled on a replica that has stopped since, no other one holds its schedule.
-    /// One or two store reads per cron trigger that this replica does not hold, and per chain that is lost.
     /// Only where every replica can see that a job is paused. Without shared pause state, the replica a job was paused on ends
     /// its chain on purpose, and the others must not bring it back.
+    /// Two store reads per check, whatever the number of flows; none when no registered flow has a cron trigger.
     /// </remarks>
     internal async Task CheckChainsAsync()
     {
         try
         {
             await using var scope = _scopeFactory.CreateAsyncScope();
-            if (scope.ServiceProvider.GetService<FlowSchedulerOptions>() is { PersistOverrides: true }
-                && scope.ServiceProvider.GetService<IFlowScheduleStateStore>() is not null)
+            var services = scope.ServiceProvider;
+            if (services.GetService<FlowSchedulerOptions>() is not { PersistOverrides: true }
+                || services.GetService<IFlowScheduleStateStore>() is not { } stateStore
+                || services.GetService<IFlowStore>() is not { } flowStore
+                || services.GetService<FlowRegistry>() is not { } flows)
             {
-                await _hub.ReviveLostChainsAsync(async (jobId, flowId, triggerKey) =>
-                    (await ReadScheduleAsync(scope.ServiceProvider, jobId, flowId, triggerKey).ConfigureAwait(false)).Cron).ConfigureAwait(false);
-                await RegisterMissingAsync(scope.ServiceProvider).ConfigureAwait(false);
+                return;
             }
+
+            var triggers = flows.Flows
+                .SelectMany(static flow => flow.Manifest.Triggers, static (flow, trigger) => (flow.Id, trigger.Key, Cron: CronOf(trigger.Value)))
+                .Where(static trigger => trigger.Cron is not null)
+                .ToList();
+            if (triggers.Count == 0)
+            {
+                return;
+            }
+
+            var records = (await flowStore.GetAllAsync().ConfigureAwait(false)).ToDictionary(static record => record.Id);
+            var states = (await stateStore.GetAllAsync().ConfigureAwait(false)).ToDictionary(static state => state.JobId, StringComparer.Ordinal);
+            await _hub.ReconcileAsync(triggers.ConvertAll(trigger =>
+            {
+                var jobId = RecurringTriggerJobId.Create(trigger.Id, trigger.Key);
+                var schedule = Judge(records.GetValueOrDefault(trigger.Id), states.GetValueOrDefault(jobId), trigger.Key, trigger.Cron!);
+                return new ServiceBusRecurringTriggerHub.SharedSchedule(jobId, trigger.Id, trigger.Key, schedule.Cron!, schedule.Authority == ScheduleAuthority.Active);
+            })).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -161,32 +179,7 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
         }
     }
 
-    private async Task RegisterMissingAsync(IServiceProvider services)
-    {
-        if (services.GetService<FlowRegistry>() is not { } flows)
-        {
-            return;
-        }
-
-        foreach (var flow in flows.Flows)
-        {
-            foreach (var (triggerKey, trigger) in flow.Manifest.Triggers)
-            {
-                var jobId = RecurringTriggerJobId.Create(flow.Id, triggerKey);
-                if (trigger.Type != TriggerType.Cron || _hub.TryGetJob(jobId, out _))
-                {
-                    continue;
-                }
-
-                var schedule = await ReadScheduleAsync(services, jobId, flow.Id, triggerKey).ConfigureAwait(false);
-                if (schedule is { Authority: ScheduleAuthority.Active, Cron: { } cron })
-                {
-                    // Adopts the chain that is on the queue, if there is one.
-                    _hub.RegisterOrUpdate(jobId, flow.Id, triggerKey, cron);
-                }
-            }
-        }
-    }
+    private static string? CronOf(TriggerMetadata trigger) => trigger.Type == TriggerType.Cron && trigger.TryGetCronExpression(out var cron) ? cron : null;
 
     private async Task WaitForHostStartedAsync(CancellationToken stoppingToken)
     {
@@ -238,8 +231,11 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
                     return;
                 }
 
-                // The run was due before the delay. A deploy that has changed the cron since does not take it back; somebody who has set another one does.
-                if (schedule.Authority == ScheduleAuthority.Muted || (schedule.IsOverridden && !IsSameCron(schedule.Cron, retriedCron)))
+                ThrowIfUnreadable(schedule);
+
+                // The run was due before the delay. A deploy that has changed the cron since does not take it back; somebody who has set another one, or that of the manifest again, does.
+                if (schedule.Authority == ScheduleAuthority.Muted
+                    || (schedule.Cron is not null && !ServiceBusRecurringTriggerHub.IsSameCron(schedule.Cron, retriedCron) && (schedule.IsOverridden || schedule.ChangedAt > envelope.ScheduledFor)))
                 {
                     LogTickDropped(_logger, Sanitize(envelope.JobId), envelope.ScheduledFor, "its run was delayed, and the schedule was paused, disabled or changed since");
                     await args.CompleteMessageAsync(args.Message, CancellationToken.None).ConfigureAwait(false);
@@ -249,7 +245,8 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
 
             if (recurring)
             {
-                var action = await DecideAsync(scope.ServiceProvider, envelope).ConfigureAwait(false);
+                var schedule = await ReadScheduleAsync(scope.ServiceProvider, envelope.JobId, envelope.FlowId, envelope.TriggerKey).ConfigureAwait(false);
+                var action = Decide(schedule, envelope);
                 if (action == TickAction.HandBack)
                 {
                     await HandBackAsync(args, envelope).ConfigureAwait(false);
@@ -283,9 +280,13 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
                 {
                     nextFire = ServiceBusRecurringTriggerHub.ComputeNext(envelope.Cron, _timeProvider.GetUtcNow());
                 }
-                await _hub.ScheduleNextAsync(
-                        envelope.JobId, envelope.FlowId, envelope.TriggerKey, envelope.Cron, nextFire, envelope.ChainEpoch, CancellationToken.None)
-                    .ConfigureAwait(false);
+                if (nextFire < DateTimeOffset.MaxValue)
+                {
+                    await _hub.ScheduleNextAsync(
+                            envelope.JobId, envelope.FlowId, envelope.TriggerKey, envelope.Cron, nextFire, _hub.EpochOf(envelope.JobId, envelope.ChainEpoch), CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+
                 perpetuated = true;
 
                 if (action == TickAction.Perpetuate)
@@ -295,6 +296,9 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
                     await args.CompleteMessageAsync(args.Message, CancellationToken.None).ConfigureAwait(false);
                     return;
                 }
+
+                // The chain goes on. Whether this run may start is asked again when the message comes back.
+                ThrowIfUnreadable(schedule);
             }
 
             var runner = scope.ServiceProvider.GetRequiredService<IServiceBusFlowRunner>();
@@ -369,12 +373,11 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
     /// <summary>
     /// Decides whether a recurring tick fires, is kept alive without a run, or is dropped; see the class remarks.
     /// </summary>
-    /// <param name="services">The tick's scope.</param>
+    /// <param name="schedule">What the shared state says.</param>
     /// <param name="envelope">The recurring tick.</param>
     /// <returns>What the consumer does with the tick.</returns>
-    private async Task<TickAction> DecideAsync(IServiceProvider services, CronEnvelope envelope)
+    private TickAction Decide(Schedule schedule, CronEnvelope envelope)
     {
-        var schedule = await ReadScheduleAsync(services, envelope.JobId, envelope.FlowId, envelope.TriggerKey).ConfigureAwait(false);
         var authority = schedule.Authority;
         if (authority == ScheduleAuthority.Inactive)
         {
@@ -384,25 +387,14 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
             return TickAction.HandBack;
         }
 
-        if (schedule.Cron is { } current)
+        if (schedule.Cron is { } current && !ServiceBusRecurringTriggerHub.IsSameCron(current, envelope.Cron))
         {
-            // Before the tick is judged: a replica that knows only a replaced cron takes the ticks of the right chain for those of an older one.
+            // The schedule runs on another cron: this tick belongs to a replaced chain. Every replica
+            // sharing the store reaches the same answer, so a replica that has not yet seen the new chain does
+            // not fire (and perpetuate) the old one. Whoever changed the cron has started the right chain; if that went wrong, CheckChainsAsync does.
             _hub.CorrectCron(envelope.JobId, current);
-            if (!IsSameCron(current, envelope.Cron))
-            {
-                // The schedule runs on another cron: this tick belongs to a replaced chain. Every replica
-                // sharing the store reaches the same answer, so a replica that has not yet seen the new chain does
-                // not fire (and perpetuate) the old one. Dropping it may leave the job without a chain, when the replica that
-                // started the right one was wrong about its age, or has never got to it. So look for one, and start it if there is none.
-                // A muted job gets its chain with the resume.
-                LogTickDropped(_logger, Sanitize(envelope.JobId), envelope.ScheduledFor, "its cron is not the one of the schedule any more (the chain was replaced)");
-                if (authority == ScheduleAuthority.Active)
-                {
-                    _hub.RegisterOrUpdate(envelope.JobId, envelope.FlowId, envelope.TriggerKey, current);
-                }
-
-                return TickAction.Drop;
-            }
+            LogTickDropped(_logger, Sanitize(envelope.JobId), envelope.ScheduledFor, "its cron is not the one of the schedule any more (the chain was replaced)");
+            return TickAction.Drop;
         }
 
         // Muted and Active both register the job from the tick where this process does not hold it: the shared
@@ -411,13 +403,18 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
         var verdict = _hub.ObserveTick(
             envelope,
             registerIfMissing: authority is ScheduleAuthority.Active or ScheduleAuthority.Muted,
-            paused: authority == ScheduleAuthority.Unknown ? null : muted);
+            paused: authority == ScheduleAuthority.Unknown ? null : muted,
+            isCurrent: schedule.Cron is not null);
         switch (verdict)
         {
             case ServiceBusRecurringTriggerHub.TickVerdict.Current:
                 return muted ? TickAction.Perpetuate : TickAction.Fire;
             case ServiceBusRecurringTriggerHub.TickVerdict.CurrentMuted:
                 return TickAction.Perpetuate;
+            case ServiceBusRecurringTriggerHub.TickVerdict.NotRegistered when schedule.IsUnreadable:
+                // Paused here, or never known: only the store could tell. Dropping it would end a schedule that may be on.
+                ThrowIfUnreadable(schedule);
+                return TickAction.Drop;
             case ServiceBusRecurringTriggerHub.TickVerdict.NotRegistered:
                 LogTickDropped(_logger, Sanitize(envelope.JobId), envelope.ScheduledFor, "the job is not registered (paused or removed)");
                 return TickAction.Drop;
@@ -434,7 +431,18 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
     /// <param name="Authority">Whether it runs, and who can tell.</param>
     /// <param name="Cron">The cron that it runs on; <see langword="null"/> when only this process's registration knows it.</param>
     /// <param name="IsOverridden">Whether somebody has set that cron, in place of the one in the manifest.</param>
-    private readonly record struct Schedule(ScheduleAuthority Authority, string? Cron = null, bool IsOverridden = false);
+    /// <param name="ChangedAt">When somebody last paused, resumed or changed the schedule, if ever.</param>
+    /// <param name="IsUnreadable">Whether the store did not answer.</param>
+    private readonly record struct Schedule(ScheduleAuthority Authority, string? Cron = null, bool IsOverridden = false, DateTimeOffset? ChangedAt = null, bool IsUnreadable = false);
+
+    // A schedule may have been paused on another replica, and this one would not know. The message is delivered again, or comes back later.
+    private static void ThrowIfUnreadable(Schedule schedule)
+    {
+        if (schedule.IsUnreadable)
+        {
+            throw new InvalidOperationException("The state of the schedule could not be read, so it is not known whether it is paused. The run is started when the state can be read.");
+        }
+    }
 
     /// <summary>
     /// Reads the shared, persisted view of a schedule: the flow registry, the flow's enabled flag and stored manifest and — with
@@ -487,21 +495,22 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
                 return new Schedule(disabled ? ScheduleAuthority.Muted : ScheduleAuthority.Unknown);
             }
 
-            // An unparseable override is ignored, as the startup sync ignores it.
-            var state = await stateStore.GetAsync(jobId).ConfigureAwait(false);
-            var isOverridden = !string.IsNullOrWhiteSpace(state?.CronOverride) && IsParseable(state.CronOverride);
-            var cron = isOverridden ? state!.CronOverride! : CronOfManifest(record?.ManifestJson, triggerKey) is { } stored && IsParseable(stored) ? stored : ownCron;
-            return new Schedule(disabled || state?.IsPaused == true ? ScheduleAuthority.Muted : ScheduleAuthority.Active, cron, isOverridden);
+            return Judge(record, await stateStore.GetAsync(jobId).ConfigureAwait(false), triggerKey, ownCron);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             LogAuthorityUnavailable(_logger, ex, Sanitize(jobId));
-            return new Schedule(ScheduleAuthority.Unknown);
+            return new Schedule(ScheduleAuthority.Unknown, IsUnreadable: true);
         }
     }
 
-    // A space at an end does not make another schedule.
-    private static bool IsSameCron(string? one, string? other) => one.AsSpan().Trim().SequenceEqual(other.AsSpan().Trim());
+    private Schedule Judge(FlowDefinitionRecord? record, FlowScheduleState? state, string triggerKey, string ownCron)
+    {
+        // An unparseable override is ignored, as the startup sync ignores it.
+        var isOverridden = !string.IsNullOrWhiteSpace(state?.CronOverride) && IsParseable(state.CronOverride);
+        var cron = isOverridden ? state!.CronOverride! : CronOfManifest(record?.ManifestJson, triggerKey) is { } stored && IsParseable(stored) ? stored : ownCron;
+        return new Schedule(record is { IsEnabled: false } || state?.IsPaused == true ? ScheduleAuthority.Muted : ScheduleAuthority.Active, cron, isOverridden, state?.UpdatedAtUtc);
+    }
 
     private static string? CronOfManifest(string? manifestJson, string triggerKey)
     {

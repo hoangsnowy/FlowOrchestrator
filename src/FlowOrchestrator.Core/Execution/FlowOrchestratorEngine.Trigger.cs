@@ -499,6 +499,7 @@ internal sealed partial class FlowOrchestratorEngine
         Exception? last = null;
         var isCancelled = false;
         var isClosed = false;
+        var isOurs = false;   // a worker that was faster has said itself how the run ended
         for (var tries = 0; !isCancelled || !isClosed; tries++)
         {
             isCancelled = isCancelled || await TryAsync(CancelAsync).ConfigureAwait(false);
@@ -506,7 +507,7 @@ internal sealed partial class FlowOrchestratorEngine
             // The cancel comes first, but does not hold this up for ever: it is another table, and a run that is closed is not started later either.
             if (!isClosed && (isCancelled || tries > 0))
             {
-                isClosed = await TryAsync(() => _runStore.CompleteRunIfActiveAsync(runId, StepStatus.Failed.ToString())).ConfigureAwait(false);
+                isClosed = await TryAsync(async () => isOurs = await _runStore.CompleteRunIfActiveAsync(runId, StepStatus.Failed.ToString()).ConfigureAwait(false)).ConfigureAwait(false);
             }
 
             if (tries == StorageRetry.Pauses.Length)
@@ -532,7 +533,7 @@ internal sealed partial class FlowOrchestratorEngine
             await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey).ConfigureAwait(false);
         }
 
-        if (isLogged)
+        if (isLogged && isOurs)
         {
             EngineLog.RunCompleted(_logger, EngineLog.LevelOfEnd(nameof(StepStatus.Failed)), runId, nameof(StepStatus.Failed));
         }

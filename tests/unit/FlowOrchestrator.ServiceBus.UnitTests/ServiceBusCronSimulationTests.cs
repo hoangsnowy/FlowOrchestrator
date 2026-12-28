@@ -24,6 +24,8 @@ public sealed class ServiceBusCronSimulationTests
     private const string EveryMinute = "* * * * *";
     private const string EveryTwoMinutes = "*/2 * * * *";
     private const string EveryThreeMinutes = "*/3 * * * *";
+    private const string Daily = "0 3 * * *";
+    private const string Monthly = "0 0 1 * *";
     private static readonly Guid _flowId = Guid.Parse("5f0e0000-0000-4000-8002-0000000000aa");
     private static readonly string _jobId = RecurringTriggerJobId.Create(_flowId, "tick");
 
@@ -73,6 +75,19 @@ public sealed class ServiceBusCronSimulationTests
 
         public bool IsEnabled { get; private set; } = true;
 
+        /// <summary>Whether the flow store fails.</summary>
+        public bool IsStoreAway { get; set; }
+
+        /// <summary>Whether the queue takes no message, no cancellation and no peek.</summary>
+        public bool IsBrokerAway
+        {
+            set
+            {
+                _queue.OnSend = value ? _ => throw new ServiceBusException("away", ServiceBusFailureReason.ServiceCommunicationProblem) : null;
+                _queue.OnPeek = value ? () => throw new ServiceBusException("away", ServiceBusFailureReason.ServiceCommunicationProblem) : null;
+            }
+        }
+
         public async Task<bool> IsPausedAsync() => (await _state.GetAsync(_jobId))?.IsPaused == true;
 
         public async Task<string> CurrentCronAsync() => (await _state.GetAsync(_jobId))?.CronOverride ?? StoredCron;
@@ -90,7 +105,8 @@ public sealed class ServiceBusCronSimulationTests
             var flow = new CronFlow(cron);
             var flows = new FlowRegistry([flow]);
             var store = Substitute.For<IFlowStore>();
-            store.GetByIdAsync(_flowId).Returns(_ => new FlowDefinitionRecord { Id = _flowId, IsEnabled = IsEnabled, ManifestJson = _manifest });
+            store.GetByIdAsync(_flowId).Returns(_ => IsStoreAway ? throw new TimeoutException("away") : new FlowDefinitionRecord { Id = _flowId, IsEnabled = IsEnabled, ManifestJson = _manifest });
+            store.GetAllAsync().Returns(_ => [new FlowDefinitionRecord { Id = _flowId, IsEnabled = IsEnabled, ManifestJson = _manifest }]);
             var options = new FlowSchedulerOptions { PersistOverrides = true };
             var services = new ServiceCollection()
                 .AddSingleton<IServiceBusFlowRunner>(new Runner(Clock, Runs)).AddSingleton(flows).AddSingleton(store).AddSingleton<IFlowScheduleStateStore>(_state).AddSingleton(options)
@@ -129,20 +145,20 @@ public sealed class ServiceBusCronSimulationTests
 
         public async Task ResumeAsync(Replica replica)
         {
-            replica.Hub.RegisterOrUpdate(_jobId, _flowId, "tick", await CurrentCronAsync());
             await SaveAsync(isPaused: false, (await _state.GetAsync(_jobId))?.CronOverride);
+            replica.Hub.RegisterOrUpdate(_jobId, _flowId, "tick", await CurrentCronAsync());
             Log($"resume on {replica.Name}");
         }
 
         public async Task PutCronAsync(Replica replica, string cron)
         {
             var isPaused = await IsPausedAsync();
+            await SaveAsync(isPaused, cron);
             if (!isPaused)
             {
                 replica.Hub.RegisterOrUpdate(_jobId, _flowId, "tick", cron);
             }
 
-            await SaveAsync(isPaused, cron);
             Log($"put [{cron}] on {replica.Name}");
         }
 
@@ -187,7 +203,8 @@ public sealed class ServiceBusCronSimulationTests
     {
         // Arrange
         var count = int.TryParse(Environment.GetEnvironmentVariable("FO_CRON_SEEDS"), out var set) ? set : 250;
-        string[] crons = [EveryMinute, EveryTwoMinutes, EveryThreeMinutes];
+        // A slow cron leaves a tick on the queue for a long time, and a chain that seems to be newer than all others.
+        string[] crons = [EveryMinute, EveryTwoMinutes, EveryThreeMinutes, Daily, Monthly];
         var failures = new List<string>();
         var judged = 0;
 
@@ -212,9 +229,9 @@ public sealed class ServiceBusCronSimulationTests
                     case 1: await world.EnableAsync(replica, true); break;
                     case 2: await world.PauseAsync(replica); break;
                     case 3: await world.ResumeAsync(replica); break;
-                    case 4: await world.PutCronAsync(replica, crons[random.Next(3)]); break;
+                    case 4: await world.PutCronAsync(replica, crons[random.Next(5)]); break;
                     case 7 when world.Replicas.Count > 1: world.Stop(replica); break;
-                    case 5 or 6 when world.Replicas.Count < 4: await world.StartAsync(crons[random.Next(2)]); break;
+                    case 5 or 6 when world.Replicas.Count < 4: await world.StartAsync(crons[random.Next(5)]); break;
                 }
             }
 
@@ -223,7 +240,7 @@ public sealed class ServiceBusCronSimulationTests
             var before = world.Runs.Count;
             await world.RunAsync(12, random.Next);
             var runs = world.Runs.Count - before;
-            var expected = !world.IsEnabled || await world.IsPausedAsync() ? 0 : await world.CurrentCronAsync() switch { EveryMinute => 12, EveryTwoMinutes => 6, _ => 4 };
+            var expected = !world.IsEnabled || await world.IsPausedAsync() ? 0 : await world.CurrentCronAsync() switch { EveryMinute => 12, EveryTwoMinutes => 6, EveryThreeMinutes => 4, _ => 0 };
             judged += expected > 0 ? 1 : 0;
             if (runs != expected)
             {
@@ -232,7 +249,7 @@ public sealed class ServiceBusCronSimulationTests
         }
 
         // Assert
-        Assert.True(judged > count / 5, $"Only {judged} of {count} seeds ended with a schedule that is on.");
+        Assert.True(judged > count / 10, $"Only {judged} of {count} seeds ended with a schedule that is on.");
         Assert.True(failures.Count == 0, $"{failures.Count} of {count} seeds went wrong. The first:\n{failures.FirstOrDefault()}");
     }
 
@@ -264,7 +281,6 @@ public sealed class ServiceBusCronSimulationTests
     public async Task Override_changed_on_one_replica_and_removed_on_the_other_leaves_the_daily_schedule(string second, bool isOtherFirst)
     {
         // Arrange - an override that both replicas know.
-        const string Daily = "0 3 * * *";
         var world = new World();
         var one = await world.StartAsync(Daily);
         var other = await world.StartAsync(Daily);
@@ -309,5 +325,91 @@ public sealed class ServiceBusCronSimulationTests
 
         // Assert - on the cron of the new version.
         Assert.Equal(30, world.Runs.Count - before);
+    }
+
+    [Fact]
+    public async Task Slow_schedule_whose_tick_is_left_on_the_queue_does_not_stand_for_the_new_one()
+    {
+        // Arrange - the broker is away while the cron is changed: the tick of the daily schedule stays, and that of the new one is not sent.
+        var world = new World();
+        var replica = await world.StartAsync(Daily);
+        await world.RunAsync(1, _ => 0);
+        world.IsBrokerAway = true;
+        await world.PutCronAsync(replica, EveryMinute);
+        world.IsBrokerAway = false;
+
+        // Act
+        await world.RunAsync(4, _ => 0);
+        var before = world.Runs.Count;
+        await world.RunAsync(60, _ => 0);
+
+        // Assert
+        Assert.Equal(60, world.Runs.Count - before);
+    }
+
+    [Fact]
+    public async Task Chain_that_once_ran_on_a_monthly_cron_does_not_outrank_the_current_one()
+    {
+        // Arrange - the other replica remembers a chain whose first tick is next month, and has forgotten the job by a pause.
+        var world = new World();
+        var one = await world.StartAsync(Monthly);
+        var other = await world.StartAsync(Monthly);
+        await world.PutCronAsync(other, EveryMinute);
+        await world.PauseAsync(other);
+        await world.PutCronAsync(other, EveryTwoMinutes);
+        await world.RunAsync(5, _ => 1);
+        var next = 0;
+
+        // Act - the first one starts a chain, without knowing of that one.
+        await world.ResumeAsync(one);
+        await world.RunAsync(4, count => next++ % count);
+        var before = world.Runs.Count;
+        await world.RunAsync(60, count => next++ % count);
+
+        // Assert
+        Assert.Equal(30, world.Runs.Count - before);
+    }
+
+    [Fact]
+    public async Task Cron_that_never_fires_can_be_replaced()
+    {
+        // Arrange - the 31st of February.
+        var world = new World();
+        var replica = await world.StartAsync(EveryMinute);
+        await world.PutCronAsync(replica, "0 0 31 2 *");
+        await world.RunAsync(5, _ => 0);
+
+        // Act
+        await world.PutCronAsync(replica, EveryMinute);
+        var before = world.Runs.Count;
+        await world.RunAsync(60, _ => 0);
+
+        // Assert
+        Assert.Equal(60, world.Runs.Count - before);
+    }
+
+    [Fact]
+    public async Task Tick_whose_schedule_cannot_be_read_starts_its_run_when_it_can_and_none_when_it_is_paused()
+    {
+        // Arrange - paused on the one; the other one has not heard of it, and the store does not answer it.
+        var world = new World();
+        var one = await world.StartAsync(EveryMinute);
+        await world.StartAsync(EveryMinute);
+        await world.RunAsync(3, _ => 1);
+        await world.PauseAsync(one);
+        world.IsStoreAway = true;
+
+        // Act
+        await world.RunAsync(1, _ => 1);
+        var whileAway = world.Runs.Count;
+        world.IsStoreAway = false;
+        await world.RunAsync(3, _ => 1);
+        var whilePaused = world.Runs.Count;
+        await world.ResumeAsync(one);
+        await world.RunAsync(10, _ => 1);
+
+        // Assert
+        Assert.Equal((3, 3), (whileAway, whilePaused));
+        Assert.InRange(world.Runs.Count - whilePaused, 9, 11);
     }
 }
