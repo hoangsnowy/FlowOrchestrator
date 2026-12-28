@@ -33,15 +33,15 @@ internal sealed class TokenBucketWebhookRateLimiter : IWebhookRateLimiter, IDisp
         if (!options.IsEnabled || IsDisposed)
             return new RateLimitDecision(true, TimeSpan.Zero);
 
-        var (tokenLimit, tokensPerPeriod) = Parameters(options);
+        var (tokenLimit, tokensPerPeriod, period) = Parameters(options);
 
         // Two attempts: a concurrent parameter change may dispose the bucket this call just read.
         for (var attempt = 0; ; attempt++)
         {
-            var bucket = _buckets.GetOrAdd(key, static (_, p) => Bucket.Create(p.tokenLimit, p.tokensPerPeriod), (tokenLimit, tokensPerPeriod));
-            if (bucket.TokenLimit != tokenLimit || bucket.TokensPerPeriod != tokensPerPeriod)
+            var bucket = _buckets.GetOrAdd(key, static (_, p) => Bucket.Create(p.tokenLimit, p.tokensPerPeriod, p.period), (tokenLimit, tokensPerPeriod, period));
+            if (bucket.TokenLimit != tokenLimit || bucket.TokensPerPeriod != tokensPerPeriod || bucket.Period != period)
             {
-                var rebuilt = Bucket.Create(tokenLimit, tokensPerPeriod);
+                var rebuilt = Bucket.Create(tokenLimit, tokensPerPeriod, period);
                 if (_buckets.TryUpdate(key, rebuilt, bucket))
                 {
                     DisposeQuietly(bucket.Limiter);
@@ -82,10 +82,13 @@ internal sealed class TokenBucketWebhookRateLimiter : IWebhookRateLimiter, IDisp
         }
     }
 
-    private static (int TokenLimit, int TokensPerPeriod) Parameters(WebhookRateLimitOptions options)
+    // Whole tokens only, so a rate with a fraction gets a longer period: 0.1 per second is one in ten seconds, 1.5 are two in 1.33 seconds.
+    private static (int TokenLimit, int TokensPerPeriod, TimeSpan Period) Parameters(WebhookRateLimitOptions options)
     {
         var tokensPerPeriod = Math.Max(1, (int)Math.Ceiling(options.PermitsPerSecond));
-        return (options.BurstSize ?? tokensPerPeriod, tokensPerPeriod);
+        // The limiter throws outside of these bounds, which would answer every delivery with 500. A timer takes 49 days at most.
+        var seconds = Math.Clamp(tokensPerPeriod / options.PermitsPerSecond, 1, TimeSpan.SecondsPerDay * 40);
+        return (Math.Max(1, options.BurstSize ?? tokensPerPeriod), tokensPerPeriod, TimeSpan.FromSeconds(seconds));
     }
 
     private static void DisposeQuietly(TokenBucketRateLimiter limiter)
@@ -106,16 +109,17 @@ internal sealed class TokenBucketWebhookRateLimiter : IWebhookRateLimiter, IDisp
     }
 
     /// <summary>A limiter plus the parameters it was built with, so a parameter change is detectable.</summary>
-    private sealed record Bucket(int TokenLimit, int TokensPerPeriod, TokenBucketRateLimiter Limiter)
+    private sealed record Bucket(int TokenLimit, int TokensPerPeriod, TimeSpan Period, TokenBucketRateLimiter Limiter)
     {
-        public static Bucket Create(int tokenLimit, int tokensPerPeriod) => new(
+        public static Bucket Create(int tokenLimit, int tokensPerPeriod, TimeSpan period) => new(
             tokenLimit,
             tokensPerPeriod,
+            period,
             new TokenBucketRateLimiter(new TokenBucketRateLimiterOptions
             {
                 TokenLimit = tokenLimit,
                 QueueLimit = 0,
-                ReplenishmentPeriod = TimeSpan.FromSeconds(1),
+                ReplenishmentPeriod = period,
                 TokensPerPeriod = tokensPerPeriod,
                 AutoReplenishment = true,
             }));

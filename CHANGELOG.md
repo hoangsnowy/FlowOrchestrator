@@ -17,6 +17,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **An IP list that cannot be read:** an unknown preset (`githb`), an entry that is not an address in full (`203.0.113` means 203.0.0.113 to .NET), or an allow list without entries. Such entries were dropped, and an allow list with nothing left in
   it admitted everybody.
 - **An input that is set twice in different spellings** (`webhookSecret` and `WebhookSecret`).
+- **A limit that cannot be read:** `webhookReplayToleranceSeconds = "5m"` or a `TimeSpan`, a rate or burst that is not a number, a `webhookRateLimitPerIp` that is neither true nor false. Such a value was ignored, and the endpoint had no
+  such protection. The replay tolerance is a whole number of seconds.
+- **`MapFlowDashboard()` without `AddFlowDashboard(...)`.** The dashboard came up, but webhooks skipped their gates and Basic Auth was not read from the configuration.
 
 On a host that has not seen the flow at startup, the deliveries are refused instead: `401` with `signature_scheme_missing`, `key_not_configured` or `secret_not_configured`, `403` with `ip_rules_invalid`. EventId 4015 says once what is wrong.
 
@@ -37,6 +40,16 @@ This concerns callers with the role `flow-viewer`, and everybody on a dashboard 
   that looks like a secret.
 - **Why a step was skipped.** The evaluation of a `When` clause showed the values that it read, such as a whole output with a token in it, or the error of another step.
 - **JSON in a string,** such as the body that a step received from an API, was not masked.
+
+### Fixed — webhook settings that did not do what the documentation says
+
+- **Audit mode refused genuine deliveries** with `401` if the key is in `webhookSecret` and the IP, rate or replay gate objected to them. It records the objection and lets them through, as it always did with the key in `webhookHmacKey`.
+- **`webhookSignatureScheme = "Custom"` with a signed timestamp** read `webhookTimestampHeader` only when `webhookRequireTimestamp` was set, and refused every delivery otherwise.
+- **A verifier of your own** (`AddWebhookSignatureVerifier`) that the manifest names in another case answered `500`.
+- **A rate below one per second** was rounded up to one per second. `0.1` is one delivery in ten seconds now.
+- **`webhookRateLimitPerIp` given as a text**, as `appsettings.json` gives it, was ignored, as were a rate or tolerance of the type `decimal` or `float`.
+- **Deliveries to a disabled flow (`403`) and bodies over the limit (`413`)** left no trace. They are logged (EventId 4016 and 4004) and counted in `webhook_received_total` and `webhook_rejected_total`, with the reasons `flow_disabled` and
+  `payload_too_large`. They still get no row in the delivery log.
 
 ### Changed — Service Bus runs 32 steps of a flow at once, not 8
 

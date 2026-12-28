@@ -56,4 +56,7 @@ internal static partial class WebhookLog
 
     [LoggerMessage(EventId = 4015, Level = LogLevel.Error, Message = "Webhook flow {FlowId} ('{TriggerKey}') {Problem}. Its deliveries are refused; in Audit mode, those with an unchecked HMAC key or an unreadable IP list are only recorded.")]
     public static partial void TriggerMisconfigured(ILogger logger, Guid flowId, string triggerKey, string problem);
+
+    [LoggerMessage(EventId = 4016, Level = LogLevel.Warning, Message = "Webhook refused: flow {FlowId} ('{TriggerKey}') is disabled.")]
+    public static partial void FlowDisabled(ILogger logger, Guid flowId, string triggerKey);
 }
