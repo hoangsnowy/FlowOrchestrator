@@ -315,6 +315,11 @@ public sealed class ScheduleEndpointTests : IDisposable
         const string newCron = "0 0 * * *";
         var (flowId, jobId) = FlowWithCron(ManifestCron, before is null ? null : new FlowScheduleState { CronOverride = before });
         var saved = new List<string?>();
+        if (before is not null)
+        {
+            Stateful(jobId, new FlowScheduleState { JobId = jobId, CronOverride = before });
+        }
+
         _server.ScheduleStateStore.When(s => s.SaveAsync(Arg.Any<FlowScheduleState>())).Do(call => saved.Add(call.Arg<FlowScheduleState>().CronOverride));
         _server.TriggerDispatcher
             .When(d => d.RegisterOrUpdate(jobId, flowId, "cron", newCron))
@@ -331,16 +336,22 @@ public sealed class ScheduleEndpointTests : IDisposable
     }
 
     [Theory]
-    [InlineData("pause", false)]
-    [InlineData("resume", true)]
-    [InlineData("cron", false)]
-    public async Task Change_of_a_schedule_that_the_runtime_cannot_make_is_taken_back(string action, bool isPaused)
+    [InlineData("resume", true, false)]
+    [InlineData("resume", true, true)]
+    [InlineData("cron", false, false)]
+    [InlineData("cron", false, true)]
+    [InlineData("pause", false, false)]
+    public async Task Change_of_a_schedule_that_the_runtime_cannot_make_is_taken_back(string action, bool isPaused, bool isChangedElsewhere)
     {
-        // Arrange - Hangfire writes to a storage of its own, which can be away or locked while that of the flows is not.
-        var (_, jobId) = FlowWithCron(ManifestCron, new FlowScheduleState { IsPaused = isPaused, CronOverride = "0 6 * * *" });
-        var saved = new List<(bool, string?)>();
-        _server.ScheduleStateStore.When(s => s.SaveAsync(Arg.Any<FlowScheduleState>())).Do(call => saved.Add((call.Arg<FlowScheduleState>().IsPaused, call.Arg<FlowScheduleState>().CronOverride)));
-        _server.TriggerDispatcher.WhenForAnyArgs(d => d.RegisterOrUpdate(default!, default, default!, default!)).Do(_ => throw new TimeoutException("lock"));
+        // Arrange - Hangfire writes to a storage of its own, which can be away or locked while that of the flows is not. Meanwhile another host can store a change that succeeds.
+        var (_, jobId) = FlowWithCron(ManifestCron, null);
+        var stored = Stateful(jobId, new FlowScheduleState { JobId = jobId, IsPaused = isPaused, CronOverride = "0 6 * * *" });
+        _server.TriggerDispatcher.WhenForAnyArgs(d => d.RegisterOrUpdate(default!, default, default!, default!)).Do(_ =>
+        {
+            if (isChangedElsewhere)
+                stored.State = new FlowScheduleState { JobId = jobId, IsPaused = true, CronOverride = "0 9 * * *" };
+            throw new TimeoutException("lock");
+        });
         _server.TriggerDispatcher.WhenForAnyArgs(d => d.Remove(default!)).Do(_ => throw new TimeoutException("lock"));
 
         // Act
@@ -348,10 +359,50 @@ public sealed class ScheduleEndpointTests : IDisposable
             ? await _client.PutAsync($"/flows/api/schedules/{jobId}/cron", JsonBody(new { cronExpression = "0 0 * * *" }))
             : await _client.PostAsync($"/flows/api/schedules/{jobId}/{action}", null)).EnsureSuccessStatusCode());
 
-        // Assert - the caller hears of the failure, and the next start does not make the change after all.
+        // Assert - the caller hears of the failure, and the next start does not make the change after all. Only a pause stays: the runtime can have removed the job, and then nothing but the stored pause
+        // keeps the schedule on the page.
         Assert.NotNull(error);
-        Assert.Equal(2, saved.Count);
-        Assert.Equal((isPaused, "0 6 * * *"), saved[1]);
+        Assert.Equal(
+            isChangedElsewhere ? (true, "0 9 * * *") : (isPaused || action == "pause", "0 6 * * *"),
+            (stored.State.IsPaused, stored.State.CronOverride));
+    }
+
+    [Fact]
+    public async Task Change_that_fails_does_not_undo_the_one_that_was_sent_after_it()
+    {
+        // Arrange - the first request hangs in the runtime; the second one comes meanwhile.
+        var (flowId, jobId) = FlowWithCron(ManifestCron, null);
+        var stored = Stateful(jobId, new FlowScheduleState { JobId = jobId });
+        var record = await _server.FlowStore.GetByIdAsync(flowId);
+        var hangs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var isSecondHere = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        _server.TriggerDispatcher.WhenForAnyArgs(d => d.RegisterOrUpdate(default!, default, default!, default!)).Do(_ =>
+        {
+            hangs.TrySetResult();
+            release.Wait(TimeSpan.FromSeconds(60));
+            throw new TimeoutException("lock");
+        });
+        var first = Task.Run(() => _client.PutAsync($"/flows/api/schedules/{jobId}/cron", JsonBody(new { cronExpression = "0 0 * * *" })));
+        await hangs.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        _server.FlowStore.GetByIdAsync(flowId).Returns(_ =>
+        {
+            isSecondHere.TrySetResult();
+            return record;
+        });
+
+        // Act
+        var second = Task.Run(() => _client.PostAsync($"/flows/api/schedules/{jobId}/pause", null));
+        await isSecondHere.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        release.Set();
+        var error = await Record.ExceptionAsync(async () => (await first).EnsureSuccessStatusCode());
+        var answer = await second;
+
+        // Assert
+        Assert.NotNull(error);
+        Assert.Equal(HttpStatusCode.OK, answer.StatusCode);
+        Assert.Equal((true, (string?)null), (stored.State.IsPaused, stored.State.CronOverride));
+        _server.TriggerDispatcher.Received(1).Remove(jobId);
     }
 
     [Theory]
@@ -484,6 +535,20 @@ public sealed class ScheduleEndpointTests : IDisposable
     }
 
     private const string ManifestCron = "0 3 * * *";
+
+    private sealed class StoredState(FlowScheduleState state)
+    {
+        public FlowScheduleState State { get; set; } = state;
+    }
+
+    /// <summary>Makes the state store keep what is saved.</summary>
+    private StoredState Stateful(string jobId, FlowScheduleState state)
+    {
+        var stored = new StoredState(state);
+        _server.ScheduleStateStore.GetAsync(jobId).Returns(_ => stored.State);
+        _server.ScheduleStateStore.When(s => s.SaveAsync(Arg.Any<FlowScheduleState>())).Do(call => stored.State = call.Arg<FlowScheduleState>());
+        return stored;
+    }
 
     private (Guid FlowId, string JobId) FlowWithCron(string cron, FlowScheduleState? state)
     {

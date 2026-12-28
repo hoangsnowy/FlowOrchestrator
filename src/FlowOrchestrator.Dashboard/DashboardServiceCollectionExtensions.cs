@@ -1548,6 +1548,9 @@ public static partial class DashboardServiceCollectionExtensions
             }
         });
 
+        // One change of a schedule after the other: each reads the stored state, writes it, tells the runtime, and may put it back.
+        var scheduleChanges = new SemaphoreSlim(1, 1);
+
         group.MapPost("/api/schedules/{jobId}/pause", async (HttpContext http, IRecurringTriggerDispatcher triggerDispatcher, IFlowStore store, IFlowScheduleStateStore scheduleStateStore, string jobId) =>
         {
             if (!RecurringTriggerJobId.TryParse(jobId, out var flowId, out var triggerKey))
@@ -1559,9 +1562,10 @@ public static partial class DashboardServiceCollectionExtensions
 
             var flow = await store.GetByIdAsync(flowId);
             var flowName = flow?.Name ?? "Unknown";
+            using var turn = await EnterAsync(scheduleChanges, http.RequestAborted);
             var existing = await scheduleStateStore.GetAsync(jobId);
 
-            var paused = new FlowScheduleState
+            await scheduleStateStore.SaveAsync(new FlowScheduleState
             {
                 JobId = jobId,
                 FlowId = flowId,
@@ -1569,8 +1573,9 @@ public static partial class DashboardServiceCollectionExtensions
                 TriggerKey = triggerKey,
                 IsPaused = true,
                 CronOverride = OverrideOf(await CurrentCronAsync(http, jobId) ?? existing?.CronOverride, flow?.ManifestJson, triggerKey)
-            };
-            await SaveThenApplyAsync(scheduleStateStore, paused, existing, () => triggerDispatcher.Remove(jobId));
+            });
+            // When the runtime fails here, the schedule stays stored as paused. It can have removed the job all the same, and the page shows a schedule without a job only when it is paused.
+            triggerDispatcher.Remove(jobId);
             await WriteJsonAsync(http.Response,new { success = true, message = $"Job '{jobId}' paused." });
         });
 
@@ -1591,6 +1596,7 @@ public static partial class DashboardServiceCollectionExtensions
                 return;
             }
 
+            using var turn = await EnterAsync(scheduleChanges, http.RequestAborted);
             var existing = await scheduleStateStore.GetAsync(jobId);
 
             // An override persisted by an older version may not parse (the cron endpoint did not validate it).
@@ -1610,7 +1616,7 @@ public static partial class DashboardServiceCollectionExtensions
                 return;
             }
 
-            await SaveThenApplyAsync(
+            await SaveThenRegisterAsync(
                 scheduleStateStore,
                 new FlowScheduleState
                 {
@@ -1683,6 +1689,7 @@ public static partial class DashboardServiceCollectionExtensions
                 return;
             }
 
+            using var turn = await EnterAsync(scheduleChanges, http.RequestAborted);
             var existing = await scheduleStateStore.GetAsync(jobId);
             var paused = existing?.IsPaused ?? false;
 
@@ -1703,7 +1710,7 @@ public static partial class DashboardServiceCollectionExtensions
             {
                 try
                 {
-                    await SaveThenApplyAsync(scheduleStateStore, changed, existing, () => triggerDispatcher.RegisterOrUpdate(jobId, flowId, triggerKey, newCron));
+                    await SaveThenRegisterAsync(scheduleStateStore, changed, existing, () => triggerDispatcher.RegisterOrUpdate(jobId, flowId, triggerKey, newCron));
                 }
                 catch (Exception ex) when (ex is ArgumentException or FormatException)
                 {
@@ -2442,13 +2449,14 @@ public static partial class DashboardServiceCollectionExtensions
     /// <param name="store">The store.</param>
     /// <param name="changed">The new state.</param>
     /// <param name="previous">The state before, if there was one.</param>
-    /// <param name="apply">Tells the runtime.</param>
+    /// <param name="register">Registers the schedule with the runtime.</param>
     /// <remarks>
     /// In this order, because the hosts of a Service Bus schedule follow the stored state: a tick of the new cron that comes before the state is stored is dropped as one of a replaced schedule. And when
     /// the store fails, the caller gets an error and the schedule runs on as before. The state is put back when the runtime fails, whatever the reason: it rejects the expression, or, as Hangfire can, does not
     /// reach its own storage. Otherwise the change that the caller was told had failed would come with the next start, and until then the page would show what is not the case.
+    /// It is not put back over a change that somebody has made on another host in the meantime.
     /// </remarks>
-    private static async Task SaveThenApplyAsync(IFlowScheduleStateStore store, FlowScheduleState changed, FlowScheduleState? previous, Action apply)
+    private static async Task SaveThenRegisterAsync(IFlowScheduleStateStore store, FlowScheduleState changed, FlowScheduleState? previous, Action register)
     {
         // A copy: a store may hand out the object that it keeps.
         var before = new FlowScheduleState
@@ -2463,13 +2471,32 @@ public static partial class DashboardServiceCollectionExtensions
         await store.SaveAsync(changed);
         try
         {
-            apply();
+            register();
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            await store.SaveAsync(before);
+            if (await store.GetAsync(changed.JobId) is not { } stored || (stored.IsPaused == changed.IsPaused && string.Equals(stored.CronOverride, changed.CronOverride, StringComparison.Ordinal)))
+            {
+                await store.SaveAsync(before);
+            }
+
             throw;
         }
+    }
+
+    /// <summary>Waits until nobody else is in.</summary>
+    /// <param name="gate">A semaphore with one place.</param>
+    /// <param name="ct">Ends the wait; nothing has been written then.</param>
+    /// <returns>Lets the next one in when it is disposed.</returns>
+    private static async ValueTask<GateTurn> EnterAsync(SemaphoreSlim gate, CancellationToken ct)
+    {
+        await gate.WaitAsync(ct);
+        return new GateTurn(gate);
+    }
+
+    private readonly struct GateTurn(SemaphoreSlim gate) : IDisposable
+    {
+        public void Dispose() => gate.Release();
     }
 
     /// <summary>What to store as the override of a schedule: nothing, when it is the expression of the manifest anyway.</summary>

@@ -90,6 +90,40 @@ public sealed class ServiceBusCronRuleTests
         Assert.Equal(1, _queue.Count);
     }
 
+    [Fact]
+    public async Task Tick_of_a_new_cron_goes_on_although_this_host_has_scheduled_the_old_one_for_the_same_instant()
+    {
+        // Arrange - this host has scheduled 12:17 for every minute, when another one changes the cron to every 30 seconds.
+        var (here, there) = (await StartAsync(), await StartAsync());
+        await RunUntilAsync(At(12, 16, 10), here);
+        await SaveAsync(new() { CronOverride = "*/30 * * * * *" }, _clock.Now);
+        there.Hub.RegisterOrUpdate(_jobId, _flowId, "tick", "*/30 * * * * *");
+
+        // Act
+        await RunUntilAsync(At(12, 18, 10), here);
+
+        // Assert
+        Assert.Equal([At(12, 16), At(12, 16, 30), At(12, 17), At(12, 17, 30), At(12, 18)], _fires);
+    }
+
+    [Fact]
+    public async Task Tick_of_a_newer_chain_is_scheduled_beside_that_of_the_older_one()
+    {
+        // Arrange - a host of version 2.3 that knows the newer chain drops the ticks of the older one, so that the older one cannot stand for both.
+        var replica = await StartAsync();
+        _queue.Purge();
+        CronEnvelope Tick(DateTimeOffset epoch) => new() { JobId = _jobId, FlowId = _flowId, TriggerKey = "tick", Cron = EveryMinute, ScheduledFor = At(12, 16), ChainEpoch = epoch };
+
+        // Act
+        await replica.Hub.ScheduleSuccessorAsync(Tick(At(12, 16)), At(12, 17));
+        await replica.Hub.ScheduleSuccessorAsync(Tick(At(12, 16)), At(12, 17));
+        var older = _queue.Count;
+        await replica.Hub.ScheduleSuccessorAsync(Tick(At(12, 16, 30)), At(12, 17));
+
+        // Assert
+        Assert.Equal((1, 2), (older, _queue.Count));
+    }
+
     [Theory]
     [InlineData("nothing", true)]
     [InlineData("deploy with another cron", true)]
