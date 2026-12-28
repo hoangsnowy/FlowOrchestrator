@@ -1,47 +1,107 @@
+using System.Text.RegularExpressions;
+using Dapper;
+using FlowOrchestrator.Core.Storage;
+using FlowOrchestrator.Tests.Shared;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 
 namespace FlowOrchestrator.PostgreSQL.Tests;
 
 /// <summary>
-/// A database whose schema is owned by somebody else: the account of the host reads and writes, and may not create anything. SECURITY.md and the production checklist recommend it.
+/// A database whose schema is owned by somebody else: the account of the host reads and writes, and may not create anything. The statements are those of
+/// "Owning DDL changes" in the production checklist.
 /// </summary>
 public sealed class PostgreSqlRuntimeRoleTests(PostgreSqlFixture fixture) : IClassFixture<PostgreSqlFixture>
 {
-    [Fact]
-    public async Task Host_StartsOnACompleteSchema_WithoutTheRightToCreate()
+    private const string Checklist = "production-checklist.md";
+
+    private static async Task<string> SchemaOf(NpgsqlConnection connection)
     {
-        // Arrange
-        await using (var owner = new NpgsqlConnection(fixture.ConnectionString))
+        var columns = await connection.QueryAsync<string>(
+            """
+            SELECT format('%s.%s %s(%s) %s %s', table_name, column_name, data_type, character_maximum_length, is_nullable, column_default)
+            FROM information_schema.columns WHERE table_schema = 'public' ORDER BY table_name, column_name
+            """);
+        var indexes = await connection.QueryAsync<string>("SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' ORDER BY indexdef");
+        return string.Join('\n', columns.Concat(indexes));
+    }
+
+    private static async Task MigrateAsync(string connectionString)
+    {
+        var migrator = new PostgreSqlFlowOrchestratorMigrator(connectionString, NullLogger<PostgreSqlFlowOrchestratorMigrator>.Instance);
+        await migrator.StartAsync(CancellationToken.None);
+        await migrator.BackgroundIndexBuild;
+    }
+
+    /// <summary>A database of its own with the schema of this version, and a role that has got its rights as documented.</summary>
+    private async Task<(NpgsqlConnection Owner, string Runtime)> CreateAsync(string database)
+    {
+        await using (var server = new NpgsqlConnection(fixture.ConnectionString))
         {
-            await owner.OpenAsync();
-            await using var grant = new NpgsqlCommand(
-                """
-                CREATE ROLE flow_runtime LOGIN PASSWORD 'flow_runtime';
-                REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-                GRANT USAGE ON SCHEMA public TO flow_runtime;
-                GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO flow_runtime;
-                """,
-                owner);
-            await grant.ExecuteNonQueryAsync();
+            await server.ExecuteAsync($"CREATE DATABASE {database}");
         }
 
-        var runtime = new NpgsqlConnectionStringBuilder(fixture.ConnectionString) { Username = "flow_runtime", Password = "flow_runtime" }.ToString();
-        var migrator = new PostgreSqlFlowOrchestratorMigrator(runtime, NullLogger<PostgreSqlFlowOrchestratorMigrator>.Instance);
+        var settings = new NpgsqlConnectionStringBuilder(fixture.ConnectionString) { Database = database };
+        await MigrateAsync(settings.ToString());
+        var owner = new NpgsqlConnection(settings.ToString());
+        var grants = DocumentedSql.Block(Checklist, "-- PostgreSQL, as the owner of the tables").Replace("'…'", "'secret'", StringComparison.Ordinal).Replace("flow_runtime", $"{database}_runtime", StringComparison.Ordinal);
+        await owner.ExecuteAsync(grants);
+        return (owner, new NpgsqlConnectionStringBuilder(settings.ToString()) { Username = $"{database}_runtime", Password = "secret" }.ToString());
+    }
+
+    [Fact]
+    public async Task Host_WithTheDocumentedRights_StartsAndWrites_ButCannotCreate()
+    {
+        // Arrange
+        var (owner, runtime) = await CreateAsync("rights");
+        await using var _ = owner;
+        var runId = Guid.NewGuid();
+        var deliveries = new PostgreSqlWebhookRejectionStore(runtime);
 
         // Act
-        var failure = await Record.ExceptionAsync(async () =>
-        {
-            await migrator.StartAsync(CancellationToken.None);
-            await migrator.BackgroundIndexBuild;
-        });
-        var runId = Guid.NewGuid();
-        var store = new PostgreSqlFlowRunStore(runtime);
-        await store.StartRunAsync(Guid.NewGuid(), "Flow", runId, "manual", null, null);
+        await MigrateAsync(runtime);
+        await new PostgreSqlFlowRunStore(runtime).StartRunAsync(Guid.NewGuid(), "Flow", runId, "manual", null, null);
+        await deliveries.WriteAsync(new WebhookRejectionRecord { Reason = "new", ReceivedAt = DateTimeOffset.UtcNow, StatusCode = 401 });
+        await deliveries.WriteAsync(new WebhookRejectionRecord { Reason = "old", ReceivedAt = DateTimeOffset.UtcNow.AddDays(-31), StatusCode = 401 });
+        await using var connection = new NpgsqlConnection(runtime);
+        var deleted = await connection.ExecuteAsync(DocumentedSql.Block(Checklist, "-- PostgreSQL\nDELETE FROM webhook_rejections"));
+        var withoutRights = await connection.QueryAsync<string>(
+            "SELECT relname FROM pg_class WHERE relkind = 'r' AND relnamespace = 'public'::regnamespace AND NOT (has_table_privilege(oid, 'SELECT') AND has_table_privilege(oid, 'INSERT') AND has_table_privilege(oid, 'UPDATE') AND has_table_privilege(oid, 'DELETE'))");
+        var create = await Record.ExceptionAsync(() => connection.ExecuteAsync("CREATE TABLE mine (id INT)"));
 
         // Assert
-        Assert.Null(failure);
-        Assert.Equal("Running", (await store.GetRunAsync(runId))!.Status);
+        Assert.Equal("Running", (await new PostgreSqlFlowRunStore(runtime).GetRunAsync(runId))!.Status);
+        Assert.Equal(1, deleted);
+        Assert.Empty(withoutRights);
+        Assert.Equal(PostgresErrorCodes.InsufficientPrivilege, Assert.IsType<PostgresException>(create).SqlState);
+    }
+
+    [Fact]
+    public async Task DocumentedStatements_UpgradeASchemaOf200()
+    {
+        // Arrange - take away what 2.0.1 and 2.2.0 have added.
+        var (owner, runtime) = await CreateAsync("upgrade");
+        await using var _ = owner;
+        var complete = await SchemaOf(owner);
+        await owner.ExecuteAsync(
+            """
+            DROP TABLE flow_loop_progress; DROP TABLE flow_manifest_versions; DROP TABLE flow_step_parks;
+            ALTER TABLE flow_runs DROP COLUMN manifest_hash, DROP COLUMN flow_version;
+            ALTER TABLE flow_servers DROP COLUMN honours_pins;
+            ALTER TABLE flow_step_dispatches DROP COLUMN dispatch_token;
+            """);
+
+        // Act
+        var before = await Record.ExceptionAsync(() => MigrateAsync(runtime));
+        await owner.ExecuteAsync(DocumentedSql.Block(Checklist, "-- PostgreSQL, 2.0.1"));
+        await owner.ExecuteAsync(DocumentedSql.Block("manifest-pinning.md", "-- PostgreSQL"));
+        await owner.ExecuteAsync("GRANT SELECT, INSERT, UPDATE, DELETE ON flow_loop_progress, flow_manifest_versions, flow_step_parks TO upgrade_runtime");
+        var after = await Record.ExceptionAsync(() => MigrateAsync(runtime));
+
+        // Assert - a host that may not create the missing parts does not start, and the statements give the schema that the migrator makes.
+        Assert.NotNull(before);
+        Assert.Null(after);
+        Assert.Equal(complete, await SchemaOf(owner));
     }
 
     [Fact]
@@ -51,11 +111,31 @@ public sealed class PostgreSqlRuntimeRoleTests(PostgreSqlFixture fixture) : ICla
         var script = PostgreSqlFlowOrchestratorMigrator.MigrationSql;
 
         // Act
-        var tables = System.Text.RegularExpressions.Regex.Count(script, "CREATE TABLE");
-        var guards = System.Text.RegularExpressions.Regex.Count(script, @"IF to_regclass\('\w+'\) IS NULL THEN\s+CREATE TABLE");
+        var tables = Regex.Count(script, "CREATE TABLE");
+        var guards = Regex.Count(script, @"IF to_regclass\(quote_ident\(current_schema\(\)\) \|\| '\.\w+'\) IS NULL THEN\s+CREATE TABLE");
 
         // Assert
         Assert.NotEqual(0, tables);
         Assert.Equal(tables, guards);
+    }
+
+    [Fact]
+    public async Task SecondInstallation_InASchemaOfItsOwn_GetsItsOwnTables()
+    {
+        // Arrange - "public" has an installation, and is in the search_path of the second one, for its extensions.
+        var (owner, _) = await CreateAsync("tenants");
+        await using var __ = owner;
+        await owner.ExecuteAsync("CREATE SCHEMA tenant_b");
+        var second = new NpgsqlConnectionStringBuilder(fixture.ConnectionString) { Database = "tenants", SearchPath = "tenant_b,public" }.ToString();
+
+        // Act
+        await MigrateAsync(second);
+        await new PostgreSqlFlowRunStore(second).StartRunAsync(Guid.NewGuid(), "Flow", Guid.NewGuid(), "manual", null, null);
+
+        // Assert
+        var tables = (await owner.QueryAsync<(string Schema, string Table)>("SELECT schemaname, tablename FROM pg_tables WHERE schemaname IN ('public', 'tenant_b')")).ToLookup(t => t.Schema, t => t.Table);
+        Assert.Equal(tables["public"].Order(), tables["tenant_b"].Order());
+        Assert.Equal(0, await owner.ExecuteScalarAsync<long>("SELECT count(*) FROM public.flow_runs"));
+        Assert.Equal(1, await owner.ExecuteScalarAsync<long>("SELECT count(*) FROM tenant_b.flow_runs"));
     }
 }

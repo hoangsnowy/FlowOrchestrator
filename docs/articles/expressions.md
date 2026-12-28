@@ -6,6 +6,28 @@ Expressions let you reference the trigger payload and prior step outputs inside 
 
 An expression starts with `@`. Non-expression strings are passed through as-is.
 
+The whole value must be one expression. Text and expressions cannot be mixed: `"Order @triggerBody()?.orderId"` is a plain text.
+
+### Where expressions are evaluated
+
+An expression is evaluated when it is
+
+- a value in `Inputs`,
+- a value in a nested `Dictionary<string, object?>`,
+- an item of an array or a list of texts or objects (`string[]`, `object[]`, `List<string>`, `List<object?>`).
+
+Expressions in **other types stay plain text**. The two that people try are `Dictionary<string, string>` and anonymous objects:
+
+```csharp
+// Evaluated
+["headers"] = new Dictionary<string, object?> { ["X-Order"] = "@triggerBody()?.orderId" },
+["ids"]     = new[] { "@triggerBody()?.firstId", "@triggerBody()?.secondId" },
+
+// NOT evaluated: the handler gets the text "@triggerBody()?.orderId"
+["headers2"] = new Dictionary<string, string> { ["X-Order"] = "@triggerBody()?.orderId" },
+["order"]    = new { Id = "@triggerBody()?.orderId" }
+```
+
 ### Trigger expressions
 
 | Expression | Resolves to |
@@ -30,7 +52,7 @@ Reference the output of a prior step directly in a downstream step's inputs:
 | `@steps('key').output.items[0]` | Array element by zero-based index |
 | `@steps('key').output.items[0].name` | Combined array + nested access |
 | `@steps('key').status` | Step status as a string (`"Succeeded"`, `"Failed"`, etc.) |
-| `@steps('key').error` | Failure reason when the step failed; `null` otherwise |
+| `@steps('key').error` | Why the step failed, or why it was skipped; `null` otherwise. When the handler threw an exception, this is the whole text of the exception with its stack trace |
 
 Both single and double quotes are accepted for the step key: `@steps('key')` and `@steps("key")` are equivalent.
 
@@ -94,11 +116,14 @@ Bracket notation accesses array items by zero-based index:
 Any value that does **not** start with `@` is treated as a literal and passed through unchanged:
 
 ```csharp
-["status"]   = "pending"          // literal string
-["maxItems"] = 10                 // literal int (int, not string)
-["enabled"]  = true               // literal bool
-["message"]  = "@triggerBody()?.note"  // expression
+["status"]   = "pending",               // literal string
+["maxItems"] = 10,                      // literal int (int, not string)
+["enabled"]  = true,                    // literal bool
+["message"]  = "@triggerBody()?.note"   // expression
 ```
+
+> [!WARNING]
+> A text that starts with `@` but is no known expression is also passed through unchanged, without an error. Look for a typing error when a handler receives the expression itself, for example `@triggerBdy()?.note` or `@steps('fetch').outputs.id` (it is `.output`).
 
 Only text written in the flow manifest is ever evaluated. A value an expression **resolves to** is data:
 if a trigger payload field, a header, or a prior step's output happens to contain a string such as
@@ -168,23 +193,38 @@ Steps = new StepCollection
 
 ## Receiving Expressions in Handlers
 
-Because expressions resolve to `JsonElement`, input properties that receive expression values should be typed as `object?`:
+Give each input property the type that you need. FlowOrchestrator converts the resolved value to it, whether it comes from an expression or is a literal:
 
 ```csharp
-public sealed class LogMessageInput
+public sealed class SubmitOrderInput
 {
-    public object? Message { get; set; }  // may be string or JsonElement
+    public string? OrderId { get; set; }          // text
+    public decimal Total { get; set; }            // number, or a text with a number
+    public int? Priority { get; set; }            // null when the field is missing; a plain int would be 0
+    public List<OrderLine>? Lines { get; set; }   // JSON array of objects
+}
+
+public sealed class OrderLine
+{
+    public string? Sku { get; set; }
+    public int Quantity { get; set; }
 }
 ```
 
-Then normalise in the handler:
+- A value that cannot be converted, such as `"abc"` for a number, fails the step. The reason names the step and the input type.
+- **Texts with numbers are read with the invariant culture:** the point is the decimal separator, and the comma is only a thousands separator. `"12.50"` becomes `12.5`, but `"12,50"` becomes `1250`. Send amounts as JSON numbers, or with a point.
+- A JSON object or array becomes its JSON text when the property is a `string`.
+
+Use `object?` when the type is not known in advance. The value is then a `JsonElement`, or a plain value such as `string` for a literal:
 
 ```csharp
-var text = step.Inputs.Message switch
+// Call it with the property, for example TextOf(step.Inputs.Message).
+private static string? TextOf(object? value) => value switch
 {
-    string s when !string.IsNullOrWhiteSpace(s) => s,
-    System.Text.Json.JsonElement el             => el.GetRawText(),
-    _                                           => step.Key
+    string s                                           => s,
+    JsonElement { ValueKind: JsonValueKind.String } el => el.GetString(),
+    JsonElement el                                     => el.GetRawText(),   // numbers, objects, arrays as JSON
+    _                                                  => value?.ToString()
 };
 ```
 
@@ -198,13 +238,15 @@ Step output expressions eliminate the need to inject `IOutputsRepository` into d
 public sealed class SubmitHandler : IStepHandler<SubmitInput>
 {
     private readonly IOutputsRepository _outputs;
-    private readonly IExecutionContextAccessor _ctx;
 
-    public async ValueTask<object?> ExecuteAsync(...)
+    public SubmitHandler(IOutputsRepository outputs) => _outputs = outputs;
+
+    public async ValueTask<object?> ExecuteAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance<SubmitInput> step)
     {
-        var prev = await _outputs.GetStepOutputAsync(_ctx.CurrentContext!.RunId, "fetch_orders");
+        var prev = await _outputs.GetStepOutputAsync(ctx.RunId, "fetch_orders");
         var orderId = ((JsonElement)prev!).GetProperty("orderId").GetString();
         // use orderId...
+        return new { Submitted = orderId };
     }
 }
 ```
@@ -212,7 +254,6 @@ public sealed class SubmitHandler : IStepHandler<SubmitInput>
 **After** — manifest wires the data, handler stays clean:
 
 ```csharp
-// In the flow manifest:
 ["submit_to_wms"] = new StepMetadata
 {
     Type = "SubmitToWms",
@@ -222,29 +263,31 @@ public sealed class SubmitHandler : IStepHandler<SubmitInput>
         ["orderId"] = "@steps('fetch_orders').output.orderId"
     }
 }
+```
 
-// In the handler — no repository injection needed:
+The handler needs no repository:
+
+```csharp
 public sealed class SubmitInput
 {
-    public object? OrderId { get; set; }
+    public string? OrderId { get; set; }
 }
 
-public ValueTask<object?> ExecuteAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance<SubmitInput> step)
+public sealed class SubmitHandler : IStepHandler<SubmitInput>
 {
-    var orderId = step.Inputs.OrderId switch
+    public ValueTask<object?> ExecuteAsync(IExecutionContext ctx, IFlowDefinition flow, IStepInstance<SubmitInput> step)
     {
-        string s    => s,
-        JsonElement el => el.GetString(),
-        _           => null
-    };
-    // use orderId...
+        var orderId = step.Inputs.OrderId;
+        // use orderId...
+        return ValueTask.FromResult<object?>(new { Submitted = orderId });
+    }
 }
 ```
 
 ### Null-safety behaviour
 
 - Reference to a step that **exists in the manifest but has not yet run** → `null` (the `runAfter` graph guarantees ordering, so this only occurs with authoring mistakes).
-- Reference to a step key **not in the manifest** → throws `FlowExpressionException` at resolution time.
+- Reference to a step key **not in the manifest** → throws `FlowExpressionException` at resolution time, and the step fails.
 - Field path that does not exist on the output object → `null`.
 
 ### Caching

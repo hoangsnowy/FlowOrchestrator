@@ -2640,9 +2640,12 @@ async function sendSignal(runId, stepKey, ev) {
   // BASE already ends in '/api' — do NOT prefix '/api/' again.
   let signalName = null;
   try {
-    const waiting = await (await fetch(BASE+'/runs/'+runId+'/signals?stepKey='+encodeURIComponent(stepKey))).json();
+    const res = await fetch(BASE+'/runs/'+runId+'/signals?stepKey='+encodeURIComponent(stepKey));
+    const waiting = await res.json();
+    if (!res.ok) { showError((waiting && waiting.error) || ('Could not read the name of the signal (status '+res.status+')')); return; }
     if (Array.isArray(waiting) && waiting.length) signalName = waiting[0].signalName;
-  } catch {}
+  } catch(e) { showError('Could not read the name of the signal', e.message); return; }
+  if (signalName === '***redacted***') { showError('Only an operator can see the name of this signal'); return; }
   if (!signalName) { showError('Step "'+stepKey+'" does not wait for a signal any more'); await selectRun(runId, true); return; }
 
   const raw = prompt('Payload JSON for signal "'+signalName+'":', '{"approved":true}');

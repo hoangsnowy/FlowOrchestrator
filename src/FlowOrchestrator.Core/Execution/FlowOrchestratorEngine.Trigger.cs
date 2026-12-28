@@ -134,6 +134,8 @@ internal sealed partial class FlowOrchestratorEngine
                     throw new InvalidOperationException("No entry step found for flow.");
                 }
 
+                // Before the first step: a worker can be done with it, and with the run, before this method goes on.
+                EngineLog.RunStarted(_logger, triggerContext.RunId, triggerContext.Flow.Id, triggerContext.Trigger.Key);
                 foreach (var entry in entries)
                 {
                     var skipped = await EvaluateWhenAsync(triggerContext, triggerContext.Flow, entry.Key).ConfigureAwait(false) != WhenOutcome.Run;
@@ -198,7 +200,6 @@ internal sealed partial class FlowOrchestratorEngine
                     skippedEntryKeys).ConfigureAwait(false);
             }
 
-            EngineLog.RunStarted(_logger, triggerContext.RunId, triggerContext.Flow.Id, triggerContext.Trigger.Key);
             if (_observabilityOptions.EnableOpenTelemetry)
             {
                 _telemetry.RunStartedCounter.Add(

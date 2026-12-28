@@ -37,10 +37,12 @@ FlowOrchestrator follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **Public API** means every `public` and `protected` member of the `FlowOrchestrator.*` packages.
   Implementation types (stores, dispatchers, hosted services, the engine) are `internal` and may change in
   any release; reach them through `AddFlowOrchestrator(...)` and the interfaces it registers.
-- From 2.0.1 on, every package is validated against the shipped 2.0.0 API at pack time, so a patch or a
+- From 2.0.1 on, every package is validated at pack time against the API of the last release, so a patch or a
   minor cannot remove or change a public member by accident.
 - **Storage schema** changes are additive within a major and are applied by the built-in migrators at
-  startup. A major may need a manual step; its migration guide says so.
+  startup. A major may need a manual step; its migration guide says so. There has been one exception to the
+  table above: the patch 2.0.1 added the table `FlowLoopProgress`. If your hosts run without the right to create tables,
+  [Owning DDL changes](production-checklist.md#owning-ddl-changes) lists what each release adds.
 - **Persisted work** (queued Hangfire jobs, Service Bus messages, stored runs) written by any version of
   the same major runs on every later version of that major. Crossing a major is covered by its
   migration guide, rehearsed before the release against a running app with live state.

@@ -99,7 +99,8 @@ flowchart TD
 
 ### 4. ForEach loop
 
-`LoopStepMetadata` becomes a Mermaid `subgraph` containing the child steps.
+`LoopStepMetadata` becomes a Mermaid `subgraph` containing the child steps. The order of the child steps
+(`RunAfter` between them) is not drawn.
 
 ```mermaid
 flowchart TD
@@ -131,6 +132,6 @@ the diagram and exits without starting the web host. Wire this into a CI job
 that comments the new diagram on a pull request whenever a manifest changes:
 
 ```bash
-dotnet run --project samples/FlowOrchestrator.SampleApp -- \
+dotnet run --project samples/FlowOrchestrator.SampleApp --no-launch-profile -- \
     --export-mermaid OrderFulfillmentFlow > order-fulfillment.mmd
 ```

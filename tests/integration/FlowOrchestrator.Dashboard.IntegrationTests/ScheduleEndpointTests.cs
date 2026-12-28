@@ -3,8 +3,10 @@ using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using FlowOrchestrator.Core.Abstractions;
+using FlowOrchestrator.Core.Configuration;
 using FlowOrchestrator.Core.Execution;
 using FlowOrchestrator.Core.Storage;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace FlowOrchestrator.Dashboard.Tests;
 
@@ -481,18 +483,76 @@ public sealed class ScheduleEndpointTests : IDisposable
     }
 
     [Fact]
-    public async Task Resume_AfterADeployWithAnotherCron_UsesTheNewOne()
+    public async Task PauseThenDeployThenResume_UsesTheCronOfTheNewVersion()
     {
-        // Arrange
-        var (flowId, jobId) = FlowWithCron("30 6 * * *", new FlowScheduleState { IsPaused = true });
+        // Arrange - what is saved is what the next request reads.
+        var (flowId, jobId) = FlowWithCron(ManifestCron, null);
+        _server.ScheduleStateStore.When(s => s.SaveAsync(Arg.Any<FlowScheduleState>())).Do(call => _server.ScheduleStateStore.GetAsync(jobId).Returns(call.Arg<FlowScheduleState>()));
 
         // Act
+        await _client.PostAsync($"/flows/api/schedules/{jobId}/pause", null);
+        var deployed = new FlowDefinitionRecord { Id = flowId, Name = "Nightly", IsEnabled = true, ManifestJson = """{"triggers":{"cron":{"type":"Cron","inputs":{"cronExpression":"30 6 * * *"}}}}""" };
+        _server.FlowStore.GetByIdAsync(flowId).Returns(deployed);
         var response = await _client.PostAsync($"/flows/api/schedules/{jobId}/resume", null);
 
         // Assert
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         _server.TriggerDispatcher.Received(1).RegisterOrUpdate(jobId, flowId, "cron", "30 6 * * *");
-        await _server.ScheduleStateStore.Received(1).SaveAsync(Arg.Is<FlowScheduleState>(s => !s.IsPaused && s.CronOverride == null));
+    }
+
+    [Theory]
+    [InlineData(true, "0 6 * * *")]
+    [InlineData(false, null)]
+    public async Task Pause_WithoutPersistOverrides_DoesNotBringBackAnOverrideFromBeforeTheRestart(bool persistsOverrides, string? stored)
+    {
+        // Arrange - a restart without PersistOverrides has put the job back on the manifest; the row with the override is still there.
+        using var server = DashboardTestServer.WithServices(s => { s.AddSingleton(new FlowSchedulerOptions { PersistOverrides = persistsOverrides }); s.AddFlowDashboard(); });
+        var flowId = Guid.NewGuid();
+        var jobId = JobId(flowId, "cron");
+        server.FlowStore.GetByIdAsync(flowId).Returns(new FlowDefinitionRecord { Id = flowId, Name = "Nightly", ManifestJson = """{"triggers":{"cron":{"type":"Cron","inputs":{"cronExpression":"0 3 * * *"}}}}""" });
+        server.ScheduleStateStore.GetAsync(jobId).Returns(new FlowScheduleState { JobId = jobId, FlowId = flowId, FlowName = "Nightly", TriggerKey = "cron", CronOverride = "0 6 * * *" });
+        server.TriggerInspector.GetJobsAsync().Returns([new RecurringTriggerInfo(jobId, ManifestCron, null, null, null, null, null)]);
+
+        // Act
+        await server.Client.PostAsync($"/flows/api/schedules/{jobId}/pause", null);
+
+        // Assert
+        await server.ScheduleStateStore.Received(1).SaveAsync(Arg.Is<FlowScheduleState>(s => s.IsPaused && s.CronOverride == stored));
+    }
+
+    [Fact]
+    public async Task ActiveSchedule_WithoutAnOverride_ShowsTheCronOfTheManifest()
+    {
+        // Arrange - on Service Bus another host has removed the override, and this one has not heard of it yet.
+        var (_, jobId) = FlowWithCron(ManifestCron, new FlowScheduleState());
+        _server.TriggerInspector.GetJobsAsync().Returns([new RecurringTriggerInfo(jobId, "0 6 * * *", null, null, null, null, null)]);
+
+        // Act
+        var body = await _client.GetStringAsync("/flows/api/schedules");
+
+        // Assert
+        Assert.Contains($"\"cron\":\"{ManifestCron}\"", body, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("""{"triggers":{"cron":{"type":"Cron","inputs":null}}}""")]
+    [InlineData("""{"triggers":{"cron":{"type":"Cron","inputs":{"cronExpression":5}}}}""")]
+    [InlineData("""{"triggers":null}""")]
+    [InlineData("[]")]
+    [InlineData("{")]
+    public async Task List_SurvivesAnOddManifest(string manifest)
+    {
+        // Arrange
+        var flowId = Guid.NewGuid();
+        _server.TriggerInspector.GetJobsAsync().Returns([]);
+        _server.FlowStore.GetAllAsync().Returns([new FlowDefinitionRecord { Id = flowId, Name = "Odd", ManifestJson = manifest }]);
+        _server.ScheduleStateStore.GetAllAsync().Returns([new FlowScheduleState { JobId = JobId(flowId, "cron"), FlowId = flowId, FlowName = "Odd", TriggerKey = "cron", IsPaused = true }]);
+
+        // Act
+        var response = await _client.GetAsync("/flows/api/schedules");
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
     }
 
     [Fact]

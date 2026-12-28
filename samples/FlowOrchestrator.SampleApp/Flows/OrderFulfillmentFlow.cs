@@ -32,6 +32,8 @@ public sealed class OrderFulfillmentFlow : IFlowDefinition
                 Inputs = new Dictionary<string, object?>
                 {
                     ["webhookSlug"] = "order-fulfillment",
+                    // The host asks every unsigned webhook for a timestamp header (UseReplayProtection in Program.cs); curl sends none.
+                    ["webhookReplayToleranceSeconds"] = 0,
                     ["webhookSecret"] = "your-secret-key"
                 }
             }

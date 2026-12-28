@@ -1142,18 +1142,9 @@ public static partial class DashboardServiceCollectionExtensions
             await WriteJsonAsync(http.Response,new { success = true, message = $"Step '{stepKey}' retry enqueued." });
         });
 
-        // Per-signal authorization. The access filter lets every signed-in identity through to this endpoint
-        // (PerSignalAuthorizationMetadata) and the endpoint decides, before any durable write:
-        //   - a restricted signal (its WaitForSignal step declares allowedRoles / authorizationPolicy) needs an
-        //     identity signed in through FlowDashboard:Authorization that satisfies it. Basic Auth and anonymous
-        //     callers never do, and the operator role does not bypass it;
-        //   - an unrestricted signal needs the operator role, as before.
-        // Existence is not leaked beyond what it was: only an operator is told a run does not exist (404);
-        // every other caller gets the same 403 for a missing run as for a signal it may not deliver.
-        // Authorization runs before the run-status and body checks, so only a caller already allowed to
-        // deliver learns whether the run is still active or why its body was rejected.
         // The signals a run waits for. The name of one can be an expression, or left out, and the inputs of the step show it as it is written: only the waiter has the real one.
         // One point read for each parked WaitForSignal step; ?stepKey= looks at one step only.
+        // A viewer gets the names that the manifest has as a text. The value of an expression comes from the payload or an output, where it is masked for them.
         group.MapGet("/api/runs/{runId:guid}/signals", async (HttpContext http, IFlowRunStore runStore, Guid runId) =>
         {
             var run = await runStore.GetRunDetailAsync(runId);
@@ -1175,13 +1166,23 @@ public static partial class DashboardServiceCollectionExtensions
                 foreach (var step in parked)
                 {
                     if (await signalStore.GetWaiterAsync(runId, step.StepKey, http.RequestAborted) is { DeliveredAt: null } waiter)
-                        waiting.Add(new { stepKey = step.StepKey, signalName = waiter.SignalName, waitingSince = waiter.CreatedAt, expiresAt = waiter.ExpiresAt });
+                        waiting.Add(new { stepKey = step.StepKey, signalName = CanOperate(http) || HasPlainSignalName(step.InputJson) ? waiter.SignalName : Security.ManifestSecretRedactor.Mask, waitingSince = waiter.CreatedAt, expiresAt = waiter.ExpiresAt });
                 }
             }
 
             await WriteJsonAsync(http.Response, waiting);
         });
 
+        // Per-signal authorization. The access filter lets every signed-in identity through to this endpoint
+        // (PerSignalAuthorizationMetadata) and the endpoint decides, before any durable write:
+        //   - a restricted signal (its WaitForSignal step declares allowedRoles / authorizationPolicy) needs an
+        //     identity signed in through FlowDashboard:Authorization that satisfies it. Basic Auth and anonymous
+        //     callers never do, and the operator role does not bypass it;
+        //   - an unrestricted signal needs the operator role, as before.
+        // Existence is not leaked beyond what it was: only an operator is told a run does not exist (404);
+        // every other caller gets the same 403 for a missing run as for a signal it may not deliver.
+        // Authorization runs before the run-status and body checks, so only a caller already allowed to
+        // deliver learns whether the run is still active or why its body was rejected.
         group.MapPost("/api/runs/{runId:guid}/signals/{signalName}", async (HttpContext http, IFlowRunStore runStore, IFlowSignalDispatcher signals, Guid runId, string signalName, [Microsoft.AspNetCore.Mvc.FromServices] FlowOrchestratorTelemetry? telemetry) =>
         {
             // Same inbound-traceparent extraction as the webhook endpoint — keeps signal delivery
@@ -1442,7 +1443,7 @@ public static partial class DashboardServiceCollectionExtensions
             var stateLookup = states.ToDictionary(s => s.JobId, StringComparer.Ordinal);
 
             // Without PersistOverrides an override lasts until the host restarts, and its row is left over then.
-            var persistsOverrides = http.RequestServices.GetService<FlowOrchestrator.Core.Configuration.FlowSchedulerOptions>()?.PersistOverrides != false;
+            var persistsOverrides = PersistsOverrides(http);
 
             var activeJobs = recurringJobs
                 .Where(j => j.Id.StartsWith(RecurringTriggerJobId.Prefix, StringComparison.Ordinal))
@@ -1451,7 +1452,11 @@ public static partial class DashboardServiceCollectionExtensions
                     RecurringTriggerJobId.TryParse(j.Id, out var flowId, out var triggerKey);
                     flowLookup.TryGetValue(flowId, out var flow);
                     stateLookup.TryGetValue(j.Id, out var state);
-                    var cron = string.IsNullOrWhiteSpace(state?.CronOverride) || !persistsOverrides ? j.Cron : state!.CronOverride!;
+                    // On Service Bus a host knows the cron of a job only as far as it was told: another host may have taken the change.
+                    var cron = !persistsOverrides ? j.Cron
+                        : !string.IsNullOrWhiteSpace(state?.CronOverride) ? state.CronOverride
+                        : flow?.ManifestJson is { } json && ExtractCronExpression(json, triggerKey) is { } manifestCron ? manifestCron
+                        : j.Cron;
                     return new
                     {
                         jobId = j.Id,
@@ -1536,7 +1541,7 @@ public static partial class DashboardServiceCollectionExtensions
                 FlowName = flowName,
                 TriggerKey = triggerKey,
                 IsPaused = true,
-                CronOverride = OverrideOf(existing?.CronOverride, flow?.ManifestJson, triggerKey)
+                CronOverride = OverrideOf(await CurrentCronAsync(http, jobId) ?? existing?.CronOverride, flow?.ManifestJson, triggerKey)
             });
             triggerDispatcher.Remove(jobId);
             await WriteJsonAsync(http.Response,new { success = true, message = $"Job '{jobId}' paused." });
@@ -1564,7 +1569,7 @@ public static partial class DashboardServiceCollectionExtensions
             // An override persisted by an older version may not parse (the cron endpoint did not validate it).
             // Fall back to the manifest cron and clear the override — what startup sync does for the same row —
             // instead of failing every Resume with a 500 until someone PUTs a valid expression.
-            var cronOverride = OverrideOf(existing?.CronOverride, flow.ManifestJson, triggerKey);
+            var cronOverride = OverrideOf(await CurrentCronAsync(http, jobId) ?? existing?.CronOverride, flow.ManifestJson, triggerKey);
             if (cronOverride is not null && !Schedules.CronExpressionValidator.IsValid(cronOverride))
             {
                 cronOverride = null;
@@ -2399,20 +2404,51 @@ public static partial class DashboardServiceCollectionExtensions
     /// <returns>The override, or <see langword="null"/>.</returns>
     /// <remarks>
     /// An override wins over the manifest for good. Pausing used to store the expression of the manifest as one, so that a later deploy with another expression had no effect.
-    /// Rows from that time are corrected here as well, and setting the expression of the manifest is how an override is removed.
+    /// A row from that time is corrected here as long as it has the expression of the current manifest. After a deploy with another one it looks like an override that somebody wanted;
+    /// setting the expression of the manifest removes it.
     /// </remarks>
     private static string? OverrideOf(string? cron, string? manifestJson, string triggerKey)
         => string.IsNullOrWhiteSpace(cron) || (manifestJson is not null && string.Equals(cron.Trim(), ExtractCronExpression(manifestJson, triggerKey)?.Trim(), StringComparison.Ordinal)) ? null : cron;
+
+    private static bool PersistsOverrides(HttpContext http) => http.RequestServices.GetService<FlowOrchestrator.Core.Configuration.FlowSchedulerOptions>()?.PersistOverrides != false;
+
+    /// <summary>The expression that a job runs on now, on a host without <c>PersistOverrides</c>: there the stored row can be left over from before a restart, and the job is the truth.</summary>
+    /// <param name="http">The request.</param>
+    /// <param name="jobId">The job.</param>
+    /// <returns>The expression; <see langword="null"/> when the stored row counts, or there is no such job now.</returns>
+    private static async Task<string?> CurrentCronAsync(HttpContext http, string jobId)
+        => !PersistsOverrides(http) && http.RequestServices.GetService<IRecurringTriggerInspector>() is { } inspector
+            ? (await inspector.GetJobsAsync()).FirstOrDefault(job => string.Equals(job.Id, jobId, StringComparison.Ordinal))?.Cron
+            : null;
+
+    /// <summary>Whether the inputs of a <c>WaitForSignal</c> step name its signal as a text, or not at all, and not with an expression.</summary>
+    /// <param name="inputJson">The inputs as they were recorded.</param>
+    /// <returns><see langword="false"/> also when that cannot be told.</returns>
+    private static bool HasPlainSignalName(string? inputJson)
+    {
+        try
+        {
+            return inputJson is not null
+                && JsonSerializer.Deserialize<JsonElement>(inputJson) is { ValueKind: JsonValueKind.Object } inputs
+                && inputs.EnumerateObject().Where(input => string.Equals(input.Name, "signalName", StringComparison.OrdinalIgnoreCase))
+                    .All(input => input.Value.ValueKind == JsonValueKind.Null || (input.Value.ValueKind == JsonValueKind.String && !input.Value.GetString()!.TrimStart().StartsWith('@')));
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
 
     private static string? ExtractCronExpression(string manifestJson, string triggerKey)
     {
         try
         {
             var doc = JsonSerializer.Deserialize<JsonElement>(manifestJson);
-            if ((doc.TryGetProperty("triggers", out var triggers) || doc.TryGetProperty("Triggers", out triggers))
-                && triggers.TryGetProperty(triggerKey, out var trigger)
-                && (trigger.TryGetProperty("inputs", out var inputs) || trigger.TryGetProperty("Inputs", out inputs))
-                && inputs.TryGetProperty("cronExpression", out var cron))
+            if (doc.ValueKind == JsonValueKind.Object
+                && (doc.TryGetProperty("triggers", out var triggers) || doc.TryGetProperty("Triggers", out triggers)) && triggers.ValueKind == JsonValueKind.Object
+                && triggers.TryGetProperty(triggerKey, out var trigger) && trigger.ValueKind == JsonValueKind.Object
+                && (trigger.TryGetProperty("inputs", out var inputs) || trigger.TryGetProperty("Inputs", out inputs)) && inputs.ValueKind == JsonValueKind.Object
+                && inputs.TryGetProperty("cronExpression", out var cron) && cron.ValueKind == JsonValueKind.String)
             {
                 return cron.GetString();
             }

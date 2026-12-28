@@ -1,3 +1,4 @@
+using System.Text.Json;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Execution.Internal;
 
@@ -45,7 +46,7 @@ public sealed class ForEachStepHandler : IStepHandler
             {
                 Key = step.Key,
                 Status = StepStatus.Failed,
-                FailedReason = $"The ForEach source{(loopMetadata.ForEach is string expression && expression.StartsWith('@') ? $" {expression}" : string.Empty)} is {kind}, not a list."
+                FailedReason = $"The ForEach source{ExpressionOf(loopMetadata.ForEach)} is {kind}, not a list."
             });
         }
 
@@ -104,6 +105,13 @@ public sealed class ForEachStepHandler : IStepHandler
         };
 
         return ValueTask.FromResult<object?>(result);
+    }
+
+    // Only an expression is shown: any other text is data.
+    private static string ExpressionOf(object? source)
+    {
+        var text = (source as string ?? (source is JsonElement { ValueKind: JsonValueKind.String } json ? json.GetString() : null))?.Trim();
+        return text?.StartsWith('@') == true ? $" {text}" : string.Empty;
     }
 
     private static IDictionary<string, object?> BuildChildInputs(IDictionary<string, object?> metadataInputs, object? item, int index)

@@ -57,8 +57,9 @@ public sealed class WaitingSignalsEndpointTests
         // Act
         var response = await server.Client.GetAsync($"/flows/api/runs/{Guid.NewGuid()}/signals");
 
-        // Assert
+        // Assert - from the endpoint, not from a route that is missing.
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Contains("Run not found", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -92,5 +93,29 @@ public sealed class WaitingSignalsEndpointTests
 
         // Assert
         await server.FlowOrchestrator.Received(2).TriggerAsync(Arg.Is<ITriggerContext>(c => c.PrincipalId == "ops" && c.RunId == Guid.Empty), Arg.Any<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData("""{"signalName":"@triggerBody()?.approvalToken"}""", "***redacted***")]
+    [InlineData("""{"signalName":" @steps('a').output"}""", "***redacted***")]
+    [InlineData("not json", "***redacted***")]
+    [InlineData(null, "***redacted***")]
+    [InlineData("""{"signalName":"tok-7"}""", "tok-7")]
+    [InlineData("""{}""", "tok-7")]
+    public async Task Viewer_does_not_get_the_value_of_an_expression(string? inputs, string expected)
+    {
+        // Arrange - the run page masks the payload that it comes from.
+        var signals = Substitute.For<IFlowSignalStore>();
+        signals.GetWaiterAsync(RunId, "approve", Arg.Any<CancellationToken>()).Returns(new FlowSignalWaiter { RunId = RunId, StepKey = "approve", SignalName = "tok-7" });
+        using var server = DashboardTestServer.WithServices(s => { s.AddSingleton(signals); s.AddFlowDashboard(); }, environmentName: "Production");
+        var step = Step("approve", "Pending");
+        step.InputJson = inputs;
+        server.FlowRunStore.GetRunDetailAsync(RunId).Returns(new FlowRunRecord { Id = RunId, Status = "Running", StartedAt = DateTimeOffset.UtcNow, Steps = [step] });
+
+        // Act
+        var waiting = await server.Client.GetFromJsonAsync<JsonElement>($"/flows/api/runs/{RunId}/signals");
+
+        // Assert
+        Assert.Equal(expected, Assert.Single(waiting.EnumerateArray()).GetProperty("signalName").GetString());
     }
 }

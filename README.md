@@ -183,6 +183,7 @@ FlowOrchestrator separates **storage** (where flow definitions and run history l
 | Survives process restart | ✓ (jobs in Hangfire storage) | ✗ (in-memory queue) | ✓ (messages survive in the SB namespace) |
 | Multi-instance horizontal scale | ✓ | ✗ | ✓ (workers compete on the subscription) |
 | Extra infrastructure | Hangfire + SQL Server / PostgreSQL | None | Azure Service Bus namespace (or local emulator) |
+| Steps at the same time, per host | Hangfire's `WorkerCount` | One | 32 per flow (`MaxConcurrentCallsPerSubscription`) |
 | Best for | Production workloads on .NET infra | Local dev, integration tests, single-node side projects | Cloud-native deployments, multi-region scale-out |
 | Measured trigger throughput | 17 req/s | 63 req/s | 2.5 req/s on the emulator, which throttles — see caveat |
 
@@ -240,6 +241,15 @@ Which packages a host references, by runtime:
 
 ```csharp
 // Program.cs
+using FlowOrchestrator.Core.Configuration;   // AddStepHandler()
+using FlowOrchestrator.Dashboard;            // AddFlowDashboard(), MapFlowDashboard()
+using FlowOrchestrator.Hangfire;             // UseHangfire()
+using FlowOrchestrator.SqlServer;            // UseSqlServer()
+using Hangfire;
+
+var builder = WebApplication.CreateBuilder(args);
+var connectionString = builder.Configuration.GetConnectionString("FlowOrchestrator")!;
+
 builder.Services.AddHangfire(c => c
     .SetDataCompatibilityLevel(CompatibilityLevel.Version_170)
     .UseSimpleAssemblyNameTypeSerializer()
@@ -258,13 +268,19 @@ builder.Services.AddStepHandler<FetchOrdersStep>("FetchOrders");
 builder.Services.AddStepHandler<SubmitToWmsStep>("SubmitToWms");
 builder.Services.AddFlowDashboard(builder.Configuration); // optional
 
+var app = builder.Build();
 app.UseHangfireDashboard("/hangfire");
 app.MapFlowDashboard("/flows");
+app.Run();
 ```
+
+Every step type of a flow needs a handler. The host logs a warning at startup for each type that has none, and such a step fails.
 
 Define a flow:
 
 ```csharp
+using FlowOrchestrator.Core.Abstractions;
+
 public sealed class OrderFulfillmentFlow : IFlowDefinition
 {
     // Always use a fixed GUID literal — never Guid.NewGuid()
@@ -286,14 +302,20 @@ public sealed class OrderFulfillmentFlow : IFlowDefinition
 }
 ```
 
-Open `http://localhost:5000/flows` — trigger the flow, watch steps execute in the DAG view, retry any failure.
+Open `http://localhost:5000/flows` — trigger the flow, watch steps execute in the DAG view, retry any failure. (Your project may use another port: see `launchSettings.json`.)
 
 ## Quick Start — InMemory (zero infrastructure)
 
 For local development, prototypes, and single-node side projects — no Hangfire server, no database:
 
 ```csharp
-// Program.cs — packages: FlowOrchestrator.Core + FlowOrchestrator.InMemory. No Hangfire anywhere.
+// Program.cs — packages: FlowOrchestrator.Core + .InMemory + .Dashboard. No Hangfire anywhere.
+using FlowOrchestrator.Core.Configuration;
+using FlowOrchestrator.Dashboard;
+using FlowOrchestrator.InMemory;
+
+var builder = WebApplication.CreateBuilder(args);
+
 builder.Services.AddFlowOrchestrator(options =>
 {
     options.UseInMemory();           // storage in-process
@@ -305,10 +327,12 @@ builder.Services.AddStepHandler<FetchOrdersStep>("FetchOrders");
 builder.Services.AddStepHandler<SubmitToWmsStep>("SubmitToWms");
 builder.Services.AddFlowDashboard(builder.Configuration);
 
+var app = builder.Build();
 app.MapFlowDashboard("/flows");
+app.Run();
 ```
 
-All run data is lost on restart — see [Storage Backends](https://hoangsnowy.github.io/FlowOrchestrator/articles/storage.html#in-memory) for the full picture, and [Production Checklist](https://hoangsnowy.github.io/FlowOrchestrator/articles/production-checklist.html) for why this combo is unsuitable for production.
+This runtime runs one step at a time. All run data is lost on restart — see [Storage Backends](https://hoangsnowy.github.io/FlowOrchestrator/articles/storage.html#in-memory) for the full picture, and [Production Checklist](https://hoangsnowy.github.io/FlowOrchestrator/articles/production-checklist.html) for why this combo is unsuitable for production.
 
 For PostgreSQL, see **[📖 Getting Started](https://hoangsnowy.github.io/FlowOrchestrator/articles/getting-started.html)**.
 
@@ -320,6 +344,14 @@ For cloud-native deployments where workers scale horizontally across replicas/re
 
 ```csharp
 // Program.cs — runtime is Azure Service Bus, storage stays in your existing DB.
+using FlowOrchestrator.Core.Configuration;
+using FlowOrchestrator.Dashboard;
+using FlowOrchestrator.ServiceBus;
+using FlowOrchestrator.SqlServer;
+
+var builder = WebApplication.CreateBuilder(args);
+var connectionString = builder.Configuration.GetConnectionString("FlowOrchestrator")!;
+
 builder.Services.AddFlowOrchestrator(options =>
 {
     options.UseSqlServer(connectionString);              // (or UsePostgreSql / UseInMemory)
@@ -332,9 +364,12 @@ builder.Services.AddFlowOrchestrator(options =>
 });
 
 builder.Services.AddStepHandler<FetchOrdersStep>("FetchOrders");
+builder.Services.AddStepHandler<SubmitToWmsStep>("SubmitToWms");
 builder.Services.AddFlowDashboard(builder.Configuration);
 
+var app = builder.Build();
 app.MapFlowDashboard("/flows");
+app.Run();
 ```
 
 Topology — one topic (`flow-steps`) with one subscription per registered flow (SQL filter on `FlowId`); plus one queue (`flow-cron-triggers`) for self-perpetuating cron schedules. The engine's *Dispatch many, Execute once* invariant (dispatch ledger + claim guard) handles Service Bus's at-least-once delivery model — duplicate messages cannot run a step twice.

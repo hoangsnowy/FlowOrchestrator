@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Azure.Messaging.ServiceBus;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Configuration;
@@ -357,7 +358,7 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
             // not fire (and perpetuate) the old one. The job itself stays registered — it lives on the new chain.
             // Checked before the pause, so a cron changed while paused ends the old chain and the resume seeds
             // the new one.
-            LogTickDropped(_logger, Sanitize(envelope.JobId), envelope.ScheduledFor, "its cron differs from the schedule's persisted cron override (the chain was replaced)");
+            LogTickDropped(_logger, Sanitize(envelope.JobId), envelope.ScheduledFor, "its cron is not the one of the schedule any more (the chain was replaced)");
             return TickAction.Drop;
         }
 
@@ -395,7 +396,7 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
     /// <param name="cron">The cron the tick was scheduled with.</param>
     /// <returns>
     /// <see cref="ScheduleAuthority.Inactive"/> when the flow does not declare the trigger in this process;
-    /// <see cref="ScheduleAuthority.Superseded"/> when the persisted cron override names another cron;
+    /// <see cref="ScheduleAuthority.Superseded"/> when the persisted cron override names another cron, or when there is none and the cron is that of no manifest;
     /// <see cref="ScheduleAuthority.Muted"/> when the flow is disabled or the job paused;
     /// <see cref="ScheduleAuthority.Active"/> when the shared state says the job is live;
     /// <see cref="ScheduleAuthority.Unknown"/> when only this process's registration can decide (no shared
@@ -414,7 +415,7 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
         if (!flows.TryGetFlow(envelope.FlowId, out var flow)
             || !flow.Manifest.Triggers.TryGetValue(envelope.TriggerKey, out var trigger)
             || trigger.Type != TriggerType.Cron
-            || !trigger.TryGetCronExpression(out _))
+            || !trigger.TryGetCronExpression(out var manifestCron))
         {
             return ScheduleAuthority.Inactive;
         }
@@ -437,9 +438,18 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
 
             // A valid persisted override is the job's cron on every replica. An unparseable one is ignored, as
             // the startup sync ignores it (the job then runs on the manifest cron).
-            if (!string.IsNullOrWhiteSpace(state?.CronOverride)
-                && !string.Equals(state.CronOverride, cron, StringComparison.Ordinal)
-                && IsParseable(state.CronOverride))
+            var isOverridden = !string.IsNullOrWhiteSpace(state?.CronOverride) && IsParseable(state.CronOverride);
+            if (isOverridden && !string.Equals(state!.CronOverride, cron, StringComparison.Ordinal))
+            {
+                return ScheduleAuthority.Superseded;
+            }
+
+            // Without an override the job runs on the manifest. A tick with a cron that neither this version nor the stored one declares is left over from an override that has been removed on
+            // another replica. The stored one counts too: during a rolling deploy it is that of the other version, whose schedule this replica has to keep alive.
+            if (!isOverridden
+                && !string.Equals(manifestCron, cron, StringComparison.Ordinal)
+                && CronOfManifest(record?.ManifestJson, envelope.TriggerKey) is { } storedCron
+                && !string.Equals(storedCron, cron, StringComparison.Ordinal))
             {
                 return ScheduleAuthority.Superseded;
             }
@@ -450,6 +460,26 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
         {
             LogAuthorityUnavailable(_logger, ex, Sanitize(envelope.JobId));
             return ScheduleAuthority.Unknown;
+        }
+    }
+
+    private static string? CronOfManifest(string? manifestJson, string triggerKey)
+    {
+        try
+        {
+            return manifestJson is not null
+                && JsonNode.Parse(manifestJson) is JsonObject manifest
+                && (manifest["triggers"] ?? manifest["Triggers"]) is JsonObject triggers
+                && triggers[triggerKey] is JsonObject trigger
+                && (trigger["inputs"] ?? trigger["Inputs"]) is JsonObject inputs
+                && inputs["cronExpression"] is JsonValue value
+                && value.TryGetValue<string>(out var cron)
+                ? cron
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
         }
     }
 

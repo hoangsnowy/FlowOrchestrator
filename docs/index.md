@@ -27,10 +27,10 @@ Hangfire (production default — durable job execution you already trust), InMem
 Manual (dashboard/API), Cron (recurring schedule), and Webhook (external HTTP POST) — declared in the same manifest, no extra config.
 
 ### DAG execution planner
-`runAfter` dependencies power fan-out, fan-in, and conditional branching. Multiple entry steps run in parallel automatically.
+`runAfter` dependencies power fan-out, fan-in, and conditional branching. All entry steps are started at once. Hangfire and Service Bus run them in parallel; the in-memory runtime runs one step at a time.
 
 ### Built-in polling
-`PollableStepHandler<T>` waits for external systems without holding a thread. Hangfire reschedules after each interval, with configurable timeout and min-attempt guards.
+`PollableStepHandler<T>` waits for external systems without holding a thread. The runtime runs the step again after each interval, with configurable timeout and min-attempt guards.
 
 ### One dashboard, full history
 Step-by-step timeline, input/output capture, retry button for failed steps, cooperative cancellation, and schedule management — all at `/flows`.
@@ -50,7 +50,16 @@ dotnet add package FlowOrchestrator.Testing        # optional test host, for tes
 ```
 
 ```csharp
-// 1. Register Hangfire (required separately before FlowOrchestrator)
+using FlowOrchestrator.Core.Configuration;
+using FlowOrchestrator.Dashboard;
+using FlowOrchestrator.Hangfire;
+using FlowOrchestrator.SqlServer;
+using Hangfire;
+
+var builder = WebApplication.CreateBuilder(args);
+var connectionString = builder.Configuration.GetConnectionString("FlowOrchestrator")!;
+
+// 1. Register Hangfire (required separately, only for the Hangfire runtime)
 builder.Services.AddHangfire(c => c.UseSqlServerStorage(connectionString));
 builder.Services.AddHangfireServer();
 
@@ -62,11 +71,15 @@ builder.Services.AddFlowOrchestrator(options =>
     options.AddFlow<MyFlow>();
 });
 
-// 3. Register step handlers
+// 3. Register a handler for every step type that your flows use
 builder.Services.AddStepHandler<MyStepHandler>("MyStepType");
 
-// 4. Map the dashboard (optional)
+// 4. Add and map the dashboard (optional)
+builder.Services.AddFlowDashboard(builder.Configuration);
+
+var app = builder.Build();
 app.MapFlowDashboard("/flows");
+app.Run();
 ```
 
 ---

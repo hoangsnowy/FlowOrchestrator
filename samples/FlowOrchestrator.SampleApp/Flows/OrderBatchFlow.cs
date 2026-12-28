@@ -90,6 +90,8 @@ public sealed class OrderBatchFlow : IFlowDefinition
                 Inputs = new Dictionary<string, object?>
                 {
                     ["webhookSlug"]   = "order-batch",
+                    // The host asks every unsigned webhook for a timestamp header (UseReplayProtection in Program.cs); curl sends none.
+                    ["webhookReplayToleranceSeconds"] = 0,
                     // Uncomment to require a secret header from the sender:
                     // ["webhookSecret"] = "batch-processing-secret"
                 }

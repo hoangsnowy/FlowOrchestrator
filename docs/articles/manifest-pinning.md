@@ -48,8 +48,8 @@ Handlers with a typed input (`IStepHandler<TInput>`) get their input as before; 
 already.
 
 An input or a literal `ForEach` item of a pinned flow has to be a string, `bool`, `null`, a finite number, a `JsonElement` or `JsonNode`, or a list or string-keyed dictionary of these.
-Anything else stops the host at startup, and the message names the step and the input. That includes `Guid`, dates, enums, anonymous objects and your own classes: write them as strings or
-dictionaries.
+Anything else stops the host at startup, and the message names the step and the input. That includes `Guid`, dates, enums, `byte[]`, anonymous objects and your own classes: write them as strings or
+dictionaries. A dictionary has to be a `Dictionary<string, …>` with the default comparer.
 
 ## Turning it on: two deploys
 
@@ -61,7 +61,8 @@ those of the other one. That includes every host of 2.1 and older. So:
 
 Runs that were started before step 2 are not pinned and go on following the latest manifest.
 
-A host that pins warns every time it finds another live host that does not honour pins (EventId `1021`).
+A host that pins looks every 15 minutes for live hosts that do not honour pins, and warns when it finds some (EventId `1021`). It warns once for the same hosts, and
+again when they change. It finds them by their heartbeats, so leave `options.Servers.Enabled` on.
 
 **Turning it off** takes two deploys as well. First deploy `UseManifestPinning()` without the flows: new runs are not pinned, and those in flight finish on
 their versions. When `GET /flows/api/runs/blocked?all=true` is empty and no version has runs in flight, remove the call, or go back to an older release. A
@@ -72,6 +73,7 @@ so unpin such runs from a host that has `UseManifestPinning()`.
 
 A step of a pinned run is **parked** when this deployment has no handler for its type, or cannot get the run's version from the database. Nothing is lost
 and nothing fails: the step is tried again after 5 seconds, then less and less often (`ParkMaxDelay`, 5 minutes), and runs as soon as one host can run it.
+In a run that is not pinned, a step without a handler fails instead, and can be retried once the handler is there.
 
 | You see | |
 |---|---|
@@ -84,7 +86,8 @@ and nothing fails: the step is tried again after 5 seconds, then less and less o
 Then either:
 
 - **deploy what is missing.** The run goes on by itself;
-- **unpin the run**, on its page or with `POST /flows/api/runs/{id}/unpin`. From then on it follows the latest manifest, with everything that
+- **unpin the run**, on its page or with `POST /flows/api/runs/{id}/unpin`. The body is `{"expectedManifestHash": "…"}` with the `manifestHash` that
+  `GET /flows/api/runs/{id}` shows to an operator. From then on it follows the latest manifest, with everything that
   [means for a run in flight](versioning.md#what-each-kind-of-change-does-to-a-run-that-is-in-flight): steps the latest version no longer has are recorded `Skipped`. It
   cannot be pinned again;
 - **cancel it.** A cancelled or timed-out run ends although its step cannot run.
@@ -134,7 +137,8 @@ nothing extra after the first run of a version. The numbers are in
 The SQL Server, PostgreSQL and in-memory backends pin runs. For your own see [Storage](storage.md#pinned-runs-iflowmanifestpinstore). The tables and columns are created at startup, also when nothing is
 pinned. Retention deletes the parks of a run with the run. Versions are kept: one row for each change of a pinned flow's steps, a few kilobytes at most as a rule.
 
-If you own the DDL yourself, run this before you deploy 2.2. Hosts of 2.0 and 2.1 are not disturbed by it.
+If you own the DDL yourself, run this before you deploy 2.2 or later. Hosts of 2.0 and 2.1 are not disturbed by it. Give the account of the hosts its rights on the two
+new tables. Coming from 2.0.0, you need the table of 2.0.1 as well; both are in [Owning DDL changes](production-checklist.md#owning-ddl-changes).
 
 ```sql
 -- SQL Server

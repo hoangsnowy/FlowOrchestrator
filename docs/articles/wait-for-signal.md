@@ -30,7 +30,7 @@ Rule of thumb: if you'd hit a rate limit polling once a minute, `WaitForSignal` 
 
 Fields:
 
-- `signalName` (optional, defaults to `"default"`) — the logical name addressed by the signal endpoint. Must be unique among the parked `WaitForSignal` steps in the same run, so always set it explicitly when a run has more than one waiter. Supplying an explicitly empty or whitespace value fails the step with `WaitForSignal step requires a non-empty 'signalName' input.`
+- `signalName` (optional, defaults to `"default"`) — the logical name addressed by the signal endpoint, compared without regard to upper and lower case. It can be an expression, such as `@triggerBody()?.approvalName`, unless the signal is [restricted](#restricted-signals). Must be unique among the parked `WaitForSignal` steps in the same run, so always set it explicitly when a run has more than one waiter. Supplying an explicitly empty or whitespace value fails the step with `WaitForSignal step requires a non-empty 'signalName' input.`
 - `timeoutSeconds` (optional) — absolute deadline. When elapsed without delivery, the step transitions to `Failed` with a descriptive reason. `null` or non-positive values mean "wait forever".
 - `allowedRoles` (optional, string array) and `authorizationPolicy` (optional, policy name) — restrict who may deliver the signal over HTTP. See [Restricted signals](#restricted-signals).
 
@@ -78,7 +78,7 @@ public sealed class ApprovalFlow : IFlowDefinition
 }
 ```
 
-From the dashboard, open the run detail page and click **Send Signal** on the parked `WaitForSignal` step — the dashboard reads `signalName` from the step inputs and prompts for the JSON payload. Or POST directly with `curl`:
+From the dashboard, open the run detail page and click **Send signal** on the parked `WaitForSignal` step — the dashboard finds out the name that the step waits for and prompts for the JSON payload. Or POST directly with `curl`:
 
 ```bash
 curl -X POST http://localhost:5000/flows/api/runs/<runId>/signals/approval \
@@ -101,6 +101,34 @@ Downstream steps consume the payload via the same expression syntax used for any
 ```csharp
 ["message"] = "@steps('wait_for_approval').output.approver"
 ```
+
+## Which Signals a Run Waits For
+
+A signal can only be delivered to a step that already waits. Ask for the waiting steps when you do not know the name, or whether the run has got there yet:
+
+```http
+GET /flows/api/runs/{runId}/signals
+GET /flows/api/runs/{runId}/signals?stepKey=wait_for_approval
+```
+
+```json
+[
+  {
+    "stepKey": "wait_for_approval",
+    "signalName": "approval",
+    "waitingSince": "2026-05-01T14:20:03+00:00",
+    "expiresAt": "2026-05-02T14:20:03+00:00"
+  }
+]
+```
+
+- `signalName` is the real name, also when the manifest has an expression or leaves the name out. Callers who may only view get
+  `***redacted***` for the value of an expression: it comes from the payload or an output, which can be secret.
+- `expiresAt` is `null` when the step has no timeout.
+- `stepKey` in the query limits the answer to one step. Inside a loop, use the key with the number of the iteration, such as `process_orders.0.wait_for_approval`.
+- The list is empty when no step waits. The answer is `404` when the run does not exist.
+
+The endpoint needs the right to **view** the dashboard. It does not tell whether the caller may deliver the signal.
 
 ## Delivering a Signal In-Process
 
@@ -151,7 +179,7 @@ Checked in this order: authentication, authorization, run state, body.
 The deadline is absolute. From that instant on the store refuses the signal (`SignalDeliveryStatus.Expired`,
 HTTP `410`) — judged by the store's clock: `SYSDATETIMEOFFSET()` on SQL Server, `now()` on PostgreSQL, the
 registered `TimeProvider` in memory — even though the step itself is only failed by its safety-net
-invocation about a second later. A late signal therefore never resumes a timed-out step. When several
+invocation about a second later (on Hangfire up to 15 seconds more, because the check is a delayed job there). A late signal therefore never resumes a timed-out step. When several
 steps wait on the same signal name, an expired waiter is skipped and the oldest live one receives the
 signal.
 
@@ -196,7 +224,7 @@ A run may have multiple `WaitForSignal` steps, each with its own `signalName`. T
 },
 ["finalize"] = new StepMetadata
 {
-    Type = "Echo",
+    Type = "LogMessage",
     RunAfter = new()
     {
         ["wait_manager"] = [StepStatus.Succeeded],
@@ -380,7 +408,7 @@ The dispatcher now reads the step's claim state and picks the path deliberately:
 
 The nudge is dispatched with `CancellationToken.None`, never the caller's token. The signal is durably persisted before the nudge, so the resume has to outlive the request that delivered it — the dashboard endpoint passes `http.RequestAborted`, which trips the moment the caller disconnects.
 
-No configuration is required, and `SchedulePollingInterval` no longer gates signal resume. If you lowered it purely to speed up `WaitForSignal`, you can put it back — note that it is a global setting affecting every delayed job in your app (step retries, `ForEach` delays, every polling step) and costs one scheduled-set query per server per tick.
+No configuration is required, and `SchedulePollingInterval` no longer gates signal resume. If you lowered it purely to speed up `WaitForSignal`, you can put it back — note that it is a global setting affecting every delayed and recurring job in your app. It still decides how exact the interval of a [polling step](polling.md#how-exact-the-interval-is) and the timeout of a waiting step are, and it costs one scheduled-set query per server per tick.
 
 The name `WaitForSignal` belongs to the built-in handler. The engine takes every waiting step of that type for one with a waiter in the signal store, and looks again after 10 seconds when there is none. Register a handler of
 your own under another name.
@@ -405,6 +433,7 @@ Then set `timeoutSeconds` on the waits whose recovery you care about, or have th
 ```csharp
 builder.Services.AddFlowOrchestrator(options =>
 {
+    // ... storage, runtime and flows as before
     options.Signals.IndefiniteParkInterval = TimeSpan.FromHours(1);
 });
 ```
@@ -420,7 +449,7 @@ The run timeline (dashboard Events drawer, `GET /flows/api/runs/{runId}/events`,
 - `step.completed` on successful delivery.
 - `step.failed` on timeout.
 
-The dashboard run detail page shows the timeline in chronological order, plus the resolved input/output and any handler logs surfaced through `IExecutionContext`.
+The dashboard run detail page shows the timeline in chronological order, plus the input and output of each step. The input of a first attempt is shown as the manifest has it, with the expressions as they are written there. The logs of your handlers are not shown there; they go to the `ILogger` of your host.
 
 ## Restart Safety
 

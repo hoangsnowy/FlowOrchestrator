@@ -34,6 +34,7 @@
     <Compile Include="..\..\shared\RunTransitionStoreContract.Signals.cs" Link="Shared\RunTransitionStoreContract.Signals.cs" />
     <Compile Include="..\..\shared\RunTransitionStoreContract.Sweeps.cs" Link="Shared\RunTransitionStoreContract.Sweeps.cs" />
     <Compile Include="..\..\shared\ManifestPinStoreContract.cs" Link="Shared\ManifestPinStoreContract.cs" />
+    <Compile Include="..\..\shared\DocumentedSql.cs" Link="Shared\DocumentedSql.cs" />
   </ItemGroup>
 
 </Project>

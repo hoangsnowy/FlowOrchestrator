@@ -93,6 +93,45 @@ The step now waits until its predecessor has ended. Steps with statuses are not 
 `RunAfter = { [""] = new RunAfterCondition { When = "@triggerBody()?.priority == 'high'" } }`, which [the documentation](docs/articles/conditional-execution.md) shows for an entry step, was refused at startup as a missing step `''`. It works now. Inside a loop it is refused with a
 message that says so, as the first steps of an iteration are started without looking at their clauses. A flow whose only entry step is inside a loop is refused too; each of its triggers failed.
 
+### Changed — work that was left out without a word is a failure now
+
+**Read this before you upgrade:** runs that ended `Succeeded` with a step or a loop left out can end `Failed`, and your alerts may tell you.
+
+- **A step whose type has no handler fails.** It was `Skipped`, most often because one `AddStepHandler` was forgotten, and the run went on. Steps that accept only `Skipped` from it no longer run. A host names such types when it starts (EventId 5036).
+  After you have deployed the handler, retry the step.
+- **A `ForEach` over something that is no list fails:** one object, a number, a text, an expression with a typing error, or `@steps(…)`, which is not supported there. It ran no iteration and succeeded. `null`, a missing field, a blank text and an empty
+  list are still loops without iterations.
+- **A `ForEach` over a request header works.** `@triggerHeaders()['X-Batch-Ids']` was documented and never ran an iteration. The header is a JSON array, or values with commas between them.
+
+### Changed — more is logged
+
+EventIds 1000 (run started), 1001 (run completed), 2000, 2001, 2003 (step started, completed, skipped) and 3000 were documented and never logged. The first two are at level information, so there are two more lines for each run; 1001 is a warning when the
+run `Failed` or `TimedOut`. The others are at level debug. EventId 2002 (error) now also comes when a handler returns `StepStatus.Failed`, with its `FailedReason`: do not put a response body or a secret in there.
+
+### Fixed — a schedule that had been paused once ignored later deploys
+
+Pausing stored the cron of the manifest as an override, and an override wins over the manifest for good. Pause and resume store none now, and `PUT …/cron` with the expression of the manifest removes one.
+
+**A schedule that was paused with an earlier version may still have such an override.** Look for rows with a `CronOverride` in `FlowScheduleStates` (`flow_schedule_states`). If it is not meant, set the cron of the manifest with
+`PUT /flows/api/schedules/{jobId}/cron`.
+
+With `PersistOverrides = false`, the list of schedules shows the cron that a job really has, and pause and resume do not bring back an override from before the last restart.
+
+### Fixed — smaller things that did not do what the documentation says
+
+- **"Send signal" in the dashboard** used the name as it is written in the manifest. With an expression, or without a name, nobody waited for that. The new endpoint `GET /flows/api/runs/{runId}/signals` lists the signals that a run waits for.
+- **`IExecutionContext.PrincipalId`** is the user who has started or re-run a flow in the dashboard. It was always `null`. It is not stored with the run, so it is `null` again after a retry, a signal or a recovery.
+- **`AddFlowOrchestratorHealthChecks(failureStatus: …)`** was ignored.
+- **A storage backend of your own without `IFlowSignalStore`** did not start in Development. Only `WaitForSignal` steps fail there now.
+- **PostgreSQL: a host whose account may not create tables** did not start, although the schema was complete. The [production checklist](docs/articles/production-checklist.md#owning-ddl-changes) has the rights that it needs.
+- **The Mermaid diagram** had no arrow for a `RunAfter` without statuses, and a box too many for a condition on the trigger.
+- **The webhooks of the sample application** can be called with the commands in its README.
+
+### Documentation
+
+All pages have been compared with the code. A test compiles every C# sample now, and compares the lists of event ids, metrics, endpoints, options and webhook inputs with the code; the SQL for owners of their schema is run against both databases. Corrections that
+matter if you followed the old text: a step that you rename runs again in runs in flight; a run timeout does not interrupt a step; without a verified signature, replay protection for the whole host refuses webhooks that send no timestamp.
+
 ### Changed — Service Bus runs 32 steps of a flow at once, not 8
 
 The default of `ServiceBusRuntimeOptions.MaxConcurrentCallsPerSubscription` goes from 8 to 32. A step on this runtime mostly waits for the broker and the store, so with 8 messages waited while the host had

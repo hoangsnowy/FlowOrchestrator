@@ -755,12 +755,13 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
     /// <remarks>
     /// <c>CREATE TABLE IF NOT EXISTS</c> needs the <c>CREATE</c> right on the schema also when the table is there: PostgreSQL checks the right first. An account that only
     /// reads and writes could not start a host then, although there was nothing to create.
+    /// It asks for the table in the schema that <c>CREATE TABLE</c> writes to, the first of <c>search_path</c>. Another installation can have tables of the same name in a later one.
     /// </remarks>
     private static string GuardTables(string script)
         => System.Text.RegularExpressions.Regex.Replace(
             script,
             @"CREATE TABLE IF NOT EXISTS (\w+) \(.*?^\s*\);",
-            static table => $"DO $$\nBEGIN\n    IF to_regclass('{table.Groups[1].Value}') IS NULL THEN\n        {table.Value}\n    END IF;\nEND\n$$;",
+            static table => $"DO $$\nBEGIN\n    IF to_regclass(quote_ident(current_schema()) || '.{table.Groups[1].Value}') IS NULL THEN\n        {table.Value}\n    END IF;\nEND\n$$;",
             System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.Multiline);
 
     /// <summary>

@@ -38,7 +38,12 @@ public sealed class AmountThresholdFlow : IFlowDefinition
             ["webhook"] = new TriggerMetadata
             {
                 Type = TriggerType.Webhook,
-                Inputs = new Dictionary<string, object?> { ["webhookSlug"] = "amount-threshold" }
+                Inputs = new Dictionary<string, object?>
+                {
+                    ["webhookSlug"] = "amount-threshold",
+                    // The host asks every unsigned webhook for a timestamp header (UseReplayProtection in Program.cs); curl sends none.
+                    ["webhookReplayToleranceSeconds"] = 0
+                }
             }
         },
         Steps = new StepCollection
