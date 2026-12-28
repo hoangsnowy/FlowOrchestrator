@@ -538,7 +538,7 @@ internal sealed partial class ServiceBusRecurringTriggerHub
     /// created without it kept every copy, and each copy did the same: a store that was away for a few minutes left hundreds of ticks for each instant, for good.
     /// Here every copy that this process receives comes down to one, so there is never more than one for each host.
     /// Whether that tick was cancelled since is not known here. Whoever cancels one starts another chain or keeps one (<see cref="RegisterOrUpdate"/>, <see cref="TryAdoptSurvivingTickAsync"/>); should that fail, the
-    /// schedule is without a tick, as it is with duplicate detection, until <see cref="ReconcileAsync"/> starts it again.
+    /// schedule is without a tick, as it is with duplicate detection, until <see cref="ReconcileAsync"/> starts it again (with <c>PersistOverrides</c>).
     /// O(1): one lookup.
     /// </remarks>
     internal Task ScheduleSuccessorAsync(CronEnvelope tick, DateTimeOffset fireAt)

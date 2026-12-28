@@ -1549,7 +1549,8 @@ public static partial class DashboardServiceCollectionExtensions
         });
 
         // One change of a schedule after the other: each reads the stored state, writes it, tells the runtime, and may put it back.
-        var scheduleChanges = new SemaphoreSlim(1, 1);
+        // Many gates, picked by the id of the job, so that a runtime that hangs over one schedule does not keep an operator from pausing another one.
+        var scheduleGates = Array.ConvertAll(new SemaphoreSlim[64], static _ => new SemaphoreSlim(1, 1));
 
         group.MapPost("/api/schedules/{jobId}/pause", async (HttpContext http, IRecurringTriggerDispatcher triggerDispatcher, IFlowStore store, IFlowScheduleStateStore scheduleStateStore, string jobId) =>
         {
@@ -1562,7 +1563,7 @@ public static partial class DashboardServiceCollectionExtensions
 
             var flow = await store.GetByIdAsync(flowId);
             var flowName = flow?.Name ?? "Unknown";
-            using var turn = await EnterAsync(scheduleChanges, http.RequestAborted);
+            using var turn = await EnterAsync(scheduleGates[(uint)jobId.GetHashCode(StringComparison.Ordinal) % scheduleGates.Length], http.RequestAborted);
             var existing = await scheduleStateStore.GetAsync(jobId);
 
             await scheduleStateStore.SaveAsync(new FlowScheduleState
@@ -1596,7 +1597,7 @@ public static partial class DashboardServiceCollectionExtensions
                 return;
             }
 
-            using var turn = await EnterAsync(scheduleChanges, http.RequestAborted);
+            using var turn = await EnterAsync(scheduleGates[(uint)jobId.GetHashCode(StringComparison.Ordinal) % scheduleGates.Length], http.RequestAborted);
             var existing = await scheduleStateStore.GetAsync(jobId);
 
             // An override persisted by an older version may not parse (the cron endpoint did not validate it).
@@ -1689,7 +1690,7 @@ public static partial class DashboardServiceCollectionExtensions
                 return;
             }
 
-            using var turn = await EnterAsync(scheduleChanges, http.RequestAborted);
+            using var turn = await EnterAsync(scheduleGates[(uint)jobId.GetHashCode(StringComparison.Ordinal) % scheduleGates.Length], http.RequestAborted);
             var existing = await scheduleStateStore.GetAsync(jobId);
             var paused = existing?.IsPaused ?? false;
 
@@ -1705,6 +1706,8 @@ public static partial class DashboardServiceCollectionExtensions
             if (paused)
             {
                 await scheduleStateStore.SaveAsync(changed);
+                // Usually there is none. A pause that the runtime failed to make has left it, on the old cron.
+                triggerDispatcher.Remove(jobId);
             }
             else
             {
@@ -2454,7 +2457,7 @@ public static partial class DashboardServiceCollectionExtensions
     /// In this order, because the hosts of a Service Bus schedule follow the stored state: a tick of the new cron that comes before the state is stored is dropped as one of a replaced schedule. And when
     /// the store fails, the caller gets an error and the schedule runs on as before. The state is put back when the runtime fails, whatever the reason: it rejects the expression, or, as Hangfire can, does not
     /// reach its own storage. Otherwise the change that the caller was told had failed would come with the next start, and until then the page would show what is not the case.
-    /// It is not put back over a change that somebody has made on another host in the meantime.
+    /// It is not put back over another change that was made on another host in the meantime; the same change cannot be told from this one.
     /// </remarks>
     private static async Task SaveThenRegisterAsync(IFlowScheduleStateStore store, FlowScheduleState changed, FlowScheduleState? previous, Action register)
     {

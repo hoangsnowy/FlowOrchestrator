@@ -368,6 +368,59 @@ public sealed class ScheduleEndpointTests : IDisposable
     }
 
     [Fact]
+    public async Task New_cron_of_a_paused_schedule_removes_a_job_that_a_failed_pause_has_left()
+    {
+        // Arrange - otherwise the answer is 200, the page shows the new cron, and the job goes on with the old one.
+        var (_, jobId) = FlowWithCron(ManifestCron, null);
+        var stored = Stateful(jobId, new FlowScheduleState { JobId = jobId });
+        var isJobThere = true;
+        var failures = 1;
+        _server.TriggerDispatcher.When(d => d.Remove(jobId)).Do(_ =>
+        {
+            if (failures-- > 0)
+                throw new TimeoutException("lock");
+            isJobThere = false;
+        });
+        await Record.ExceptionAsync(() => _client.PostAsync($"/flows/api/schedules/{jobId}/pause", null));
+        var isLeft = isJobThere;
+
+        // Act
+        var response = await _client.PutAsync($"/flows/api/schedules/{jobId}/cron", JsonBody(new { cronExpression = "0 0 * * *" }));
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal((true, false), (isLeft, isJobThere));
+        Assert.Equal((true, "0 0 * * *"), (stored.State.IsPaused, stored.State.CronOverride));
+    }
+
+    [Fact]
+    public async Task Schedule_can_be_paused_while_the_runtime_hangs_over_another_one()
+    {
+        // Arrange
+        var (flowId, jobId) = FlowWithCron(ManifestCron, null);
+        var other = Enumerable.Range(0, 1000).Select(i => JobId(flowId, $"other{i}")).First(id => (uint)id.GetHashCode(StringComparison.Ordinal) % 64 != (uint)jobId.GetHashCode(StringComparison.Ordinal) % 64);
+        var hangs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        _server.TriggerDispatcher.WhenForAnyArgs(d => d.RegisterOrUpdate(default!, default, default!, default!)).Do(_ =>
+        {
+            hangs.TrySetResult();
+            release.Wait(TimeSpan.FromSeconds(60));
+        });
+        var first = Task.Run(() => _client.PutAsync($"/flows/api/schedules/{jobId}/cron", JsonBody(new { cronExpression = "0 0 * * *" })));
+        await hangs.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+        // Act
+        var paused = await _client.PostAsync($"/flows/api/schedules/{other}/pause", null).WaitAsync(TimeSpan.FromSeconds(30));
+        var isFirstDone = first.IsCompleted;
+        release.Set();
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, paused.StatusCode);
+        Assert.False(isFirstDone);
+        Assert.Equal(HttpStatusCode.OK, (await first).StatusCode);
+    }
+
+    [Fact]
     public async Task Change_that_fails_does_not_undo_the_one_that_was_sent_after_it()
     {
         // Arrange - the first request hangs in the runtime; the second one comes meanwhile.

@@ -107,21 +107,29 @@ public sealed class ServiceBusCronRuleTests
     }
 
     [Fact]
-    public async Task Tick_of_a_newer_chain_is_scheduled_beside_that_of_the_older_one()
+    public async Task Tick_of_a_newer_chain_or_another_cron_is_scheduled_beside_the_one_that_was_sent()
     {
-        // Arrange - a host of version 2.3 that knows the newer chain drops the ticks of the older one, so that the older one cannot stand for both.
+        // Arrange - a host of version 2.3 that knows the newer chain drops the ticks of the older one, and every host those of a replaced cron, so that neither can stand for the other.
+        _queue = new FakeServiceBusEntity(_clock, duplicateDetectionWindow: null);
         var replica = await StartAsync();
         _queue.Purge();
-        CronEnvelope Tick(DateTimeOffset epoch) => new() { JobId = _jobId, FlowId = _flowId, TriggerKey = "tick", Cron = EveryMinute, ScheduledFor = At(12, 16), ChainEpoch = epoch };
+        async Task<int> SendAsync(string cron, DateTimeOffset epoch)
+        {
+            await replica.Hub.ScheduleSuccessorAsync(new() { JobId = _jobId, FlowId = _flowId, TriggerKey = "tick", Cron = cron, ScheduledFor = At(12, 16), ChainEpoch = epoch }, At(12, 18));
+            return _queue.Count;
+        }
 
         // Act
-        await replica.Hub.ScheduleSuccessorAsync(Tick(At(12, 16)), At(12, 17));
-        await replica.Hub.ScheduleSuccessorAsync(Tick(At(12, 16)), At(12, 17));
-        var older = _queue.Count;
-        await replica.Hub.ScheduleSuccessorAsync(Tick(At(12, 16, 30)), At(12, 17));
+        int[] counts =
+        [
+            await SendAsync(EveryMinute, At(12, 16)),
+            await SendAsync(EveryMinute, At(12, 16)),
+            await SendAsync(EveryMinute, At(12, 16, 30)),
+            await SendAsync(EveryTwoMinutes, At(12, 16, 30)),
+        ];
 
         // Assert
-        Assert.Equal((1, 2), (older, _queue.Count));
+        Assert.Equal([1, 1, 2, 3], counts);
     }
 
     [Theory]
