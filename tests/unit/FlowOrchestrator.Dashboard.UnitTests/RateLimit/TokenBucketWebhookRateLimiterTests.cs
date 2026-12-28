@@ -124,4 +124,42 @@ public sealed class TokenBucketWebhookRateLimiterTests
         await Task.WhenAll(workers).WaitAsync(TimeSpan.FromSeconds(30));
         return limiter.TryAcquire("flow-0", opts).Allowed;
     }
+
+    [Theory]
+    [InlineData(0.1, 10)]
+    [InlineData(0.5, 2)]
+    [InlineData(1, 1)]
+    public void Rate_below_one_per_second_gives_its_next_permit_after_the_whole_time(double permitsPerSecond, int seconds)
+    {
+        // Arrange - it used to be rounded up to one per second.
+        using var limiter = new TokenBucketWebhookRateLimiter();
+        var options = new WebhookRateLimitOptions { PermitsPerSecond = permitsPerSecond, BurstSize = 1 };
+
+        // Act
+        var first = limiter.TryAcquire("k", options);
+        var second = limiter.TryAcquire("k", options);
+
+        // Assert
+        Assert.Equal((true, false), (first.Allowed, second.Allowed));
+        Assert.Equal(TimeSpan.FromSeconds(seconds), second.RetryAfter);
+    }
+
+    [Theory]
+    [InlineData(1e-7, null)]
+    [InlineData(1e-300, null)]
+    [InlineData(1e300, null)]
+    [InlineData(5, 0)]
+    [InlineData(5, -3)]
+    public void Extreme_limits_do_not_break_the_endpoint(double permitsPerSecond, int? burst)
+    {
+        // Arrange
+        using var limiter = new TokenBucketWebhookRateLimiter();
+        var options = new WebhookRateLimitOptions { PermitsPerSecond = permitsPerSecond, BurstSize = burst };
+
+        // Act
+        var first = limiter.TryAcquire("k", options);
+
+        // Assert
+        Assert.True(first.Allowed);
+    }
 }

@@ -70,20 +70,17 @@ internal sealed class HmacSignatureVerifier : IWebhookSignatureVerifier
         if (!TryParseCandidates(headerValue, spec, out var candidates, out var timestamp, out var parseFailure))
             return WebhookSignatureResult.Failure(parseFailure);
 
-        if (spec.RequireTimestamp && string.IsNullOrEmpty(timestamp))
+        // Not only when it is required: a strategy that signs the timestamp cannot do without the header that the spec names for it.
+        if (string.IsNullOrEmpty(timestamp)
+            && !string.IsNullOrEmpty(spec.TimestampHeaderName)
+            && context.Headers.TryGetValue(spec.TimestampHeaderName, out var tsHeader)
+            && !string.IsNullOrWhiteSpace(tsHeader))
         {
-            // Try the spec's TimestampHeaderName fallback.
-            if (!string.IsNullOrEmpty(spec.TimestampHeaderName)
-                && context.Headers.TryGetValue(spec.TimestampHeaderName, out var tsHeader)
-                && !string.IsNullOrWhiteSpace(tsHeader))
-            {
-                timestamp = tsHeader.Trim();
-            }
-            else
-            {
-                return WebhookSignatureResult.Failure(WebhookSignatureFailureReason.MissingTimestamp);
-            }
+            timestamp = tsHeader.Trim();
         }
+
+        if (spec.RequireTimestamp && string.IsNullOrEmpty(timestamp))
+            return WebhookSignatureResult.Failure(WebhookSignatureFailureReason.MissingTimestamp);
 
         // Standard Webhooks: the message id is part of the signed content (and becomes the replay key).
         string? messageId = null;

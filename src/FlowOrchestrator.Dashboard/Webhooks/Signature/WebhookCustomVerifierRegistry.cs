@@ -24,6 +24,12 @@ internal sealed class WebhookCustomVerifierRegistry
     public bool Contains(string? schemeName) =>
         !string.IsNullOrEmpty(schemeName) && _schemes.Contains(schemeName);
 
+    /// <summary>The name as it was registered, which is the key of the verifier in the container: that compares the case.</summary>
+    /// <param name="schemeName">Manifest <c>webhookSignatureScheme</c> value, in any case.</param>
+    /// <returns>The registered spelling, or <see langword="null"/>.</returns>
+    public string? NameOf(string? schemeName) =>
+        !string.IsNullOrEmpty(schemeName) && _schemes.TryGetValue(schemeName, out var registered) ? registered : null;
+
     /// <summary>
     /// Registers <paramref name="schemeName"/> as a custom-verifier dispatch
     /// target. Thread-safe enough for one-shot startup wiring.

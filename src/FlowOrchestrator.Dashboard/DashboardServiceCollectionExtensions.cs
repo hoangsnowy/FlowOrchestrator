@@ -230,6 +230,11 @@ public static partial class DashboardServiceCollectionExtensions
     /// <param name="basePath">URL prefix for all dashboard routes; defaults to <c>/flows</c>.</param>
     public static IEndpointRouteBuilder MapFlowDashboard(this IEndpointRouteBuilder endpoints, string basePath = "/flows")
     {
+        if (endpoints.ServiceProvider.GetService<WebhookSecurityPipeline>() is null)
+            throw new InvalidOperationException(
+                "MapFlowDashboard() needs the services of the dashboard. Call builder.Services.AddFlowDashboard(builder.Configuration) before the application is built; "
+                + "without it webhooks would skip their gates, and Basic Auth would not be read from the configuration.");
+
         var options = endpoints.ServiceProvider
                           .GetService<IOptions<FlowDashboardOptions>>()?.Value
                       ?? new FlowDashboardOptions();
@@ -503,8 +508,10 @@ public static partial class DashboardServiceCollectionExtensions
             }
 
             var record = await store.GetByIdAsync(flow.Id);
+            var pipeline = http.RequestServices.GetService<WebhookSecurityPipeline>();
             if (record is not null && !record.IsEnabled)
             {
+                pipeline?.CountTurnedAway(flow.Id, triggerKey, "flow_disabled", WebhookLog.FlowDisabled);
                 http.Response.StatusCode = StatusCodes.Status403Forbidden;
                 await WriteJsonAsync(http.Response,new { error = "Flow is disabled." });
                 return;
@@ -519,6 +526,7 @@ public static partial class DashboardServiceCollectionExtensions
 
             if (buffered.Status == WebhookRequestBuffer.BufferStatus.TooLarge)
             {
+                pipeline?.CountTurnedAway(flow.Id, triggerKey, "payload_too_large", (log, id, key) => WebhookLog.PayloadTooLarge(log, id, key, http.Request.ContentLength ?? -1, maxBodyBytes));
                 http.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
                 await WriteJsonAsync(http.Response, new { error = $"Webhook payload exceeds the configured cap of {maxBodyBytes} bytes." });
                 return;
@@ -545,7 +553,6 @@ public static partial class DashboardServiceCollectionExtensions
             // in later phases).
             var triggerInputs = WebhookTriggerInputs.Read(flow.Id, triggerKey, declaredInputs ?? new Dictionary<string, object?>());
             var expectedSecret = WebhookTriggerInputs.GetText(triggerInputs, "webhookSecret");
-            var pipeline = http.RequestServices.GetService<WebhookSecurityPipeline>();
             var signatureVerified = false;
             Webhooks.Replay.WebhookReplayRegistration? replayRegistration = null;
             // The pipeline's "accepted" log row is held until the legacy key check below has run, so a delivery
