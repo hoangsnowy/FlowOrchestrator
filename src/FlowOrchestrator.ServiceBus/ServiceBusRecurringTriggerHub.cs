@@ -595,9 +595,35 @@ internal sealed partial class ServiceBusRecurringTriggerHub
         return _sender.Value.ScheduleMessageAsync(copy, _timeProvider.GetUtcNow() + DelayedRedelivery.DelayFor(attempt), CancellationToken.None);
     }
 
+    /// <summary>Takes over the cron that the shared state has for a job, where this process holds the job on another one.</summary>
+    /// <param name="jobId">The job; ignored when this process does not hold it.</param>
+    /// <param name="cron">Its cron.</param>
+    /// <remarks>
+    /// The epoch of the replaced chain is forgotten: the right chain may have been started by a replica that did not know it, with an older one, and its ticks would be dropped here.
+    /// </remarks>
+    internal void CorrectCron(string jobId, string cron)
+    {
+        lock (_startupGate)
+        {
+            if (!_jobs.TryGetValue(jobId, out var state) || state.EffectiveCron.AsSpan().Trim().SequenceEqual(cron.AsSpan().Trim()))
+            {
+                return;
+            }
+
+            state.EffectiveCron = cron;
+            state.NextExecution = ComputeNext(cron, _timeProvider.GetUtcNow());
+            state.LastSequenceNumber = null;
+            _latestEpoch.TryRemove(jobId, out _);
+        }
+    }
+
     /// <summary>
     /// Looks on the cron queue for the tick of every job this process holds and starts a new chain for a job that has none.
     /// </summary>
+    /// <param name="currentCron">
+    /// Reads the cron that a job runs on from the shared state (job id, flow, trigger key); <see langword="null"/> when that is not known. This process can know a replaced one: a chain on that
+    /// is dropped by every replica, and would be revived again and again.
+    /// </param>
     /// <returns>A task that completes once every job was checked; it does not fail.</returns>
     /// <remarks>
     /// <para>
@@ -612,7 +638,7 @@ internal sealed partial class ServiceBusRecurringTriggerHub
     /// cron change. One peek per 250 messages on the queue, usually one per check.
     /// </para>
     /// </remarks>
-    internal async Task ReviveLostChainsAsync()
+    internal async Task ReviveLostChainsAsync(Func<string, Guid, string, Task<string?>> currentCron)
     {
         if (_jobs.IsEmpty)
         {
@@ -639,6 +665,11 @@ internal sealed partial class ServiceBusRecurringTriggerHub
             }
 
             state.ChecksWithoutTick = 0;
+            if (await currentCron(jobId, state.FlowId, state.TriggerKey).ConfigureAwait(false) is { } shared)
+            {
+                CorrectCron(jobId, shared);
+            }
+
             var cron = state.EffectiveCron;
             var nextFire = ComputeNext(cron, _timeProvider.GetUtcNow());
             if (nextFire == DateTimeOffset.MaxValue)

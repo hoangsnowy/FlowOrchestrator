@@ -99,6 +99,7 @@ internal sealed partial class FlowOrchestratorEngine
             }
 
             var anyEntryScheduled = false;
+            var isLogged = false;
             var anyEntrySkipped = false;
             List<string>? skippedEntryKeys = null;
             var hasRun = false;
@@ -136,6 +137,7 @@ internal sealed partial class FlowOrchestratorEngine
 
                 // Before the first step: a worker can be done with it, and with the run, before this method goes on.
                 EngineLog.RunStarted(_logger, triggerContext.RunId, triggerContext.Flow.Id, triggerContext.Trigger.Key);
+                isLogged = true;
                 foreach (var entry in entries)
                 {
                     var skipped = await EvaluateWhenAsync(triggerContext, triggerContext.Flow, entry.Key).ConfigureAwait(false) != WhenOutcome.Run;
@@ -172,7 +174,7 @@ internal sealed partial class FlowOrchestratorEngine
                 // Catch-and-rethrow: never swallowed.
                 if (hasRun)
                 {
-                    isLeftOpen.Value = !await AbandonUnstartedRunAsync(triggerContext, registeredIdempotencyKey ? idempotencyKey : null).ConfigureAwait(false);
+                    isLeftOpen.Value = !await AbandonUnstartedRunAsync(triggerContext, registeredIdempotencyKey ? idempotencyKey : null, isLogged).ConfigureAwait(false);
                 }
                 else if (registeredIdempotencyKey)
                 {
@@ -468,6 +470,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// </summary>
     /// <param name="triggerContext">The failed trigger; its run id is the one the key points at.</param>
     /// <param name="idempotencyKey">The key this trigger registered, or <see langword="null"/>.</param>
+    /// <param name="isLogged">Whether the log says that the run has started; then it says how it ended, too.</param>
     /// <returns><see langword="false"/> when the run may still be open.</returns>
     /// <remarks>
     /// <para>
@@ -490,7 +493,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// that cannot be closed by then is started by the next host that starts.
     /// </para>
     /// </remarks>
-    private async Task<bool> AbandonUnstartedRunAsync(ITriggerContext triggerContext, string? idempotencyKey)
+    private async Task<bool> AbandonUnstartedRunAsync(ITriggerContext triggerContext, string? idempotencyKey, bool isLogged)
     {
         var runId = triggerContext.RunId;
         Exception? last = null;
@@ -527,6 +530,11 @@ internal sealed partial class FlowOrchestratorEngine
         if (idempotencyKey is not null)
         {
             await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey).ConfigureAwait(false);
+        }
+
+        if (isLogged)
+        {
+            EngineLog.RunCompleted(_logger, EngineLog.LevelOfEnd(nameof(StepStatus.Failed)), runId, nameof(StepStatus.Failed));
         }
 
         return true;

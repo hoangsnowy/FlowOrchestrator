@@ -197,7 +197,7 @@ public static partial class DashboardServiceCollectionExtensions
     {
         RunBlockedEvent { Reason: not RunBlockedReason.MissingHandler } blocked => blocked with { Detail = null },
         RunUnpinnedEvent unpinned => unpinned with { ManifestHash = string.Empty },
-        StepCompletedEvent completed => completed with { FailedReason = Security.ManifestSecretRedactor.RedactError(completed.FailedReason) },
+        StepCompletedEvent completed => completed with { FailedReason = Security.ManifestSecretRedactor.RedactError(Security.ManifestSecretRedactor.HideSignalName(completed.FailedReason, null)) },
         _ => evt
     };
 

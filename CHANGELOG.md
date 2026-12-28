@@ -31,7 +31,7 @@ value of the host applies. EventId 4015 says once what is wrong.
 - Callers behind a proxy that appends the port in `X-Forwarded-For`, as Azure Application Gateway does. The rules were applied to the address of the proxy.
 - A `webhookSecret` or IP list in a manifest that was read from JSON, and a `webhookSecret` in another case or given as a number. All of them were ignored.
 - A blank `webhookHmacKey` or `webhookHmacKeyPrevious` beside a scheme. A signature made with that blank text was accepted.
-- The body of a Twilio webhook that is no form. Twilio signs the URL then, with the hash of the body in it, and nobody compared the hash. A JSON body without `bodySHA256` in the URL is refused.
+- The body of a Twilio webhook that is no form. Twilio signs the URL then, with the hash of the body in it, and nobody compared the hash. A JSON body without `bodySHA256` in the URL is refused, and so is any other body than the one of the hash.
 
 ### Security — viewers could read what the dashboard masks
 
@@ -121,6 +121,9 @@ Pausing stored the cron of the manifest as an override, and an override wins ove
 
 **A schedule that was paused with an earlier version may still have such an override.** Look for rows with a `CronOverride` in `FlowScheduleStates` (`flow_schedule_states`). If it is not meant, set the cron of the manifest with
 `PUT /flows/api/schedules/{jobId}/cron`.
+
+**Service Bus:** all hosts of a schedule now follow the cron that the database has for it: the override, or else the manifest of the version that was started last. A host that had not heard of a change could keep a replaced schedule alive, or, when
+the override was changed on one host and removed on another, the schedule could stop for good while the dashboard showed it as active. A schedule that a flow lost when its last host with it stopped comes back within two minutes.
 
 With `PersistOverrides = false`, the list of schedules shows the cron that a job really has, and pause and resume do not bring back an override from before the last restart.
 

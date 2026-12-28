@@ -17,7 +17,7 @@ internal sealed record Sample(string Page, int Line, string Code);
 /// A page shows a whole file, some members, some statements, or the entries of an initializer. Each is tried until one compiles. A name that the sample leaves to the reader
 /// (<c>OrderService</c>) is no error; a name that looks like one of ours is, and so is a member that a type of ours does not have.
 /// </remarks>
-internal static partial class SampleCompiler
+internal static class SampleCompiler
 {
     private const string Usings =
         """
@@ -52,7 +52,7 @@ internal static partial class SampleCompiler
     /// <summary>The samples of every page.</summary>
     /// <returns>Each <c>csharp</c> block, except those that say <c>&lt;!-- not compiled: reason --&gt;</c> on the line above.</returns>
     public static IEnumerable<Sample> SamplesOf(string page, string text)
-        => CSharpFence().Matches(text).Where(m => !m.Groups["skip"].Success).Select(m => new Sample(page, Documentation.LineOf(text, m.Groups["fence"].Index), m.Groups["code"].Value));
+        => _cSharpFence.Matches(text).Where(m => !m.Groups["skip"].Success).Select(m => new Sample(page, Documentation.LineOf(text, m.Groups["fence"].Index), m.Groups["code"].Value));
 
     /// <summary>Compiles the samples, several at a time.</summary>
     /// <param name="samples">The samples.</param>
@@ -88,10 +88,10 @@ internal static partial class SampleCompiler
 
     private static List<Diagnostic> ErrorsOf(Sample sample)
     {
-        var usings = string.Join('\n', UsingLine().Matches(sample.Code).Select(u => u.Value.Trim()));
-        var body = UsingLine().Replace(sample.Code, "");
-        body = LeftOutArguments().Replace(body, "()");
-        body = LineThatStandsForMore().Replace(body, "");
+        var usings = string.Join('\n', _usingLine.Matches(sample.Code).Select(u => u.Value.Trim()));
+        var body = _usingLine.Replace(sample.Code, "");
+        body = _leftOutArguments.Replace(body, "()");
+        body = _lineThatStandsForMore.Replace(body, "");
 
         string InClass(string inner) => $"{Usings}\n{usings}\npublic partial class Doc {{\n{inner}\n}}\n{Known}";
         string InMethod(string statements) => InClass($"async Task M() {{\n{statements}\nawait Task.CompletedTask; }}");
@@ -152,8 +152,8 @@ internal static partial class SampleCompiler
     private static bool IsLeftToTheReader(Diagnostic error) => error.Id switch
     {
         "CS0161" => true,                                                              // a body that was left out returns nothing
-        "CS0103" => !OneOfOurs().IsMatch(error.GetMessage()) && !LowerCaseName().IsMatch(error.GetMessage()),   // a method or class of the reader; a variable has to come from the page
-        "CS0234" or "CS0246" => !OneOfOurs().IsMatch(error.GetMessage()),
+        "CS0103" => !_oneOfOurs.IsMatch(error.GetMessage()) && !_lowerCaseName.IsMatch(error.GetMessage()),   // a method or class of the reader; a variable has to come from the page
+        "CS0234" or "CS0246" => !_oneOfOurs.IsMatch(error.GetMessage()),
         _ => false,
     };
 
@@ -163,21 +163,15 @@ internal static partial class SampleCompiler
         return $"    {error.Id} {error.GetMessage()}   <<{lines.GetLineFromPosition(error.Location.SourceSpan.Start).ToString().Trim()}>>";
     }
 
-    [GeneratedRegex(@"(?<skip>^[ ]*<!-- not compiled: [^\n]+ -->\n)?(?<fence>^(?<indent>[ ]*)```csharp[^\n]*\n)(?<code>.*?)^\k<indent>```", RegexOptions.Multiline | RegexOptions.Singleline)]
-    private static partial Regex CSharpFence();
+    private static readonly Regex _cSharpFence = new(@"(?<skip>^[ ]*<!-- not compiled: [^\n]+ -->\n)?(?<fence>^(?<indent>[ ]*)```csharp[^\n]*\n)(?<code>.*?)^\k<indent>```", RegexOptions.Multiline | RegexOptions.Singleline);
 
-    [GeneratedRegex(@"^\s*using [\w.]+;.*$", RegexOptions.Multiline)]
-    private static partial Regex UsingLine();
+    private static readonly Regex _usingLine = new(@"^\s*using [\w.]+;.*$", RegexOptions.Multiline);
 
-    [GeneratedRegex(@"\(\s*\.\.\.\s*\)")]
-    private static partial Regex LeftOutArguments();
+    private static readonly Regex _leftOutArguments = new(@"\(\s*\.\.\.\s*\)");
 
-    [GeneratedRegex(@"^\s*(//\s*)?(\.\.\.|…)\s*,?\s*$", RegexOptions.Multiline)]
-    private static partial Regex LineThatStandsForMore();
+    private static readonly Regex _lineThatStandsForMore = new(@"^\s*(//\s*)?(\.\.\.|…)\s*,?\s*$", RegexOptions.Multiline);
 
-    [GeneratedRegex("'[a-z]\\w*'")]
-    private static partial Regex LowerCaseName();
+    private static readonly Regex _lowerCaseName = new("'[a-z]\\w*'");
 
-    [GeneratedRegex("'(Flow|Step|RunAfter|Trigger|IFlow|IStep|IOutputs|IRecurring|IWebhook|Webhook|Loop|Pollable|Manifest|FlowOrchestrator)")]
-    private static partial Regex OneOfOurs();
+    private static readonly Regex _oneOfOurs = new("'(Flow|Step|RunAfter|Trigger|IFlow|IStep|IOutputs|IRecurring|IWebhook|Webhook|Loop|Pollable|Manifest|FlowOrchestrator)");
 }

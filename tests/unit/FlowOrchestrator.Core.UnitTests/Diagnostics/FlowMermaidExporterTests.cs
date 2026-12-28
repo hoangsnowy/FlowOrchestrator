@@ -381,7 +381,12 @@ public class FlowMermaidExporterTests
             Steps = new StepCollection
             {
                 ["big"] = new StepMetadata { Type = "A", RunAfter = new RunAfterCollection { [""] = new RunAfterCondition { When = "@triggerBody()?.amount > 10" } } },
-                ["any"] = new StepMetadata { Type = "A" }
+                ["any"] = new StepMetadata { Type = "A" },
+                ["both"] = new StepMetadata
+                {
+                    Type = "A",
+                    RunAfter = new RunAfterCollection { [""] = new RunAfterCondition { When = "@triggerBody()?.amount > 20" }, ["any"] = new[] { StepStatus.Succeeded } }
+                }
             }
         };
 
@@ -390,7 +395,9 @@ public class FlowMermaidExporterTests
 
         // Assert
         var arrows = lines.Where(l => l.Contains("-->", StringComparison.Ordinal)).ToArray();
-        Assert.Equal(2, arrows.Length);
+        Assert.Equal(4, arrows.Length);
+        Assert.Equal(2, arrows.Count(a => a.EndsWith("both", StringComparison.Ordinal)));
+        Assert.Contains(arrows, a => a.Contains("20", StringComparison.Ordinal) && a.EndsWith("both", StringComparison.Ordinal));
         Assert.Contains("when:", Assert.Single(arrows, a => a.EndsWith("big", StringComparison.Ordinal)), StringComparison.Ordinal);
         Assert.DoesNotContain("when:", Assert.Single(arrows, a => a.EndsWith("any", StringComparison.Ordinal)), StringComparison.Ordinal);
         Assert.Contains(lines, l => l.StartsWith("big[", StringComparison.Ordinal) && l.EndsWith(":::entry", StringComparison.Ordinal));

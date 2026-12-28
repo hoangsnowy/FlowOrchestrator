@@ -157,7 +157,7 @@ internal static class ManifestSecretRedactor
         Status = step.Status,
         InputJson = RedactJson(step.InputJson),
         OutputJson = RedactJson(step.OutputJson),
-        ErrorMessage = RedactError(step.ErrorMessage),
+        ErrorMessage = RedactError(HideSignalName(step.ErrorMessage, step.InputJson)),
         JobId = step.JobId,
         StartedAt = step.StartedAt,
         CompletedAt = step.CompletedAt,
@@ -171,7 +171,7 @@ internal static class ManifestSecretRedactor
             Status = a.Status,
             InputJson = RedactJson(a.InputJson),
             OutputJson = RedactJson(a.OutputJson),
-            ErrorMessage = RedactError(a.ErrorMessage),
+            ErrorMessage = RedactError(HideSignalName(a.ErrorMessage, a.InputJson)),
             JobId = a.JobId,
             ServerId = a.ServerId,
             StartedAt = a.StartedAt,
@@ -198,6 +198,36 @@ internal static class ManifestSecretRedactor
         var redacted = RedactJson(manifestJson);
         ManifestCache[key] = (manifestJson, redacted);
         return redacted;
+    }
+
+    /// <summary>Hides the name of a signal in the reason of a wait that has timed out, when the name comes from an expression: its value is masked where it comes from.</summary>
+    /// <param name="error">The error as stored.</param>
+    /// <param name="inputJson">The inputs of the step as they were recorded; <see langword="null"/> when they are not known, and then the name is hidden.</param>
+    /// <returns>The error, with <see cref="Mask"/> for the name.</returns>
+    internal static string? HideSignalName(string? error, string? inputJson)
+        => error is not null
+            && error.StartsWith("Signal '", StringComparison.Ordinal)
+            && error.LastIndexOf("' not received within ", StringComparison.Ordinal) is > 0 and var end
+            && !HasPlainSignalName(inputJson)
+                ? $"Signal {Mask}{error[(end + 1)..]}"
+                : error;
+
+    /// <summary>Whether the inputs of a <c>WaitForSignal</c> step name its signal as a text, or not at all, and not with an expression.</summary>
+    /// <param name="inputJson">The inputs as they were recorded.</param>
+    /// <returns><see langword="false"/> also when that cannot be told.</returns>
+    internal static bool HasPlainSignalName(string? inputJson)
+    {
+        try
+        {
+            return inputJson is not null
+                && JsonSerializer.Deserialize<JsonElement>(inputJson) is { ValueKind: JsonValueKind.Object } inputs
+                && inputs.EnumerateObject().Where(input => string.Equals(input.Name, "signalName", StringComparison.OrdinalIgnoreCase))
+                    .All(input => input.Value.ValueKind == JsonValueKind.Null || (input.Value.ValueKind == JsonValueKind.String && !input.Value.GetString()!.TrimStart().StartsWith('@')));
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     /// <summary>What a viewer may read of the error of a step.</summary>

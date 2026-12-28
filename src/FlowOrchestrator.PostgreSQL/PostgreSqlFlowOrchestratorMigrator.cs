@@ -345,21 +345,21 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
     internal const string RunSearchIndexStateSql = """
         SELECT i.indisvalid FROM pg_index AS i
         JOIN pg_class AS c ON c.oid = i.indexrelid
-        WHERE c.relname = 'ix_flow_runs_run_search_trgm' AND c.relnamespace = to_regnamespace(current_schema())
+        WHERE c.relname = 'ix_flow_runs_run_search_trgm' AND c.relnamespace = to_regnamespace(quote_ident(current_schema()))
         """;
 
     /// <summary>No row when the open-step index does not exist; otherwise its <c>pg_index.indisvalid</c>.</summary>
     internal const string OpenStepIndexStateSql = """
         SELECT i.indisvalid FROM pg_index AS i
         JOIN pg_class AS c ON c.oid = i.indexrelid
-        WHERE c.relname = 'ix_flow_steps_run_id_open' AND c.relnamespace = to_regnamespace(current_schema())
+        WHERE c.relname = 'ix_flow_steps_run_id_open' AND c.relnamespace = to_regnamespace(quote_ident(current_schema()))
         """;
 
     /// <summary>No row when index <c>@index</c> does not exist; otherwise its <c>pg_index.indisvalid</c>.</summary>
     private const string IndexStateSql = """
         SELECT i.indisvalid FROM pg_index AS i
         JOIN pg_class AS c ON c.oid = i.indexrelid
-        WHERE c.relname = @index AND c.relnamespace = to_regnamespace(current_schema())
+        WHERE c.relname = @index AND c.relnamespace = to_regnamespace(quote_ident(current_schema()))
         """;
 
     /// <summary>

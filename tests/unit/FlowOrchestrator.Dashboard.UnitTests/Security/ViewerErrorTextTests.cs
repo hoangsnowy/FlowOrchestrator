@@ -1,3 +1,4 @@
+using FlowOrchestrator.Core.Storage;
 using FlowOrchestrator.Dashboard.Security;
 
 namespace FlowOrchestrator.Dashboard.UnitTests.Security;
@@ -176,5 +177,21 @@ public sealed class ViewerErrorTextTests
 
         // Assert
         Assert.Equal($$"""{"log":"{{ManifestSecretRedactor.Mask}}"}""", shown);
+    }
+
+    [Theory]
+    [InlineData("""{"signalName":"approve"}""", "Signal 'approve' not received within 30s.")]
+    [InlineData("""{"signalName":"@triggerBody()?.approvalToken"}""", "Signal ***redacted*** not received within 30s.")]
+    [InlineData(null, "Signal ***redacted*** not received within 30s.")]
+    public void NameOfASignalThatWasNotSent_IsHiddenWhenAnExpressionGaveIt(string? inputs, string expected)
+    {
+        // Arrange - the payload that the name comes from is masked.
+        var step = new FlowStepRecord { StepKey = "approve", StepType = "WaitForSignal", Status = "Failed", InputJson = inputs, ErrorMessage = "Signal 'approve' not received within 30s." };
+
+        // Act
+        var shown = ManifestSecretRedactor.Redacted(step).ErrorMessage;
+
+        // Assert
+        Assert.Equal(expected, shown);
     }
 }

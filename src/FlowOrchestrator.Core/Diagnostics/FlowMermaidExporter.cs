@@ -156,8 +156,9 @@ public static class FlowMermaidExporter
 
     private static void EmitTriggerEdges(StringBuilder sb, FlowManifest manifest, NodeIds ids)
     {
+        // A step that waits for another one can have a condition on the trigger as well.
         var entrySteps = manifest.Steps
-            .Where(kvp => IsEntryStep(kvp.Value))
+            .Where(kvp => IsEntryStep(kvp.Value) || kvp.Value.RunAfter.ContainsKey(string.Empty))
             .Select(kvp => kvp.Key)
             .ToArray();
 

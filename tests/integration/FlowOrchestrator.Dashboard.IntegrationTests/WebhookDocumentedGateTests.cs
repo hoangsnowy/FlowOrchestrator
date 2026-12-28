@@ -312,7 +312,9 @@ public sealed class WebhookDocumentedGateTests
 
         // Assert
         Assert.Equal([HttpStatusCode.Conflict, HttpStatusCode.Conflict], statuses);
-        Assert.Contains("webhookReplayToleranceSeconds", Assert.Single(log.Lines, l => l.Id == 4015).Text, StringComparison.Ordinal);
+        var line = Assert.Single(log.Lines, l => l.Id == 4015).Text;
+        Assert.Contains("webhookReplayToleranceSeconds", line, StringComparison.Ordinal);
+        Assert.EndsWith("the value of the host applies.", line, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -323,13 +325,18 @@ public sealed class WebhookDocumentedGateTests
         using var shared = Server(Flow(), WebhookEnforcementMode.Enforce, Limit);
         using var perIp = Server(Flow(("webhookRateLimitPerIp", true)), WebhookEnforcementMode.Enforce, Limit);
         using var burst = Server(Flow(("webhookRateLimitBurstSize", 2)), WebhookEnforcementMode.Enforce, Limit);
+        using var noBurst = Server(Flow(("webhookRateLimitBurstSize", 0)), WebhookEnforcementMode.Enforce, s => s.Configure<FlowDashboardOptions>(o => o.UseWebhookSecurity(w => w.UseRateLimit(0.001, burstSize: 2))));
+        // What the trigger does not set stays as the host has it.
+        using var perIpWithBurst = Server(Flow(("webhookRateLimitPerIp", true)), WebhookEnforcementMode.Enforce, s => s.Configure<FlowDashboardOptions>(o => o.UseWebhookSecurity(w => w.UseRateLimit(0.001, burstSize: 2))));
+        using var burstPerIp = Server(Flow(("webhookRateLimitBurstSize", 1)), WebhookEnforcementMode.Enforce, s => s.Configure<FlowDashboardOptions>(o => o.UseWebhookSecurity(w => w.UseRateLimit(0.001, burstSize: 5, perIp: true))));
 
         // Act
-        async Task<string> SendTwo(DashboardTestServer server) =>
-            $"{(int)await SendAsync(server, "{}", ("X-Forwarded-For", "203.0.113.1"))} {(int)await SendAsync(server, "{}", ("X-Forwarded-For", "203.0.113.2"))}";
+        async Task<string> SendTwo(DashboardTestServer server, string second = "203.0.113.2") =>
+            $"{(int)await SendAsync(server, "{}", ("X-Forwarded-For", "203.0.113.1"))} {(int)await SendAsync(server, "{}", ("X-Forwarded-For", second))}";
 
         // Assert
-        Assert.Equal(("200 429", "200 200", "200 200"), (await SendTwo(shared), await SendTwo(perIp), await SendTwo(burst)));
+        Assert.Equal(("200 429", "200 200", "200 200", "200 200"), (await SendTwo(shared), await SendTwo(perIp), await SendTwo(burst), await SendTwo(noBurst)));
+        Assert.Equal(("200 200", "200 200"), (await SendTwo(perIpWithBurst, "203.0.113.1"), await SendTwo(burstPerIp)));
     }
 
     private sealed class NoVerifier : IWebhookSignatureVerifier
@@ -412,11 +419,11 @@ public sealed class WebhookDocumentedGateTests
             s => s.Configure<FlowDashboardOptions>(o => o.UseWebhookSecurity(w => w.AllowLegacySha1())));
         var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(body)));
 
-        async Task<HttpStatusCode> SendSignedAsync(string query, string content, string type = "application/json")
+        async Task<HttpStatusCode> SendSignedAsync(string query, string content, string type = "application/json", string? signedFields = null)
         {
             var path = "/flows/api/webhook/orders" + query;
             using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = new StringContent(content, Encoding.UTF8, type) };
-            request.Headers.Add("X-Twilio-Signature", Convert.ToBase64String(HMACSHA1.HashData(Encoding.UTF8.GetBytes(Key), Encoding.UTF8.GetBytes($"{server.Client.BaseAddress!.ToString().TrimEnd('/')}{path}{(type == "application/json" ? "" : "ab")}"))));
+            request.Headers.Add("X-Twilio-Signature", Convert.ToBase64String(HMACSHA1.HashData(Encoding.UTF8.GetBytes(Key), Encoding.UTF8.GetBytes($"{server.Client.BaseAddress!.ToString().TrimEnd('/')}{path}{signedFields ?? (type == "application/json" ? "" : "ab")}"))));
             using var response = await server.Client.SendAsync(request);
             return response.StatusCode;
         }
@@ -425,10 +432,17 @@ public sealed class WebhookDocumentedGateTests
         var genuine = await SendSignedAsync($"?bodySHA256={hash}", body);
         var otherBody = await SendSignedAsync($"?bodySHA256={hash}", body.Replace("delivered", "failed", StringComparison.Ordinal));
         var withoutHash = await SendSignedAsync("", body);
+        var otherQuery = await SendSignedAsync("?tenant=7", body);
         var form = await SendSignedAsync("", "a=b", "application/x-www-form-urlencoded");
+        var formWithQuery = await SendSignedAsync("?tenant=7", "a=b", "application/x-www-form-urlencoded");
+        // Somebody who has seen the signed URL, and sends something that adds nothing to the signed text.
+        var nothing = await SendSignedAsync($"?bodySHA256={hash}", "");
+        var emptyForm = await SendSignedAsync($"?bodySHA256={hash}", "&", "application/x-www-form-urlencoded", signedFields: "");
+        var twice = await SendSignedAsync($"?bodySHA256={hash}&bodySHA256={hash}", body);
 
         // Assert
-        Assert.Equal((HttpStatusCode.OK, HttpStatusCode.Unauthorized, HttpStatusCode.Unauthorized, HttpStatusCode.OK), (genuine, otherBody, withoutHash, form));
+        Assert.Equal((HttpStatusCode.OK, HttpStatusCode.OK, HttpStatusCode.OK), (genuine, form, formWithQuery));
+        Assert.All([otherBody, withoutHash, otherQuery, nothing, emptyForm, twice], status => Assert.Equal(HttpStatusCode.Unauthorized, status));
     }
 
     private static readonly byte[] _svixKey = Encoding.UTF8.GetBytes("0123456789abcdef01234567");
@@ -502,6 +516,26 @@ public sealed class WebhookDocumentedGateTests
         // Assert
         Assert.Equal("abc", answer);
         Assert.Equal(HttpStatusCode.OK, delivery.StatusCode);
+    }
+
+    [Fact]
+    public async Task Versions_of_a_manifest_from_JSON_are_read()
+    {
+        // Arrange - a list from JSON was ignored, so a signature with another label was accepted.
+        const string body = "{}";
+        var versions = System.Text.Json.JsonSerializer.SerializeToElement(new[] { "v1" });
+        using var server = Server(
+            Flow(
+                ("webhookHmacKey", Key), ("webhookSignatureScheme", "Custom"), ("webhookSignatureHeader", "X-Sig"), ("webhookSignatureMultiValueDelimiter", ","), ("webhookSignatureKeyValueSeparator", "="),
+                ("webhookAcceptedVersions", versions)),
+            WebhookEnforcementMode.Enforce);
+
+        // Act
+        var accepted = await SendAsync(server, body, ("X-Sig", "v1=" + Hex(body)));
+        var other = await SendAsync(server, body, ("X-Sig", "v0=" + Hex(body)));
+
+        // Assert
+        Assert.Equal((HttpStatusCode.OK, HttpStatusCode.Unauthorized), (accepted, other));
     }
 
     [Fact]

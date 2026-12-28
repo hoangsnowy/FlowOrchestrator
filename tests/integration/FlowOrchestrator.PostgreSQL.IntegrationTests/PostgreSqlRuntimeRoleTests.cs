@@ -171,4 +171,22 @@ public sealed class PostgreSqlRuntimeRoleTests(PostgreSqlFixture fixture) : ICla
         Assert.Empty(before);
         Assert.Equal((open, "lost"), Assert.Single(after.Select(d => (d.RunId, d.StepKey))));
     }
+
+    [Fact]
+    public async Task SchemaWithCapitals_HasItsIndexesFound()
+    {
+        // Arrange - an index that an interrupted build has left invalid is only repaired when it is found.
+        var (owner, _) = await CreateAsync("capitals");
+        await using var __ = owner;
+        await owner.ExecuteAsync("CREATE SCHEMA \"MySchema\"");
+        var settings = new NpgsqlConnectionStringBuilder(fixture.ConnectionString) { Database = "capitals", SearchPath = "\"MySchema\"" }.ToString();
+        await MigrateAsync(settings);
+        await using var connection = new NpgsqlConnection(settings);
+
+        // Act
+        var isValid = await connection.ExecuteScalarAsync<bool?>(PostgreSqlFlowOrchestratorMigrator.OpenStepIndexStateSql);
+
+        // Assert
+        Assert.True(isValid);
+    }
 }

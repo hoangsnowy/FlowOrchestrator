@@ -515,9 +515,12 @@ public sealed class ScheduleEndpointTests : IDisposable
 
         // Act
         await server.Client.PostAsync($"/flows/api/schedules/{jobId}/pause", null);
+        await server.Client.PostAsync($"/flows/api/schedules/{jobId}/resume", null);
 
         // Assert
         await server.ScheduleStateStore.Received(1).SaveAsync(Arg.Is<FlowScheduleState>(s => s.IsPaused && s.CronOverride == stored));
+        await server.ScheduleStateStore.Received(1).SaveAsync(Arg.Is<FlowScheduleState>(s => !s.IsPaused && s.CronOverride == stored));
+        server.TriggerDispatcher.Received(1).RegisterOrUpdate(jobId, flowId, "cron", stored ?? ManifestCron);
     }
 
     [Fact]
@@ -555,16 +558,19 @@ public sealed class ScheduleEndpointTests : IDisposable
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
     }
 
-    [Fact]
-    public async Task SettingTheCronOfTheManifest_RemovesTheOverride()
+    [Theory]
+    [InlineData(ManifestCron)]
+    [InlineData(" " + ManifestCron + " ")]
+    public async Task SettingTheCronOfTheManifest_RemovesTheOverride(string cron)
     {
         // Arrange
-        var (_, jobId) = FlowWithCron(ManifestCron, new FlowScheduleState { CronOverride = "0 6 * * *" });
+        var (flowId, jobId) = FlowWithCron(ManifestCron, new FlowScheduleState { CronOverride = "0 6 * * *" });
 
         // Act
-        var response = await _client.PutAsync($"/flows/api/schedules/{jobId}/cron", new StringContent($$"""{"cronExpression":"{{ManifestCron}}"}""", System.Text.Encoding.UTF8, "application/json"));
+        var response = await _client.PutAsync($"/flows/api/schedules/{jobId}/cron", new StringContent($$"""{"cronExpression":"{{cron}}"}""", System.Text.Encoding.UTF8, "application/json"));
 
         // Assert
+        _server.TriggerDispatcher.Received(1).RegisterOrUpdate(jobId, flowId, "cron", ManifestCron);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         await _server.ScheduleStateStore.Received(1).SaveAsync(Arg.Is<FlowScheduleState>(s => s.CronOverride == null));
     }

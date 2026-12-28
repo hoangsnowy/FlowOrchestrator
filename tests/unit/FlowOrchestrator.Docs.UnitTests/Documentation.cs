@@ -3,7 +3,7 @@ using System.Text.RegularExpressions;
 namespace FlowOrchestrator.Docs.Tests;
 
 /// <summary>The documents of the repository and the source that they describe, read once from the checkout that the tests were built in.</summary>
-internal static partial class Documentation
+internal static class Documentation
 {
     /// <summary>The root of the repository.</summary>
     public static string Root { get; } = FindRoot();
@@ -31,7 +31,7 @@ internal static partial class Documentation
     /// <summary>The page without its fenced blocks. The line numbers stay the same.</summary>
     /// <param name="text">The text of a page.</param>
     /// <returns>The text with an empty line for each line of a fenced block.</returns>
-    public static string WithoutFences(string text) => Fence().Replace(text, m => new string('\n', m.Value.Count(c => c == '\n')));
+    public static string WithoutFences(string text) => _fence.Replace(text, m => new string('\n', m.Value.Count(c => c == '\n')));
 
     /// <summary>The number of the line that a position is in, from 1.</summary>
     /// <param name="text">The text.</param>
@@ -39,8 +39,7 @@ internal static partial class Documentation
     /// <returns>The line number.</returns>
     public static int LineOf(string text, int index) => text.AsSpan(0, index).Count('\n') + 1;
 
-    [GeneratedRegex(@"^([ ]*)```.*?^\1```", RegexOptions.Multiline | RegexOptions.Singleline)]
-    private static partial Regex Fence();
+    private static readonly Regex _fence = new(@"^([ ]*)```.*?^\1```", RegexOptions.Multiline | RegexOptions.Singleline);
 
     private static string Read(string path) => File.ReadAllText(path).Replace("\r\n", "\n", StringComparison.Ordinal);
 

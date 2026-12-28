@@ -170,14 +170,15 @@ public sealed class ServiceBusCronChainLossTests
     public async Task CronEditCouldNotBeSent_SavingItAgainSchedulesIt()
     {
         // Arrange - a running schedule; the send of the new chain's first tick fails.
-        var replica = await StartReplicaAsync();
+        var state = new InMemoryFlowScheduleStateStore();
+        var replica = await StartReplicaAsync(state: state);
         await RunUntilAsync(At(12, 16, 30), replica);
         _queue.OnSend = _ => throw new ServiceBusException("throttled", ServiceBusFailureReason.ServiceBusy);
-        replica.Hub.RegisterOrUpdate(JobId, _flowId, "tick", EveryTwoMinutes);
+        await PutCronAsync(replica, state, EveryTwoMinutes);
         _queue.OnSend = null;
 
         // Act
-        replica.Hub.RegisterOrUpdate(JobId, _flowId, "tick", EveryTwoMinutes);
+        await PutCronAsync(replica, state, EveryTwoMinutes);
         await RunUntilAsync(At(12, 20, 30), replica);
 
         // Assert

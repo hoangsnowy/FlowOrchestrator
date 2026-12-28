@@ -72,12 +72,16 @@ public sealed class DocumentedBehaviourTests
         }
     }
 
-    private sealed class FailsOnceHandler : IStepHandler
+    private sealed class FailsOnceHandler(List<object?> calls) : IStepHandler
     {
-        private static int _calls;
-
         public ValueTask<object?> ExecuteAsync(IExecutionContext context, IFlowDefinition flow, IStepInstance step)
-            => Interlocked.Increment(ref _calls) == 1 ? throw new InvalidOperationException("first time") : new(new { ok = true });
+            => Add(calls) == 1 ? throw new InvalidOperationException("first time") : new(new { ok = true });
+
+        private static int Add(List<object?> calls)
+        {
+            calls.Add(null);
+            return calls.Count;
+        }
     }
 
     private sealed class EveryEnd(System.Threading.Channels.ChannelWriter<string> ends) : IFlowEventNotifier
@@ -256,6 +260,7 @@ public sealed class DocumentedBehaviourTests
             options.UseInMemoryRuntime();
             options.Services.RemoveAll<IFlowSignalStore>();
         });
+        builder.Services.AddSingleton(new List<object?>());
         builder.Services.AddStepHandler<FailsOnceHandler>("FailsOnce");
         builder.Services.AddSingleton<IFlowEventNotifier>(new EveryEnd(ends.Writer));
         using var host = builder.Build();

@@ -14,7 +14,7 @@ using Microsoft.Extensions.DependencyInjection;
 namespace FlowOrchestrator.Docs.Tests;
 
 /// <summary>Facts that the documentation states and that go out of date without a word: event ids, metrics, endpoints, options, webhook inputs and links.</summary>
-public sealed partial class DocumentationFactTests
+public sealed class DocumentationFactTests
 {
     private const string Observability = "docs/articles/observability.md";
 
@@ -22,8 +22,8 @@ public sealed partial class DocumentationFactTests
     public void EventIds_AreThoseThatTheCodeLogs()
     {
         // Arrange
-        var logged = LoggedId().Matches(Documentation.AllSource).Select(m => m.Groups["id"].Value).ToHashSet();
-        var listed = ListedId().Matches(Documentation.Pages[Observability]).ToDictionary(m => m.Groups["id"].Value, m => m.Groups["note"].Value);
+        var logged = _loggedId.Matches(Documentation.AllSource).Select(m => m.Groups["id"].Value).ToHashSet();
+        var listed = _listedId.Matches(Documentation.Pages[Observability]).ToDictionary(m => m.Groups["id"].Value, m => m.Groups["note"].Value);
 
         // Act
         var notListed = logged.Where(id => !listed.ContainsKey(id)).Order();
@@ -39,11 +39,11 @@ public sealed partial class DocumentationFactTests
     public void Metrics_AreThoseThatTheCodeHas()
     {
         // Arrange
-        var created = CreatedMetric().Matches(Documentation.AllSource).Select(m => m.Groups[1].Value).ToHashSet();
+        var created = _createdMetric.Matches(Documentation.AllSource).Select(m => m.Groups[1].Value).ToHashSet();
 
         // Act
         var notDocumented = created.Where(m => !Documentation.Pages[Observability].Contains(m, StringComparison.Ordinal));
-        var unknown = Documentation.Pages.SelectMany(p => NamedMetric().Matches(p.Value).Select(m => (p.Key, Name: m.Groups[1].Value))).Where(m => !created.Contains(m.Name) && !created.Contains(TotalSuffix().Replace(m.Name, ""))).Distinct();
+        var unknown = Documentation.Pages.SelectMany(p => _namedMetric.Matches(p.Value).Select(m => (p.Key, Name: m.Groups[1].Value))).Where(m => !created.Contains(m.Name) && !created.Contains(_totalSuffix.Replace(m.Name, ""))).Distinct();
 
         // Assert
         Assert.True(created.Count > 10, $"Only {created.Count} metrics were found in the source.");
@@ -70,7 +70,7 @@ public sealed partial class DocumentationFactTests
             .SelectMany(e => (e.Metadata.GetMetadata<HttpMethodMetadata>()?.HttpMethods ?? []).Select(method => Normalise($"{method} /{e.RoutePattern.RawText!.Trim('/')}")))
             .Where(e => e.Contains("/api/", StringComparison.Ordinal))
             .ToHashSet();
-        var listed = ListedEndpoint().Matches(Documentation.Pages["docs/articles/dashboard.md"]).Select(m => Normalise($"{m.Groups["method"].Value} {m.Groups["path"].Value}")).Where(e => e.Contains("/api/", StringComparison.Ordinal)).ToHashSet();
+        var listed = _listedEndpoint.Matches(Documentation.Pages["docs/articles/dashboard.md"]).Select(m => Normalise($"{m.Groups["method"].Value} {m.Groups["path"].Value}")).Where(e => e.Contains("/api/", StringComparison.Ordinal)).ToHashSet();
 
         // Assert
         Assert.True(mapped.Count > 20, $"Only {mapped.Count} endpoints are mapped.");
@@ -79,7 +79,7 @@ public sealed partial class DocumentationFactTests
     }
 
     // The name of a route value is a detail: {id} and {runId} are the same endpoint.
-    private static string Normalise(string endpoint) => RouteValue().Replace(endpoint, "{}");
+    private static string Normalise(string endpoint) => _routeValue.Replace(endpoint, "{}");
 
     [Fact]
     public void Options_AreDocumented()
@@ -125,7 +125,7 @@ public sealed partial class DocumentationFactTests
         var links = Documentation.Pages.SelectMany(p =>
         {
             var text = Documentation.WithoutFences(p.Value);
-            return RelativeLink().Matches(text).Select(m => (Page: p.Key, Line: Documentation.LineOf(text, m.Index), Target: m.Groups[1].Value));
+            return _relativeLink.Matches(text).Select(m => (Page: p.Key, Line: Documentation.LineOf(text, m.Index), Target: m.Groups[1].Value));
         }).ToList();
 
         // Act
@@ -152,9 +152,9 @@ public sealed partial class DocumentationFactTests
     private static HashSet<string> Anchors(string text)
     {
         var anchors = new HashSet<string>(StringComparer.Ordinal);
-        foreach (Match heading in Heading().Matches(Documentation.WithoutFences(text)))
+        foreach (Match heading in _heading.Matches(Documentation.WithoutFences(text)))
         {
-            var name = LinkText().Replace(heading.Groups[1].Value, "$1").Replace("`", "", StringComparison.Ordinal).ToLowerInvariant();
+            var name = _linkText.Replace(heading.Groups[1].Value, "$1").Replace("`", "", StringComparison.Ordinal).ToLowerInvariant();
             var anchor = string.Concat(name.Where(c => char.IsLetterOrDigit(c) || c is '_' or '-' or ' ')).Replace(' ', '-');
             for (var (unique, i) = (anchor, 1); !anchors.Add(unique); i++)
             {
@@ -165,34 +165,24 @@ public sealed partial class DocumentationFactTests
         return anchors;
     }
 
-    [GeneratedRegex(@"EventId(\s*=\s*|\()(?<id>\d{4})", RegexOptions.ExplicitCapture)]
-    private static partial Regex LoggedId();
+    private static readonly Regex _loggedId = new(@"EventId(\s*=\s*|\()(?<id>\d{4})", RegexOptions.ExplicitCapture);
 
-    [GeneratedRegex(@"^\s*[\w.]+\s*=\s*(?<id>\d{4})\s*(?<note>//.*)?$", RegexOptions.Multiline)]
-    private static partial Regex ListedId();
+    private static readonly Regex _listedId = new(@"^\s*[\w.]+\s*=\s*(?<id>\d{4})\s*(?<note>//.*)?$", RegexOptions.Multiline);
 
-    [GeneratedRegex("""Create\w+<\w+>\(\s*"([a-z_]+)["]""")]
-    private static partial Regex CreatedMetric();
+    private static readonly Regex _createdMetric = new("""Create\w+<\w+>\(\s*"([a-z_]+)["]""");
 
-    [GeneratedRegex(@"`((?:flow|webhook)_[a-z_]+(?:_total|_ms|_bytes|_seconds))(?=[`{])")]
-    private static partial Regex NamedMetric();
+    private static readonly Regex _namedMetric = new(@"`((?:flow|webhook)_[a-z_]+(?:_total|_ms|_bytes|_seconds))(?=[`{])");
 
     // Prometheus adds it to the name of a counter.
-    [GeneratedRegex("_total$")]
-    private static partial Regex TotalSuffix();
+    private static readonly Regex _totalSuffix = new("_total$");
 
-    [GeneratedRegex(@"^\|\s*`?(?<method>GET|POST|PUT|DELETE|PATCH)`?\s*\|\s*`(?<path>/[^`?]*)", RegexOptions.Multiline)]
-    private static partial Regex ListedEndpoint();
+    private static readonly Regex _listedEndpoint = new(@"^\|\s*`?(?<method>GET|POST|PUT|DELETE|PATCH)`?\s*\|\s*`(?<path>/[^`?]*)", RegexOptions.Multiline);
 
-    [GeneratedRegex(@"\{[^}]*\}")]
-    private static partial Regex RouteValue();
+    private static readonly Regex _routeValue = new(@"\{[^}]*\}");
 
-    [GeneratedRegex(@"\]\((?!https?:|mailto:)([^)\s]+)\)")]
-    private static partial Regex RelativeLink();
+    private static readonly Regex _relativeLink = new(@"\]\((?!https?:|mailto:)([^)\s]+)\)");
 
-    [GeneratedRegex(@"^#{1,6}\s+(.*?)\s*$", RegexOptions.Multiline)]
-    private static partial Regex Heading();
+    private static readonly Regex _heading = new(@"^#{1,6}\s+(.*?)\s*$", RegexOptions.Multiline);
 
-    [GeneratedRegex(@"\[([^\]]*)\]\([^)]*\)")]
-    private static partial Regex LinkText();
+    private static readonly Regex _linkText = new(@"\[([^\]]*)\]\([^)]*\)");
 }

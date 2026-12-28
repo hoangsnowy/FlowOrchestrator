@@ -1170,7 +1170,7 @@ public static partial class DashboardServiceCollectionExtensions
                 foreach (var step in parked)
                 {
                     if (await signalStore.GetWaiterAsync(runId, step.StepKey, http.RequestAborted) is { DeliveredAt: null } waiter)
-                        waiting.Add(new { stepKey = step.StepKey, signalName = CanOperate(http) || HasPlainSignalName(step.InputJson) ? waiter.SignalName : Security.ManifestSecretRedactor.Mask, waitingSince = waiter.CreatedAt, expiresAt = waiter.ExpiresAt });
+                        waiting.Add(new { stepKey = step.StepKey, signalName = CanOperate(http) || Security.ManifestSecretRedactor.HasPlainSignalName(step.InputJson) ? waiter.SignalName : Security.ManifestSecretRedactor.Mask, waitingSince = waiter.CreatedAt, expiresAt = waiter.ExpiresAt });
                 }
             }
 
@@ -1638,7 +1638,7 @@ public static partial class DashboardServiceCollectionExtensions
                 await WriteJsonAsync(http.Response,new { error = "cronExpression is required and must be a string." });
                 return;
             }
-            var newCron = cronProp.GetString()!;
+            var newCron = cronProp.GetString()!.Trim();
 
             // Reject an unparseable expression BEFORE anything is persisted or scheduled: a persisted bad
             // override is re-applied on every restart, and the in-memory runtime used to stop every cron job
@@ -2426,24 +2426,6 @@ public static partial class DashboardServiceCollectionExtensions
         => !PersistsOverrides(http) && http.RequestServices.GetService<IRecurringTriggerInspector>() is { } inspector
             ? (await inspector.GetJobsAsync()).FirstOrDefault(job => string.Equals(job.Id, jobId, StringComparison.Ordinal))?.Cron
             : null;
-
-    /// <summary>Whether the inputs of a <c>WaitForSignal</c> step name its signal as a text, or not at all, and not with an expression.</summary>
-    /// <param name="inputJson">The inputs as they were recorded.</param>
-    /// <returns><see langword="false"/> also when that cannot be told.</returns>
-    private static bool HasPlainSignalName(string? inputJson)
-    {
-        try
-        {
-            return inputJson is not null
-                && JsonSerializer.Deserialize<JsonElement>(inputJson) is { ValueKind: JsonValueKind.Object } inputs
-                && inputs.EnumerateObject().Where(input => string.Equals(input.Name, "signalName", StringComparison.OrdinalIgnoreCase))
-                    .All(input => input.Value.ValueKind == JsonValueKind.Null || (input.Value.ValueKind == JsonValueKind.String && !input.Value.GetString()!.TrimStart().StartsWith('@')));
-        }
-        catch (JsonException)
-        {
-            return false;
-        }
-    }
 
     private static string? ExtractCronExpression(string manifestJson, string triggerKey)
     {
