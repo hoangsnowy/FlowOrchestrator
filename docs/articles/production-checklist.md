@@ -33,7 +33,7 @@ The PostgreSQL names are the same in snake_case, for example `flow_step_dispatch
 | `FlowManifestVersions` | The steps of each version that runs were [pinned](manifest-pinning.md) to (2.2). |
 | `FlowStepParks` | Steps of pinned runs that the current deployment cannot run (2.2). Normally empty. |
 | `WebhookReplayNonces` | Seen webhook timestamp/nonce pairs for replay protection (TTL-expired). |
-| `WebhookRejections` | Webhook hardening DLQ + recent-deliveries log (rejected and accepted). |
+| `WebhookRejections` | Delivery log of the webhooks, accepted and refused. |
 
 > [!WARNING]
 > **`UseInMemory()` is not for production.** All run data is stored in-process and
@@ -41,15 +41,18 @@ The PostgreSQL names are the same in snake_case, for example `flow_step_dispatch
 
 ### SQL Server
 
-- Use a **case-insensitive** collation (the default `SQL_Latin1_General_CP1_CI_AS` is fine). Step keys are matched as-is and a CS collation will surprise developers.
-- Indexes are created by the auto-migrator. If you sharpen them, do it under a separate review — the engine relies on them for the dispatch-ledger fast path.
-- Enable point-in-time recovery (PITR) — every table is part of the operational record and a 24 h gap is hard to reconstruct.
+- Use a **case-insensitive** collation, such as the default `SQL_Latin1_General_CP1_CI_AS`. All our tests run on it. A case-sensitive one is not tested; in such a
+  database SQL Server also tells the names of tables and columns apart by case.
+- The migrator creates the indexes. You can add your own, but do not drop or change those: some queries name the index that they use, and
+  fail when it is not there.
+- Enable point-in-time recovery (PITR), and read [Backup recipe](#backup-recipe): the queue has to be restored to the same moment.
 
 ### PostgreSQL
 
 - Tune `max_connections` against the Hangfire worker count (see [§5 Hangfire worker tuning](#hangfire-worker-tuning) for the default) plus dashboard / API traffic.
 - Leave autovacuum on. The dispatch ledger is hot under high throughput; bloat shows up as `EXPLAIN` plans falling off index scans.
-- Logical replication or `pg_basebackup` for backups — both work, just have a tested restore drill.
+- Back up with `pg_basebackup` and WAL archiving, or with the point-in-time recovery of your provider, and practise a restore. Logical replication
+  is no backup: it copies a wrong `DELETE` as well, and leaves out the schema.
 
 ### Hangfire on PostgreSQL
 
@@ -93,7 +96,44 @@ killed process, because state changes take milliseconds.
 
 ### Backup recipe
 
-Full backup + transaction-log / WAL replay covers every table above. Step inputs and outputs are persisted in `FlowOutputs`, so restoring is restoring **state**, not just configuration.
+There are **two stores**, and they belong together: the tables above, and the queue of the runtime. The tables say which steps were sent, and the
+queue has the messages of these steps.
+
+- **Hangfire:** put its tables into the same database. They have a schema of their own there (`HangFire`, or `hangfire` on PostgreSQL). A full backup with the
+  backups of the transaction log, or the WAL, then restores both to the same moment.
+- **Service Bus:** messages cannot be restored to a point in time. After a restore of the database, the two are never from the same moment.
+- **In-memory runtime:** its queue is lost whenever the host stops, and the host sends the waiting steps again when it starts. Back up the database only.
+
+#### After a restore
+
+When the database and the queue are not from the same moment, two things happen:
+
+- **A step is recorded as sent, and its message is gone.** Nobody sends it again: recovery takes it for a queued one, and the sweep only looks for steps that
+  were never sent. A queued step also counts as work in progress, so no timeout ends the run. It stays `Running`, and *Retry* only takes `Failed` steps.
+- **A step runs again** that had run after the restore point, because its message is still there.
+
+So do this:
+
+1. Stop all hosts before the restore.
+2. When it is done, take back the note "sent" from the steps of all runs that are not over:
+
+   ```sql
+   -- SQL Server, after a restore
+   UPDATE d SET DispatchJobId = NULL
+   FROM FlowStepDispatches AS d JOIN FlowRuns AS r ON r.Id = d.RunId
+   WHERE r.Status = 'Running' AND d.DispatchJobId IS NOT NULL;
+   ```
+
+   ```sql
+   -- PostgreSQL, after a restore
+   UPDATE flow_step_dispatches AS d SET dispatch_job_id = NULL
+   FROM flow_runs AS r
+   WHERE r.id = d.run_id AND r.status = 'Running' AND d.dispatch_job_id IS NOT NULL;
+   ```
+
+3. Start the hosts. Within about a minute they send these steps again, and the runs go on where they were. A step that was still in the queue comes twice then; the second message does nothing.
+   This needs `RunControl.UnsentDispatchTimeout`, which is on by default.
+4. Look at `GET /flows/api/runs/active` after a few minutes. If a run still does not go on, cancel it and re-run it. A re-run begins with the first step and has a new run id, so the systems that its handlers call see new requests.
 
 ---
 
@@ -103,11 +143,27 @@ FlowOrchestrator's core invariant — **Dispatch many, Execute once** — is wha
 horizontal scale safe.
 
 - `IFlowRunStore.TryRecordDispatchAsync` is an idempotent INSERT into `FlowStepDispatches`. Multiple workers may try; only one row lands. Backed by `SqlFlowRunStore` ([source](https://github.com/hoangsnowy/FlowOrchestrator/blob/main/src/FlowOrchestrator.SqlServer/SqlFlowRunStore.cs)).
-- `TryAcquireStepLeaseAsync` (the claim guard) ensures only one runtime instance executes a given step attempt; the others exit silently. The claim is a **lease** (`RunControl.StepLeaseDuration`, default 60 s) renewed by the instance running the step: if that instance is killed or loses its database, the lease expires and another instance takes the step over (the runtime's redelivery, or `FlowStepLeaseHostedService`'s sweep every half lease). A step interrupted by a crash therefore runs again — make handlers with external side effects idempotent. Recovery after a kill takes roughly the lease duration plus up to half of it; lower the lease to recover faster, but keep it at least three times your database's worst round trip, or a stalled-but-alive instance loses its step to another one (its late result is then rejected by the lease's fence).
-- **Cron triggers** under the Hangfire runtime use `IRecurringJobManager`, which fires each schedule on exactly one server. The ServiceBus runtime fires cron via self-perpetuating scheduled messages on a queue — Service Bus's exactly-once-per-tick delivery handles cross-replica coordination without leader election. No extra coordination needed in either case.
+- `TryAcquireStepLeaseAsync` gives a step to one host at a time; the others leave it alone. The host holds the step under a **lease** of 60 s
+  (`RunControl.StepLeaseDuration`), which it renews every 20 s for as long as the handler runs.
+- **Cron triggers.** On Hangfire each schedule fires on one server (`IRecurringJobManager`). On Service Bus each tick is one scheduled message, and handling it
+  sends the next one. When a tick is delivered again because its run could not be started, an idempotency key keeps it at one run. You need no other coordination.
+
+### How often a step runs
+
+**A step has one recorded outcome, but its handler can run more than once.** Two runs of it can also overlap for a while. This happens after a crash, when a host loses the
+database and cannot renew its lease (the handler is not told, and goes on), and when the output cannot be saved. So give every system that a handler calls
+a key that is the same each time: the run id and the step key (`RunId` + `step.Key`). A late attempt cannot change the recorded status, but it can still overwrite
+the stored output.
+
+- **After a crash** the lease expires, and another host takes the step over: when the runtime delivers it again, or when a sweep finds it. With the default lease that
+  takes up to 90 s: the 60 s of the lease, and 30 s until the next sweep.
+- **Which lease to set:** a shorter one recovers faster. Keep it at least three times as long as the slowest answer of your database. Otherwise a host that is only slow
+  loses its steps to another one, and they run twice.
+- **There is no automatic retry and no time limit for a single step**, on any runtime. A failed step stays `Failed` until somebody retries it, and a handler that does not
+  return keeps its run open. Handle both in the handler; see [Errors and Retries](step-handlers.md#errors-and-retries).
 
 > [!WARNING]
-> **InMemory runtime + multi-instance is not supported.** The dispatcher is a `Channel<T>` inside one process — instance B has no way to observe a job that instance A enqueued. Always combine `UseInMemoryRuntime()` with a single instance. For multi-replica deployments use `UseHangfire()` (with shared Hangfire storage) or `UseAzureServiceBusRuntime()` (with shared SB namespace). Measure the Service Bus runtime with your own load on a real namespace before choosing it for a high-volume workload — the local emulator cannot tell you: it throttles after about 1,000 operations and stalls every sender for about 13 s (issue 192). On a Standard namespace, from a machine outside of Azure, a trigger took 172–235 ms at the median and 213–427 ms at the p95 with 32 in flight ([triggers](../benchmarks/service-bus-real-namespace-2026-12-26.md)), and three hosts ran 1,000 runs in 127 s ([steps](../benchmarks/service-bus-concurrency-2026-12-26.md)). From a host in the region of the namespace: not measured. If you provision the topology yourself, give every `flow-{flowId}` subscription a filter on the `FlowId` application property; without one, each step costs one delivery per registered flow. Watch `flow_step_dispatch_duration_ms{runtime="service_bus"}` while you load-test: a p95 close to your trigger-latency p95 puts the tail on the send, a small one puts it elsewhere.
+> **InMemory runtime + multi-instance is not supported.** The dispatcher is a `Channel<T>` inside one process — instance B has no way to observe a job that instance A enqueued. Always combine `UseInMemoryRuntime()` with a single instance. For multi-replica deployments use `UseHangfire()` (with shared Hangfire storage) or `UseAzureServiceBusRuntime()` (with shared SB namespace).
 
 > [!IMPORTANT]
 > **Disabled flows (v1.22+).** Toggling `IsEnabled = false` on a flow record (via dashboard
@@ -117,10 +173,25 @@ horizontal scale safe.
 >
 > `/trigger` and `/rerun` answer `409 Conflict` with `disabled: true` and no run id, and the engine logs EventId 1010
 > `TriggerRejectedDisabledFlow`. Watch it to see how often somebody still triggers the flow. The webhook endpoint answers
-> `403 Forbidden` with `{"error":"Flow is disabled."}` by itself, so look for these requests in your access log.
+> `403 Forbidden` with `{"error":"Flow is disabled."}` by itself. It logs EventId 4016, once a minute at the most, and counts these requests in
+> `webhook_rejected_total` with the reason `flow_disabled`.
 >
 > On the Service Bus runtime, do not restart hosts while a disabled flow still has runs in flight: a host that starts then takes no
 > steps of that flow. Let the runs end first, or enable the flow and restart the hosts.
+
+### Azure Service Bus
+
+- **Sign-in:** the runtime takes a connection string with a key. Microsoft Entra ID (a managed identity) is not supported.
+- **Message size:** the inputs of a step and the trigger headers have to fit into one message: 256 KB on the Standard tier, more on Premium. A step that polls or waits for a
+  signal carries the values of its inputs, not the expressions. Keep large data in a store of your own, and pass its address.
+- **One namespace and one database.** Hosts in several regions are not tested.
+- **Measure with your own load on a real namespace** before you choose this runtime for a high volume. The emulator cannot tell you: it stops every sender for about 13 s after
+  about 1,000 operations ([#192](https://github.com/hoangsnowy/FlowOrchestrator/issues/192)).
+- **What we measured** on a Standard namespace, from a machine outside of Azure, with 32 triggers in flight
+  ([triggers](../benchmarks/service-bus-real-namespace-2026-12-26.md), [steps](../benchmarks/service-bus-concurrency-2026-12-26.md)): 104 triggers took 172–235 ms at the median and
+  213–427 ms at the p95; 1,000 triggers took 201 ms and 772 ms. Three hosts ran 1,000 runs in 127 s. From a host in the region of the namespace: not measured.
+- **Your own topology:** give every `flow-{flowId}` subscription a filter on the `FlowId` application property. Without one, each step costs one delivery per registered flow.
+- **In a load test**, compare the p95 of `flow_step_dispatch_duration_ms{runtime="service_bus"}` with the p95 of your triggers. When the two are close, the time goes into sending.
 
 ### Shutdown timeout
 
@@ -158,7 +229,7 @@ A database failover or a throttled queue does not need a restart afterwards:
 - **Hangfire** retries a failed job by itself. Jobs it gives up on because its own storage was unavailable are put back on
   their queue (Warning 3162).
 - **Service Bus** delivers a message again after a delay, for about two hours (Warnings 3158 and 3170). Alert on the
-  dead-letter queues of the step subscriptions and of the cron queue: a message that ends there needs a person.
+  dead-letter queues of the step subscriptions and of the cron queue: a message that ends there [needs a person](#7-limits-and-open-questions).
 - **Scheduled runs that were due during the outage** depend on what was away:
 
   | What was away | Hangfire | Service Bus | In-memory |
@@ -177,16 +248,19 @@ it](manifest-pinning.md). Turning that on takes two deploys, so do it before you
 
 ### Blue-green deployment
 
-1. Pause every cron trigger (dashboard → trigger pause toggle).
-2. Wait for `GET /flows/api/runs/active` to drain to `[]`.
-3. Cut over traffic to the new version.
-4. Resume cron triggers.
+1. Stop the callers of the webhooks, or hold their requests at the gateway. A webhook cannot be paused.
+2. Pause every cron trigger (dashboard → trigger pause toggle).
+3. Wait for `GET /flows/api/runs/active` to drain to `[]`. Runs that wait for a signal do not end by themselves: [pin](manifest-pinning.md) such flows a deploy ahead,
+   and do not wait for them.
+4. Cut over traffic to the new version.
+5. Resume the cron triggers, and let the webhooks through.
 
 The new hosts read from the database that the schedules are paused. That needs `Scheduler.PersistOverrides = true`, the default.
 Resuming uses the cron expression of the new version, unless you have set an override. For schedules that were paused with 2.3
 or older, read [the note on the drain procedure](versioning.md#caution-changes--decide-whether-in-flight-runs-should-see-them).
 
-The dispatch ledger means an interrupted run will be re-driven by `FlowRunRecoveryHostedService` on the new instance — no manual replay step required. A step that was executing on an instance you stopped hard is taken over once its lease expires (see above).
+Runs that were still in flight go on without your help. Hangfire or Service Bus delivers their queued steps to the new hosts. A step that was running on a host that you stopped hard
+is taken over once its lease has expired. When a host starts, `FlowRunRecoveryHostedService` sends the steps that were due and had never been sent; it does not send a queued step again.
 
 ---
 
@@ -203,6 +277,16 @@ when there is one. Forward the following correlation fields if your aggregator s
 - `StepKey` and `StepType` (string), while a step runs
 
 The events of one step (2000, 2001, 2003, 3000) are logged as debug. The [list of event ids](observability.md#logger-scopes-and-eventids) says which ones are warnings and errors.
+
+### Who changed what
+
+Each call that changes something through the dashboard or its API is logged: trigger, re-run, retry, cancel, signal, enable, disable and schedule changes. The line has EventId 4111, the level
+information and the category `FlowOrchestrator.Dashboard.Audit`, and says who it was, how they signed in, the method, the path, and the status of the answer. The body is left out.
+
+- **Nothing of this is in the database.** Send the category to a store that keeps it for as long as you need an audit trail, and check that your log settings let `Information` through.
+- With Basic Auth everybody has the same name. Only [identity sign-in](dashboard-security.md) tells people apart.
+- A call that was refused because the caller may not change anything is not in it. A refused signal is, and also has EventId 4108.
+- Not covered: the dashboard of Hangfire, runs that your own code starts, and changes in the database. Webhook deliveries have a [log of their own](webhook-hardening.md).
 
 ### OpenTelemetry traces and metrics
 
@@ -230,6 +314,7 @@ The full instrument list lives in [Observability — What is emitted](observabil
 ### Suggested alerts
 
 - **Missing step handlers.** EventId 5036 (Warning, when a host starts): the host has no handler for a step type of one of its flows. On a host that runs steps, each such step fails. Register the handler, then retry the steps.
+- **Conditions that cannot be evaluated.** EventId 2005 (Error): the `When` clause of a step has an error, and the step is skipped. The run can end `Succeeded` without it. EventId 5037 (Warning, when a host starts) names the clauses that can never be evaluated.
 - **Stuck runs.** `count(active_runs WHERE status='Running' AND age > 1h) > 0` — usually a handler that does not return, or a step that waits for a signal nobody sends. `DefaultRunTimeout` [does not interrupt a handler](configuration.md#flowruncontroloptions). Leave out flows that take that long on purpose.
 - **Failed-run rate.** `rate(flow_runs_completed{status=~"Failed|TimedOut"}[5m]) > 1` — tune to your volume. The status begins with a capital letter, and the Prometheus exporter adds `_total` to the name. Without metrics, count EventId 1001 with level Warning, and 2002 (Error) for each failed step.
 - **Cron lag.** `now() - last_recurring_fire > 2 × schedule_interval` — Hangfire server unhealthy or paused inadvertently.
@@ -239,7 +324,8 @@ The full instrument list lives in [Observability — What is emitted](observabil
 
 ### Health-check endpoint
 
-Wire up the bundled health check so the load balancer can drop traffic when storage is unreachable:
+Wire up the bundled health check so the load balancer can drop traffic when storage is unreachable. **Use it for readiness, not for liveness:** when the database is away, all hosts fail it. A
+liveness probe would then restart them all, which does not bring the database back and cuts off the steps that are running.
 
 ```csharp
 using FlowOrchestrator.Core.HealthChecks;
@@ -286,27 +372,38 @@ Healthy
 The response is `503 Service Unavailable` with body `Unhealthy` when the
 flow store throws or the probe budget elapses — point your load balancer at it.
 
+For a liveness probe, map an endpoint that runs no check. It answers as long as the process does:
+
+```csharp
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+
+app.MapHealthChecks("/alive", new HealthCheckOptions { Predicate = _ => false });
+```
+
 ---
 
 ## 4. Secrets and Credentials
 
 - **Connection strings.** Never in source. Use environment variables, `appsettings.{Environment}.json` outside of `main`, or a managed secret store.
-- **Webhook secrets.** A webhook trigger has its key in its inputs: `webhookHmacKey` for a signature, or `webhookSecret`. Supply it from a secret store. To change it, deploy the new value; the endpoint uses it as soon as the host has started, and nothing has to be paused. With `webhookHmacKeyPrevious` the old key is accepted as well until every publisher has the new one.
-- **Webhook hardening pipeline (v1.25).** Treat the dashboard webhook endpoint as a public attack surface. Recommended rollout:
-  1. Set `WebhookSecurityOptions.EnforcementMode = Audit` for one release. The pipeline fires the IP allow/deny, rate-limit, HMAC signature and replay gates, logs `EventId 4001` / `4002` / `4003` / `4005` for failures, and writes the DLQ — but the endpoint still returns 200. Note the body-size cap is enforced ahead of the pipeline and returns 413 in every mode, including `Audit`. Use the dashboard "Webhooks" tab to confirm legitimate traffic still validates.
-  2. Flip to `Enforce` once `webhook_rejected_total` is dominated by traffic you actually want to reject.
-  3. Set `webhookHmacKey` **and** `webhookSignatureScheme` on every webhook trigger whose sender signs its requests, and `webhookSecret` on the others. A key that nothing checks stops the host from starting; `webhookHmacKeyPrevious` is your zero-downtime rotation slot. Successful matches against the previous key emit `EventId 4010` so you know when to revoke it.
-  4. Lock down source IPs. The matcher accepts CIDR (`10.0.0.0/8`), inclusive ranges (`10.0.0.10-10.0.0.42`), wildcards (`10.0.*.*`), single addresses, and curated presets — mix-and-match in `webhookIpAllowList` (array OR comma-delimited string). Bundled presets: `github`, `stripe`, `shopify`, `twilio`, `square`, `atlassian` / `bitbucket`, `slack`, `mailgun`, `zoom`, plus `local` for RFC 1918 + loopback. Combine multiple presets via `webhookIpAllowListPresets` (plural). Set `WebhookSecurityOptions.ForwardedHeaderDepth` to your actual reverse-proxy depth — never higher.
-  5. For multi-replica deployments, swap the in-memory replay/DLQ stores for SQL Server (`AddSqlServerWebhookHardening`) or PostgreSQL (`AddPostgreSqlWebhookHardening`). The in-memory stores are single-process and will let a replay through on the second replica.
-  See [Webhook hardening](webhook-hardening.md) for the full per-publisher cookbook.
-- **Dashboard sign-in.** Basic Auth is one shared account with no roles — fine for scripts and an internal-only surface behind a VPN, **insufficient for anything people sign in to from the internet**. Configure `FlowDashboard:Authorization` (OpenID Connect, e.g. Keycloak) so users get SSO, MFA and viewer / operator roles; Basic Auth can stay on alongside it for automation. See [Securing the dashboard](dashboard-security.md). The dashboard logs EventId `4100` / `4101` at startup when Basic Auth is the only protection outside Development or uses a weak password. With no authentication at all it is read-only outside Development (EventId `4103`, Error); `FlowDashboard:AllowAnonymousOperators: true` re-opens it to anonymous operators (EventId `4104`, Error) and should only be used behind another access control.
-- **PII in payloads.** Payloads are stored as they are, and the run detail view of the dashboard shows them. **Treat them as logs.** If you need to ingest PII, redact before the step boundary and pass an opaque token instead. When you have to find or delete the data of a person, look in all of these places:
+- **Webhook keys.** A webhook trigger has its key in its inputs: `webhookHmacKey` for a signature, or `webhookSecret`. Supply it from a secret store. To change it, deploy the new value; the endpoint uses it as soon as the host has started, and nothing has to be paused. With `webhookHmacKeyPrevious` the old key is accepted as well until every publisher has the new one; EventId 4010 says when it is still used.
+- **The database holds these keys.** At each start a host writes the whole manifest of every flow into `FlowDefinitions.ManifestJson` as plain text, the keys included, and operators see it on the page of the flow. Protect the database and its backups like a secret store.
+- **Payloads are not encrypted either.** Turn on the encryption of the database (TDE on SQL Server) or of the disk.
+- **New webhooks:** set `webhookSignatureScheme` and `webhookHmacKey` when the sender signs its requests, and `webhookSecret` when it does not. Stay on `Enforce`, the default. A key that nothing checks stops the host from starting. EventId 4018 (Warning, when a host starts) names each webhook that anybody can call; set its `webhookSignatureScheme` to `None` when that is meant.
+- **Existing webhooks whose senders you do not know:** follow the [recommended rollout](webhook-hardening.md#recommended-rollout), which begins with `Audit`. While you are on `Audit`, a forged delivery is recorded and still starts a run. So do not stay there longer than you need.
+- **Addresses of the senders.** `webhookIpAllowList` takes CIDR (`10.0.0.0/8`), ranges (`10.0.0.10-10.0.0.42`), wildcards (`10.0.*.*`) and single addresses. There are presets for `github`, `stripe`, `shopify`, `atlassian` and `bitbucket`; compare them with the current list of the publisher first. An address list does not replace the signature. Behind reverse proxies, set `WebhookSecurityOptions.ForwardedHeaderDepth` to their exact number.
+- **Several hosts:** keep the seen deliveries in the database (`AddSqlServerWebhookHardening` or `AddPostgreSqlWebhookHardening`). In memory, each host only knows its own, so a repeated delivery gets through on another one. The rate limit counts for each host in any case. All publishers and inputs are in [Webhook hardening](webhook-hardening.md).
+- **Configure a login for the dashboard before you deploy.** Without one, everybody who can reach its URL can read the payloads of all runs. Only values under a name that looks like a secret, and the texts of exceptions, are hidden. They cannot change anything outside `Development` (EventId 4103, Error), unless you set `FlowDashboard:AllowAnonymousOperators` (EventId 4104, Error); do that only when something in front of the dashboard controls the access.
+- **Which login:** `FlowDashboard:Authorization` (OpenID Connect, for example Keycloak) gives people single sign-on and the roles viewer and operator. Basic Auth is one shared account that may do everything. It is fine for scripts and for an internal tool behind a VPN, but not for people who sign in from the internet. Both can be on side by side. EventIds 4100 and 4101 warn when Basic Auth is the only login outside `Development`, or has a weak password. See [Securing the dashboard](dashboard-security.md).
+- **Personal data in payloads.** Payloads are stored as they are, and the dashboard shows them. If you can, leave personal data out before the step boundary and pass a reference instead. **No function deletes one run or the data of one person:** retention deletes by age only. When you have to find or delete such data, look in all of these places:
   - `FlowRuns.TriggerDataJson` and `FlowOutputs`: trigger payload, and in `FlowOutputs` also trigger headers and the inputs and outputs of the steps;
-  - `FlowSteps` and `FlowStepAttempts`: inputs, outputs and error messages, once for each attempt;
+  - `FlowSteps` and `FlowStepAttempts`: inputs, outputs and error messages, once for each attempt, and the values that a `When` clause has compared (`EvaluationTraceJson`);
+  - `FlowRunControls` and `FlowIdempotencyKeys`: the idempotency key of the caller, and the reason that somebody gave for a cancel (`CancelReason`);
   - `FlowSignalWaiters.PayloadJson`: payloads of signals;
-  - `FlowStepParks.InputsJson`: inputs of steps that wait for a deploy;
-  - `WebhookRejections`: headers of accepted and rejected deliveries, and the first 4,096 bytes of the body of a rejected one;
-  - the job storage of Hangfire (step inputs), or the messages on Service Bus (step inputs and trigger headers).
+  - `FlowStepParks`: inputs of steps that wait for a deploy, and the user of the run (`PrincipalId`);
+  - `WebhookRejections`: address of the caller (`RemoteIp`) and headers of accepted and refused deliveries, and the first 4,096 bytes of the body of a refused one;
+  - `FlowRunSearchTokens`: words from payloads, when you use [`UseRunSearchIndex()`](configuration.md#runsearchindexoptions);
+  - the job storage of Hangfire (step inputs), or the messages on Service Bus (step inputs and trigger headers);
+  - **the log**: error texts of handlers (EventId 2002), and names of users (4107, 4108, 4111).
 
 ---
 
@@ -320,7 +417,7 @@ A single run typically writes:
 - *N* rows in `FlowSteps` (one per step)
 - 2 × *N* + 2 rows in `FlowOutputs` (the inputs and the output of each step, the trigger payload and the trigger headers)
 - *N* rows in `FlowStepDispatches` (one per dispatched step — the idempotent dispatch ledger)
-- *N* rows in `FlowStepClaims` (one per executed step; deliberately **not** released on terminal status, since the row is what makes execution exactly-once)
+- *N* rows in `FlowStepClaims` (one per executed step; deliberately **not** released when the step is over, because the row keeps a late message from running the step again)
 - *N* rows in `FlowStepLeases` (one per leased step; retired, not deleted, when the step ends, so its fence keeps rising; only live leases are in its filtered index)
 - *M* rows in `FlowStepAttempts` (one per attempt — usually 1, more with retries)
 - 1 row in `FlowSignalWaiters` per `WaitForSignal` step
@@ -432,13 +529,23 @@ the store, so a host gets more done the higher this number is, until one of thes
 
 ### Within a major version (2.x → 2.y)
 
-The migrator runs on every startup and applies pending DDL idempotently. Hosts of the old and the new version can run side by side during a
-rolling deploy. Read the [changelog](https://github.com/hoangsnowy/FlowOrchestrator/blob/main/CHANGELOG.md) of every version in between first: it says what to check before you upgrade.
+The migrator runs on every startup and applies pending DDL idempotently. Read the [changelog](https://github.com/hoangsnowy/FlowOrchestrator/blob/main/CHANGELOG.md) of every version in between
+first: it says what to check before you upgrade.
+
+Hosts of the old and the new release are made to run side by side during a rolling deploy: the schema only gets additions, and a release reads the messages of the earlier ones. This is what was tested:
+
+- **Two versions of your flows on the same release of the library**, with runs in flight: the stress harness (`deploy-mid-run`) replaces one host after the other, and also starts the new hosts
+  before it stops the old ones.
+- **Writes of 2.1 while a host of 2.2 migrates the database**, on SQL Server and PostgreSQL.
+- **Not tested: complete hosts of two releases side by side.** Try your upgrade on a test system with runs in flight. A bug that a release fixes can also still happen while old hosts run; the
+  changelog says so where we know of it.
+
+To go back to an earlier 2.x, see the [release policy](support-policy.md#going-back-to-an-earlier-2x).
 
 ### Across major versions (1.x → 2.x)
 
 Follow [Migrating to 2.0](migrating-to-2.0.md). Run it in a non-production environment first and verify with a smoke run
-(see below).
+(see below). The upgrade from 1.34 to 2.0 and the way back are rehearsed on a database with runs in flight (`tests/upgrade`): the old version is stopped before the new one starts.
 
 ### Owning DDL changes
 
@@ -519,6 +626,41 @@ After any deploy:
 3. Hit `/health` and check the response is `Healthy`.
 
 If any of those fail, roll back before letting business traffic resume.
+
+---
+
+## 7. Limits and Open Questions
+
+What FlowOrchestrator does not do, and what we have not tested. Check these points before you decide.
+
+**How runs behave**
+
+- **No retry policy and no time limit for a step.** See [How often a step runs](#how-often-a-step-runs).
+- **Runs of the same flow can overlap**, also those of a schedule whose run takes longer than its interval. There is no option against it, and the order of runs is not promised. When only one may work
+  at a time, take a lock in the handler. An idempotency key only stops a second run for the same request.
+
+**Who may do what, and with which data**
+
+- **No access per flow or per team.** The roles viewer and operator hold for all flows. Only a [signal](wait-for-signal.md#who-may-deliver-a-signal) can be restricted to roles.
+- **One application for each set of tables.** The names of the tables are fixed. Applications that share them see each other's flows and runs on the dashboard, and that is not tested. Give each application a
+  database of its own; on PostgreSQL a schema of its own is enough (`Search Path` in the connection string). Do not share a Hangfire storage or the topic and queue on Service Bus either.
+- **No encryption** of keys and payloads, and **no deletion** of a single run or of the data of a person. See [Secrets and Credentials](#4-secrets-and-credentials).
+
+**Sizes and versions**
+
+- **Loops:** measured up to 2,000 iterations on SQL Server and PostgreSQL, and up to 10,000 on SQL Server with a `ConcurrencyLimit` of 16
+  ([benchmark](../benchmarks/issue-302-foreach-low-water-mark-2026-12-19.md)), all with the in-memory runtime. The time per iteration did not grow with the loop; with 10,000 it was about 0.1 s.
+- **Flows:** complete runs were measured with ten steps in a row, and the planner alone with 100 steps. Larger flows: not measured.
+- **Payloads:** a request to the dashboard or to a webhook may have 1 MiB (`MaxBodyBytes`), and a message on the Standard tier of Service Bus 256 KB. The database has no limit of its own. We measured
+  with outputs of 2,800 characters on average and up to 64,000. Each payload is stored three times, so pass a reference instead of large data.
+- **Databases:** the tests run on SQL Server 2022 and PostgreSQL 18. Other versions, and Azure SQL Database: not tested. Only `UseRunSearchIndex()` asks for a compatibility level (130). The tests use the default of
+  SQL Server 2022, which is 160.
+
+**When something breaks**
+
+- **The database is a single point of failure.** Without it no run starts and no step ends. Use its own high availability, for example an availability group or a standby with failover.
+- **A dead-lettered message needs a person.** Look at its reason, and remove the cause. Then send it again from the dead-letter queue, for example with the Service Bus Explorer in the Azure portal: the run goes
+  on. Or cancel the run and re-run it. For a message of the cron queue, start the run by hand; the schedule itself goes on. On Hangfire, look for jobs in the state *Failed* and requeue them in its dashboard.
 
 ---
 

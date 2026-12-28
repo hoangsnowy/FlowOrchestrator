@@ -236,7 +236,7 @@ StepStarted                            = 2000   // debug: a handler is about to 
 StepCompleted                          = 2001   // debug: an attempt ended Succeeded or Skipped
 StepFailed                             = 2002   // error: an attempt ended Failed; with the exception when the handler threw, with the reason when it returned Failed
 StepSkipped                            = 2003   // debug: a false When clause (without the compared values), or prerequisites that ended in another status. Not for the steps of a cancelled or timed-out run
-WhenEvaluationFailed                   = 2005   // error: a When clause could not be evaluated; the step fails
+WhenEvaluationFailed                   = 2005   // error: a When clause could not be evaluated; the step is skipped. Alert on this one
 StepStartTrackingFailed                = 2006   // warning: the storage failed before the handler ran; the step is sent again
 StepCompletionTrackingFailed           = 2007   // warning: the outcome of a step could not be recorded
 StepSkipTrackingFailed                 = 2008   // warning: a step of a run that is over could not be recorded as skipped
@@ -321,6 +321,7 @@ RecoveryRedeliveredLostStep            = 5033   // information: a step that was 
 RecoveryRedeliveryFailed               = 5034   // error: such a step could not be sent; the next start tries again
 RecoveryRestoredTriggerData            = 5035   // warning: the payload of a run was taken from the record of the run; the trigger headers are not in there (2.4)
 HandlersMissing                        = 5036   // warning: at startup: no handler for step types of a flow; on a host that runs steps, these steps fail (2.4)
+WhenClauseUnreadable                   = 5037   // warning: at startup: a When clause that can never be evaluated; its step is always skipped (2.4)
 UnsentDispatchRedelivered              = 5040   // warning: a step whose first sending never returned was sent again
 UnsentDispatchRedeliveryFailed         = 5041   // error: such a step could not be sent; tried again later
 UnsentDispatchUnknownStep              = 5042   // warning: such a step belongs to a flow that this host does not register
@@ -403,6 +404,7 @@ ReplayKeyReleased                      = 4014   // information: a delivery faile
 TriggerMisconfigured                   = 4015   // error: a webhook has a key that nothing checks, or an IP list or limit that cannot be read; once for each problem
 FlowDisabled                           = 4016   // warning: a delivery to a disabled flow was refused, once a minute at the most
 HostVerifierFailed                     = 4017   // warning: in Audit, your own verifier threw at a delivery that another gate had objected to
+WebhookIsOpen                          = 4018   // warning: at startup: a webhook without a key, a scheme or a list of allowed addresses; anybody can call it. webhookSignatureScheme = "None" says that this is meant (2.4)
 SignalDispatchNotRecorded              = 4401   // warning: a signal was stored, but not that its step is to be sent
 SignalDispatchNotNoted                 = 4402   // warning: the step of a signal was sent, but that could not be noted; it may be sent twice
 SignalWaitNotMeasured                  = 4403   // debug: a wait is missing from the metrics
@@ -419,6 +421,7 @@ RestrictedSignalDelivered              = 4107   // information: who delivered a 
 SignalDeliveryDenied                   = 4108   // warning: a signal was refused; the message says why
 UnregisteredFlowSignalsUseOperatorRule = 4109   // warning: UnregisteredFlowSignals is OperatorRule
 SignalRestrictionUnavailable           = 4110   // warning: a signal for a pinned run was answered 503; its restriction cannot be checked here
+OperatorAction                         = 4111   // information: who has changed what through the dashboard or its API: user, sign-in, method, path, status. Category FlowOrchestrator.Dashboard.Audit (2.4)
 StorageUnavailable                     = 4200   // warning: a request was answered 503: the storage is away for the moment, or the first request with the same key has not started its run yet
 ParksNotWoken                          = 4210   // warning: a cancelled run ends a little later, its parked steps could not be made due
 NotifierFailed                         = 4300   // warning: an IFlowEventNotifier threw when it was told of a run that the dashboard ended
@@ -453,6 +456,9 @@ BackfillElsewhere                      = 7304   // debug: another host does it
 BackfillFailed                         = 7305   // warning: it stopped, and goes on at the next start
 OrphansSwept                           = 7306   // information: words of deleted runs were removed
 ```
+
+EventId 4111 is the audit trail of the dashboard: one line for each call that changes something. It is only in the log, not in the database; see
+[Who changed what](production-checklist.md#who-changed-what).
 
 The `flow.trigger` activity also receives a `flow.disabled = true` tag when the engine
 silent-skips a trigger for a disabled flow (v1.22+). Filter your APM by this tag to count

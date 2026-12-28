@@ -53,7 +53,7 @@ The account in the connection string needs the right to create them. A host can 
 | `FlowManifestVersions` | The steps of each version that runs were [pinned](manifest-pinning.md) to (2.2). Not deleted by retention |
 | `FlowStepParks` | Steps of pinned runs that the current deployment cannot run (2.2). Normally empty |
 | `WebhookReplayNonces` | Replay-attack nonce ledger for the dashboard webhook hardening pipeline (v1.25; opt-in) |
-| `WebhookRejections` | DLQ + recent-deliveries log for the webhook pipeline (v1.25; opt-in) |
+| `WebhookRejections` | Delivery log of the webhooks (v1.25; opt-in) |
 
 **Connection string format:**
 
@@ -93,7 +93,7 @@ with a warning and search still works via a sequential scan; grant the privilege
 
 ### Webhook hardening backends (v1.25)
 
-The replay-nonce + DLQ stores default to in-memory (single-replica only). For multi-replica deployments register the backend-specific implementations:
+The seen deliveries (nonces) and the delivery log are in memory by default, for one host only. When several hosts run, register the stores of the database:
 
 ```csharp
 builder.Services.AddFlowOrchestrator(options =>
@@ -304,7 +304,10 @@ These are **completely independent** stores:
 - **Hangfire storage** — holds job queue, server heartbeats, retry state. Configured on `AddHangfire(...)`.
 - **FlowOrchestrator storage** — holds flow definitions, run history, step outputs. Configured on `options.UseSqlServer(...)` / `UsePostgreSql()` / `UseInMemory()`.
 
-You can mix them freely:
+For a backup they belong together: one says which steps were sent, the other has their jobs. Put both into the same database if you can, so that a restore brings them back to the same moment. See
+[Backup recipe](production-checklist.md#backup-recipe).
+
+They can also be on different systems:
 
 ```csharp
 // Hangfire on SQL Server, FlowOrchestrator on PostgreSQL

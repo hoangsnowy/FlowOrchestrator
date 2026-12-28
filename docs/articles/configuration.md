@@ -84,7 +84,7 @@ builder.Services.AddFlowOrchestrator(options =>
 > starting while the first is alive re-enqueues the first one's queued steps too. The claim keeps that safe
 > for ordinary steps, but a `Pending` poll then ends up polled by both replicas.
 
-**Azure Service Bus runtime** (v1.22+ — cloud-native, multi-replica, multi-region):
+**Azure Service Bus runtime** (v1.22+ — several hosts on one namespace):
 
 ```csharp
 builder.Services.AddFlowOrchestrator(options =>
@@ -115,6 +115,9 @@ string. Set to `false` when topology is provisioned via IaC (Bicep / Terraform) 
 deploy identity has only Send / Listen rights. Create a subscription for every registered flow then,
 also for disabled ones: the topic drops messages that no subscription takes.
 
+The inputs of a step and the trigger headers have to fit into one message: 256 KB on the Standard tier, more on Premium. A step that
+polls or waits for a signal carries the values of its inputs. For large data, pass its address and not the data.
+
 A host starts a processor only for the flows that are enabled at that moment. When you enable a flow
 later, its steps wait on the subscription until a host is started, so restart the hosts afterwards.
 
@@ -122,7 +125,7 @@ later, its steps wait on the subscription until a host is started, so restart th
 
 | Property | Type | Default | Description |
 |---|---|---|---|
-| `ConnectionString` | `string` | — | Service Bus namespace connection string. Required; `UseAzureServiceBusRuntime` throws when empty. |
+| `ConnectionString` | `string` | — | Connection string of the namespace, with its key. Required; `UseAzureServiceBusRuntime` throws when empty. Microsoft Entra ID (a managed identity) is not supported. |
 | `StepTopicName` | `string` | `"flow-steps"` | Topic that step-dispatch messages are published to; shared by all registered flows. |
 | `CronQueueName` | `string` | `"flow-cron-triggers"` | Queue carrying self-perpetuating scheduled cron-trigger messages. |
 | `SubscriptionPrefix` | `string` | `"flow-"` | Prefix for per-flow subscription names — the subscription becomes `flow-{flowId}`. At most 14 characters: Azure allows 50 for the name of a subscription, and the flow id takes 36. |
@@ -190,9 +193,9 @@ options.RunControl.StepLeaseDuration = TimeSpan.FromSeconds(60);   // the defaul
 |---|---|---|---|
 | `DefaultRunTimeout` | `TimeSpan?` | `null` | Time limit for every run, from its trigger on. Override it per run with `runTimeoutSeconds` in the trigger payload. `null`, or `TimeSpan.MaxValue`, means no limit. |
 | `TimeoutEnforcementInterval` | `TimeSpan?` | 30 seconds | How often a sweep ends the runs that are past their deadline and have nothing at work: all steps are over, or they wait for a signal, the next poll or the iterations of a loop. `null` or a non-positive value turns the sweep off; such a run then ends when its next step is delivered. |
-| `StepLeaseDuration` | `TimeSpan?` | 60 seconds | How long a step's execution claim lives without renewal. The process running the step renews it, so a live handler is never taken over however long it runs; once its worker dies the lease expires, the next delivery of the step takes it over, and `FlowStepLeaseHostedService` redelivers it if the runtime does not. Keep it at least three times your store's worst round trip. `null` or non-positive turns leases off (1.x claims that never expire). |
+| `StepLeaseDuration` | `TimeSpan?` | 60 seconds | How long a host keeps a step without renewing its claim. It renews the claim while the handler runs, so a handler may take as long as it needs. When the host dies, or cannot reach the database for this long, another host takes the step over and [runs it again](production-checklist.md#how-often-a-step-runs). Keep it at least three times as long as the slowest answer of your database. `null` or a non-positive value turns leases off: a claim then never expires, as in 1.x. |
 | `StepLeaseRenewInterval` | `TimeSpan` | 20 seconds | How often a process renews the leases of the steps it is executing; capped at a third of `StepLeaseDuration`. |
-| `OrphanedClaimTimeout` | `TimeSpan?` | 60 seconds | Age past which a claim with no step status row (a worker died between its claim and its start write) is released by startup recovery and the timeout sweep. Covers claims taken without a lease. `null` turns it off. |
+| `OrphanedClaimTimeout` | `TimeSpan?` | 60 seconds | A host can die after it has taken a step and before it has recorded the start. The step is then taken, and nobody works on it. After this time such a claim is released: when a host starts, and for a cancelled or timed-out run by the timeout sweep. This also works without leases. `null` turns it off. |
 | `UnsentDispatchTimeout` | `TimeSpan?` | 60 seconds | Age past which a dispatch-ledger row with no runtime job id (the send never returned) is re-delivered by `FlowUnsentDispatchRecoveryHostedService`. `null` turns it off. An operator's retry that the queue cannot take is sent by the same sweep; with it turned off, the step goes back to `Failed` and the retry throws. It also wakes a `WaitForSignal` step whose signal was stored but whose resume nudge was lost (2.2). |
 | `IdempotencyHeaderName` | `string` | `"Idempotency-Key"` | Header name checked on trigger requests. If present, the value is used as a deduplication key — a second trigger with the same key returns the existing run instead of creating a new one. A key lives as long as its run: retention deletes both. With a blank name there are no keys, also not the ones that the Hangfire and Service Bus runtimes use to start one run for each cron tick. |
 | `IdempotencyReservationTimeout` | `TimeSpan` | 30 seconds | How old a key registration must be before a retry may take it over when its run never started work (no dispatched and no recorded step) — the trigger that registered it died before creating the run. A request with the key of a younger registration fails, unless the run was closed: then it starts a new one at once. A request for a run that has started is a duplicate. Must be positive; setting zero or less throws `ArgumentOutOfRangeException`. |
@@ -349,13 +352,14 @@ Or via `appsettings.json`:
 > [!NOTE]
 > Basic Auth is on when **both** `BasicAuth.Username` and `BasicAuth.Password` are set. There is no separate `Enabled` flag.
 >
-> **With neither `BasicAuth` nor `Authorization`, the dashboard is read-only** outside the `Development` environment: trigger,
-> re-run, retry, cancel, signal, enable, disable and schedule changes answer `403`. In `Development` everybody may do everything.
+> **Configure a login before you deploy.** With neither `BasicAuth` nor `Authorization`, everybody who can reach the URL can read the payloads of
+> all runs. Outside the `Development` environment such a dashboard hides only values under a name that looks like a secret, and the texts of exceptions,
+> and it is read-only: trigger, re-run, retry, cancel, signal, enable, disable and schedule changes answer `403`. In `Development` everybody may see and do
+> everything.
 
 ### WebhookSecurityOptions
 
-Opt-in HMAC signature, replay, rate-limit, IP allow/deny, body cap, and DLQ
-gates for the dashboard webhook receive endpoint. Since 2.0 the default is
+Checks of the webhook endpoint: HMAC signature, replay, rate limit, addresses and size of the body, and a delivery log. Since 2.0 the default is
 `EnforcementMode = Enforce`: every gate a trigger declares rejects violating requests. A trigger that
 declares none is only subject to what you set here for all triggers. `Off` (the 1.x default) restores the v1.24 behaviour explicitly.
 
@@ -365,7 +369,7 @@ declares none is only subject to what you set here for all triggers. `Off` (the 
 // configuration and therefore silently disables config-driven Basic Auth.
 builder.Services.AddFlowDashboard(builder.Configuration, opts => opts.UseWebhookSecurity(sec =>
 {
-    sec.UseEnforcementMode(WebhookEnforcementMode.Audit) // dry-run first
+    sec.UseEnforcementMode(WebhookEnforcementMode.Enforce) // the default; Audit only records
        .UseMaxBodyBytes(1_048_576)
        .UseReplayProtection(toleranceSeconds: 300)
        .UseRateLimit(permitsPerSecond: 50, burstSize: 100, perIp: true)
@@ -393,9 +397,9 @@ builder.Services.AddFlowOrchestrator(options =>
 
 | Property | Type | Default | Description |
 |---|---|---|---|
-| `EnforcementMode` | `WebhookEnforcementMode` | `Enforce` (1.x: `Off`) | `Off` skips every gate. `Audit` runs the gates, writes the DLQ and emits metrics, and accepts the request (`200`). `Enforce` rejects failing requests. |
+| `EnforcementMode` | `WebhookEnforcementMode` | `Enforce` (1.x: `Off`) | `Off` skips every gate. `Audit` runs the gates, writes the delivery log and the metrics, and accepts the request all the same (`200`): a forged delivery starts a run. `Enforce` rejects failing requests. |
 | `AllowLegacySha1` | `bool` | `false` | Allow HMAC-SHA1 signatures (legacy GitHub `X-Hub-Signature`). Off by default. |
-| `MaxBodyBytes` | `long` | `1_048_576` | Hard cap in every mode; oversized requests return 413 before JSON parsing. The manual trigger and the other endpoints of the dashboard that take a body use it too. |
+| `MaxBodyBytes` | `long` | `1_048_576` | Hard cap in every mode; oversized requests return 413 before JSON parsing. The manual trigger, the signal endpoint (since 2.4) and the other endpoints of the dashboard that take a body use it too. |
 | `ReplayToleranceSeconds` | `int` | `0` | Maximum allowed clock skew, for every trigger that does not set its own. `0` disables replay protection. |
 | `DefaultTimestampHeader` | `string?` | — | Global timestamp header default (e.g. `"X-Webhook-Timestamp"`). |
 | `DefaultNonceHeader` | `string?` | — | Global nonce / delivery-id header default. |

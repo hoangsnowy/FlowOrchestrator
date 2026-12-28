@@ -32,15 +32,14 @@ Registers a recurring job with the active runtime adapter that fires the flow on
 
 - **Hangfire runtime** — maps to a Hangfire `RecurringJob` driven by `IRecurringJobManager`. Hangfire looks for due jobs every `BackgroundJobServerOptions.SchedulePollingInterval`, 15 seconds by default, so a run can start that much late.
 - **InMemory runtime** — driven by an in-process `PeriodicTimer` (1 s tick) using [Cronos](https://github.com/HangfireIO/Cronos) for expression parsing. No external scheduler needed.
-- **ServiceBus runtime** (v1.22+) — schedules each cron firing as a Service Bus message with `ScheduledEnqueueTime` on the `flow-cron-triggers` queue. The cron consumer fires the trigger and self-perpetuates the next message. Single-delivery semantics across replicas — no leader election needed.
-  Each job runs exactly one such chain. A chain is stamped with an epoch (its first tick), and the consumer
-  drops a tick of an older chain, so a cron change, a restart or a resume replaces the chain instead of
-  adding one next to it; a replica that receives a tick of a newer chain than it knows follows it. At startup
-  the hub peeks the cron queue once and adopts the tick the previous process left instead of scheduling a
-  second one. Before firing, the consumer also checks the shared state: a tick for a disabled flow, a trigger
-  the manifest no longer declares, or (with `PersistOverrides`) a schedule paused on any replica starts no run.
+- **ServiceBus runtime** (v1.22+) — schedules each cron firing as a Service Bus message with `ScheduledEnqueueTime` on the `flow-cron-triggers` queue. The cron consumer fires the trigger and self-perpetuates the next message. A tick can be delivered twice; it starts one run all the same, because it has an idempotency key. No leader election is needed.
+  Each schedule has one message on the queue. A change of the schedule, a restart or a resume replaces it. Before it starts a
+  run, the host checks the shared state: a tick for a disabled flow, for a trigger that the manifest no longer has, or (with
+  `PersistOverrides`) for a schedule that was paused on any host starts none.
 
-All three runtimes implement the same `IRecurringTriggerDispatcher` / `IRecurringTriggerSync` abstractions, so cron behaviour (overrides, pause/resume, dashboard controls) is identical across them.
+All three runtimes implement the same `IRecurringTriggerDispatcher` / `IRecurringTriggerSync` abstractions, so the controls (override, pause, resume, run now) are the same on all of them. Delays and ticks that were missed during an outage differ: see the [production checklist](production-checklist.md).
+
+A run does not wait for the one before it. When a run takes longer than the time between two ticks, two runs of the flow overlap, and there is no option against that.
 
 ```csharp
 ["nightly"] = new TriggerMetadata
@@ -300,7 +299,7 @@ Idempotency-Key: batch-2026-04-19-001
 { "batchId": "BATCH-001" }
 ```
 
-If a run with the same `Idempotency-Key` value already exists for this flow **and the same trigger**, FlowOrchestrator returns the existing `runId` without creating a new run.
+If a run with the same `Idempotency-Key` value already exists for this flow **and the same trigger**, FlowOrchestrator returns the existing `runId` without creating a new run. Upper and lower case do not matter, and spaces at the ends are ignored: `evt_1Ab` and `evt_1aB` are the same key.
 
 The header name is configurable:
 

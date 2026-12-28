@@ -47,7 +47,7 @@ internal static partial class EngineLog
     [LoggerMessage(EventId = 2002, Level = LogLevel.Error, Message = "Step execution failed for {StepKey}")]
     public static partial void StepExecutionFailed(ILogger logger, Exception ex, string stepKey);
 
-    [LoggerMessage(EventId = 2005, Level = LogLevel.Error, Message = "When-clause evaluation failed for step {StepKey}; treating as failure.")]
+    [LoggerMessage(EventId = 2005, Level = LogLevel.Error, Message = "The When clause of step {StepKey} could not be evaluated. The step is skipped.")]
     public static partial void WhenEvaluationFailed(ILogger logger, Exception ex, string stepKey);
 
     [LoggerMessage(EventId = 2006, Level = LogLevel.Warning, Message = "The storage failed before the handler of a step ran. The step is sent again.")]

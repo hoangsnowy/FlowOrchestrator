@@ -62,4 +62,7 @@ internal static partial class WebhookLog
 
     [LoggerMessage(EventId = 4017, Level = LogLevel.Warning, Message = "The signature verifier of the host failed for a delivery to flow {FlowId} ('{TriggerKey}') that another gate had already objected to. Audit mode: the delivery goes on without a verified signature.")]
     public static partial void HostVerifierFailed(ILogger logger, Exception exception, Guid flowId, string triggerKey);
+
+    [LoggerMessage(EventId = 4018, Level = LogLevel.Warning, Message = "Webhook trigger '{TriggerKey}' of flow {FlowId} is open: everybody who knows its URL can start runs. Set webhookSecret, or webhookSignatureScheme with webhookHmacKey. If it is meant to be open, set webhookSignatureScheme to \"None\".")]
+    public static partial void WebhookIsOpen(ILogger logger, Guid flowId, string triggerKey);
 }

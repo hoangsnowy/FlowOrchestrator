@@ -79,7 +79,7 @@ Three cases that also fail, because the source is a text:
 
 The in-memory runtime runs one step at a time. There, a limit above `1` only helps when the body waits, with polling or `WaitForSignal`.
 
-`ConcurrencyLimit` is a real running-slot bound, not a dispatch-time stagger. The loop step fans out only the first window of iterations; every later one is admitted from the DAG continuation as an earlier iteration settles. An iteration counts as finished only when its **whole body** is terminal — so a body that parks on a `WaitForSignal` or a polling step holds its slot for as long as it is parked.
+At most this many iterations are at work at the same time. The next one starts when one has ended. An iteration counts as finished only when its **whole body** is terminal — so a body that parks on a `WaitForSignal` or a polling step holds its slot for as long as it is parked.
 
 With `ConcurrencyLimit = 2` and 4 items:
 
@@ -264,6 +264,7 @@ public sealed class OrderBatchFlow : IFlowDefinition
                 Type = TriggerType.Webhook,
                 Inputs = new Dictionary<string, object?>
                 {
+                    // Open to everybody who knows the URL: add webhookSecret or a signature before you deploy.
                     ["webhookSlug"] = "order-batch"
                 }
             }

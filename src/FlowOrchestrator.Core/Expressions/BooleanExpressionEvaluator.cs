@@ -50,6 +50,29 @@ internal sealed class BooleanExpressionEvaluator
     /// </returns>
     public delegate ValueTask<object?> LhsResolverAsync(string lhsExpression);
 
+    /// <summary>Says why an expression could not be evaluated whatever the values are: it does not follow the grammar, or it reads something that does not exist.</summary>
+    /// <param name="expression">The expression text from the manifest.</param>
+    /// <returns>The reason; <see langword="null"/> when it can be evaluated.</returns>
+    public static string? FindError(string expression)
+    {
+        try
+        {
+            var tokens = BooleanExpressionLexer.Tokenize(expression);
+            var parser = new BooleanExpressionParser(tokens, expression);
+            parser.ParseExpression();
+            parser.ExpectEnd();
+            var unknown = tokens.Where(token => token.Kind == TokenKind.Lhs).Select(token => token.Text).FirstOrDefault(text =>
+                !StepOutputResolver.IsStepExpression(text)
+                && !text.StartsWith("@triggerBody()", StringComparison.OrdinalIgnoreCase)
+                && !text.StartsWith("@triggerHeaders()", StringComparison.OrdinalIgnoreCase));
+            return unknown is null ? null : $"'{unknown}' is no known expression. Expected '@steps(...)', '@triggerBody()' or '@triggerHeaders()'.";
+        }
+        catch (FlowExpressionException ex)
+        {
+            return ex.Message;
+        }
+    }
+
     /// <summary>
     /// Parses and evaluates <paramref name="expression"/>, returning a trace that captures
     /// both the boolean result and a human-readable rewrite with each LHS replaced by its

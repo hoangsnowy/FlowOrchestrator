@@ -314,4 +314,27 @@ public sealed class DocumentedBehaviourTests
         // Assert
         Assert.Contains("@triggerBdy()?.orders is a text, not a list", run.Steps!.Single().ErrorMessage, StringComparison.Ordinal);
     }
+
+    [Theory]
+    [InlineData("@triggerBody()?.amount >", true)]
+    [InlineData("@triggerBdy()?.amount > 10", true)]
+    [InlineData("@triggerBody()?.amount > 10 &&& true", true)]
+    [InlineData("@triggerBody()?.amount > 10 && (@triggerHeaders()['X'] == null || @steps('a').status == 'Succeeded')", false)]
+    public async Task When_ThatCanNeverBeEvaluated_IsNamedWhenTheHostStarts(string clause, bool isNamed)
+    {
+        // Arrange - inside a loop as well. Such a step is skipped in every run, and the run succeeds.
+        var condition = new RunAfterCollection { ["a"] = new RunAfterCondition { When = clause } };
+        var steps = new StepCollection
+        {
+            ["a"] = new StepMetadata { Type = "Item" },
+            ["b"] = new StepMetadata { Type = "Item", RunAfter = condition },
+            ["each"] = new LoopStepMetadata { Type = "ForEach", ForEach = Array.Empty<int>(), Steps = new StepCollection { ["a"] = new StepMetadata { Type = "Item" }, ["c"] = new StepMetadata { Type = "Item", RunAfter = condition } } },
+        };
+
+        // Act
+        var (_, _, log) = await RunAsync(steps, new { amount = 20 });
+
+        // Assert
+        Assert.Equal(isNamed ? ["b", "c"] : [], log.Lines.Where(l => l.Id == 5037).Select(l => l.Text.Split('\'')[1]));
+    }
 }

@@ -648,7 +648,7 @@ and HMAC key, IP allow / deny, rate limit, replay tolerance — were not applied
 - A trigger with gate inputs whose senders do not satisfy them now gets `401` (signature), `403` (IP),
   `429` (rate limit) or `409` (replay) instead of `200`.
 
-Before upgrading, check `/flows/api/webhooks/stats` or the DLQ under `Audit` for a release cycle, or set
+Before upgrading, check `/flows/api/webhooks/stats` or the delivery log under `Audit` for a release cycle, or set
 the mode explicitly to keep the old behaviour while you fix senders:
 
 ```csharp

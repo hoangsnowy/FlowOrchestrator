@@ -94,6 +94,13 @@ internal static class WebhookTriggerInputs
     public static bool HasKeyWithoutScheme(IReadOnlyDictionary<string, object?> inputs)
         => GetText(inputs, Scheme) is null && GetText(inputs, Secret) is null && KeyWithoutScheme(inputs) is not null;
 
+    /// <summary>Whether everybody who knows the URL can start runs, and the trigger does not say that this is meant.</summary>
+    /// <param name="inputs">What <see cref="Read"/> returned.</param>
+    /// <returns><see langword="false"/> with a key, a scheme (<c>None</c> says that it is meant) or a list of allowed addresses.</returns>
+    public static bool IsOpenToEverybody(IReadOnlyDictionary<string, object?> inputs)
+        => GetText(inputs, Secret) is null && GetText(inputs, Scheme) is null
+            && !inputs.Keys.Any(name => name.StartsWith("webhookIpAllowList", StringComparison.OrdinalIgnoreCase));
+
     /// <summary>Says what is wrong with the keys of a trigger.</summary>
     /// <param name="inputs">What <see cref="Read"/> returned.</param>
     /// <param name="checksSignatures">Whether signatures are checked at all: not in <see cref="WebhookEnforcementMode.Off"/>.</param>

@@ -69,7 +69,7 @@ when v2 was deployed, and was signalled afterwards. The stress harness runs the 
 | **New entry step** `e0` | Runs `e0` in the in-flight run. Ends `Succeeded`. |
 | **New or changed `When`** on an edge | Applied to any step scheduled after the deploy; steps already scheduled or recorded are not re-judged. |
 | **Changed `Type`** of a step | A step that starts on a worker running the new manifest runs the new handler. |
-| **Changed `Inputs`** | A step dispatched by a worker running the new manifest uses the new inputs. A step **already queued** carries the inputs it was dispatched with — a polling or `WaitForSignal` step parked between attempts, the values its first attempt resolved. An expression in a queued step's inputs whose text you changed is passed to the handler as the literal string, because an input is only evaluated while it still matches the manifest's text. |
+| **Changed `Inputs`** | A step that a worker with the new manifest sends gets the new inputs. A step that was **sent before** keeps the inputs it was sent with. If you have changed one of its expressions meanwhile, the handler gets the text of the old expression and not its value, because an expression is only resolved while the manifest still has the same text. A step that polls keeps the values that its first attempt has resolved. |
 
 If in-flight runs of a flow are to keep the graph they started with, [pin the flow](manifest-pinning.md).
 
@@ -144,7 +144,7 @@ you want; otherwise drain first, or ship a new flow.
 | Changing `RunAfter` of an existing step | Steps not yet scheduled are judged by the new edges; scheduled ones are not re-judged. | When a step must not start before a prerequisite you are adding. |
 | Adding or changing a `When` clause | Applies only to steps scheduled after the deploy, so runs triggered moments apart can branch differently. | When every run must branch on the same condition. |
 | Changing a step's `Type` | A step that has not started runs the new handler with inputs persisted under the old one. | When the new handler cannot read the old inputs. |
-| Changing an expression in `Inputs` of a polling or `WaitForSignal` step | The parked step keeps the inputs it was dispatched with; a changed expression arrives as a literal string. | Always, for that step. |
+| Changing an expression in `Inputs` | A step that is in the queue at that moment gets the text of the old expression, not its value. A step that polls keeps the values it has. | When steps can be waiting in the queue during the deploy. |
 | Removing a step that runs may be parked on | The parked or queued step is recorded `Skipped`; its dependents follow the new graph. | When the step's work must complete for runs already in it. |
 | Renaming a step | The same, and a run that has already run the step under its old key runs it again under the new one. | When the step must not run twice. |
 

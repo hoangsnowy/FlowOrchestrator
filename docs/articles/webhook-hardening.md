@@ -43,7 +43,7 @@ Without `builder.Configuration`, `AddFlowDashboard` does not read `appsettings.j
 
 ### What `Audit` does
 
-When a gate objects to a delivery, `Audit` logs it, counts it, and writes it to the [delivery log](#dlq--dashboard-surface) with the
+When a gate objects to a delivery, `Audit` logs it, counts it, and writes it to the [delivery log](#delivery-log--dashboard-surface) with the
 status that `Enforce` would answer. Then the delivery goes on: the log and the metrics call it rejected, and its run starts all the same.
 Three things to know before you rely on it:
 
@@ -741,7 +741,7 @@ before JSON parsing and before the gates run, so the cap applies in every enforc
 mode. Oversized requests return `413 Payload Too Large`. They are logged with EventId 4004 and
 counted in `webhook_rejected_total` with the reason `payload_too_large`.
 
-## DLQ + dashboard surface
+## Delivery log + dashboard surface
 
 Every delivery that reaches the gates is written to `IWebhookRejectionStore`,
 accepted or refused. It is a log: nothing is delivered again from it.

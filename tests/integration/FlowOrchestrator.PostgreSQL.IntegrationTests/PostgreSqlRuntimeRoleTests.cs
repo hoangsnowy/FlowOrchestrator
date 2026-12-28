@@ -138,4 +138,37 @@ public sealed class PostgreSqlRuntimeRoleTests(PostgreSqlFixture fixture) : ICla
         Assert.Equal(0, await owner.ExecuteScalarAsync<long>("SELECT count(*) FROM public.flow_runs"));
         Assert.Equal(1, await owner.ExecuteScalarAsync<long>("SELECT count(*) FROM tenant_b.flow_runs"));
     }
+
+    [Fact]
+    public async Task DocumentedStatement_AfterARestore_HasTheLostStepsSentAgain()
+    {
+        // Arrange - the restored database says that the steps were sent, and the queue has no message for them. One of them is done, one run is over.
+        var (owner, runtime) = await CreateAsync("restored");
+        await using var _ = owner;
+        var store = new PostgreSqlFlowRunStore(runtime);
+        var (flowId, open, over) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        foreach (var runId in new[] { open, over })
+        {
+            await store.StartRunAsync(flowId, "Flow", runId, "manual", null, null);
+            foreach (var step in new[] { "done", "lost" })
+            {
+                await store.TryRecordDispatchAsync(runId, step);
+                await store.AnnotateDispatchAsync(runId, step, "job-1");
+            }
+
+            await store.RecordStepStartAsync(runId, "done", "Work", null, "job-1");
+            await store.RecordStepCompleteAsync(runId, "done", "Succeeded", null, null);
+        }
+
+        await store.CompleteRunAsync(over, "Cancelled");
+
+        // Act
+        var before = await store.LeaseUnsentDispatchesAsync(TimeSpan.Zero, 10);
+        await owner.ExecuteAsync(DocumentedSql.Block(Checklist, "-- PostgreSQL, after a restore"));
+        var after = await store.LeaseUnsentDispatchesAsync(TimeSpan.Zero, 10);
+
+        // Assert
+        Assert.Empty(before);
+        Assert.Equal((open, "lost"), Assert.Single(after.Select(d => (d.RunId, d.StepKey))));
+    }
 }

@@ -8,7 +8,8 @@ run **side by side**:
 | Configure | `FlowDashboard:BasicAuth` | `FlowDashboard:Authorization` + your host's `AddAuthentication` |
 | Users | one shared account | your identity provider's users |
 | Roles | none — full access | `flow-viewer` (read) / `flow-operator` (read + change) |
-| SSO, MFA, audit, logout | no | from the identity provider |
+| SSO, MFA, sign-in log, logout | no | from the identity provider |
+| Who changed what | EventId `4111` in your log, with the shared account as the user | EventId `4111` in your log, with the name of the user |
 | Good for | scripts, probes, local dev, internal tools behind a VPN | anything people sign in to |
 
 With both on, a request that carries valid Basic credentials gets full access exactly as before, and a
@@ -28,6 +29,10 @@ host environment:
 | `Development` | full operator access (read + change), secrets shown | Warning, EventId `4105` |
 | anything else (`Production`, `Staging`, …) | **read-only**: state-changing calls answer `403`, secrets masked as for a viewer | Error, EventId `4103` |
 | anything else, with `AllowAnonymousOperators: true` | full operator access, secrets shown | Error, EventId `4104` |
+
+> [!WARNING]
+> Without a login, everybody who can reach the URL can **read the payloads of all runs**: trigger bodies, inputs and outputs. Only fields whose **name** looks like a secret (`token`, `password`, …) are masked. Names, addresses
+> and amounts are not. Configure a login before you deploy.
 
 Read-only means exactly what a signed-in `flow-viewer` gets: trigger, rerun, retry, cancel, signal,
 enable / disable and schedule changes are refused with `403`, and flow manifests, run trigger bodies and
@@ -192,6 +197,15 @@ restrictions over HTTP (startup logs EventId `4109`, Warning):
 Unchanged: set both `BasicAuth.Username` and `BasicAuth.Password`. At startup the dashboard now logs a
 warning (EventId `4100`) when Basic Auth is the only protection outside the `Development` environment, and
 `4101` when the password is a well-known default, shorter than 12 characters, or equal to the user name.
+
+Use it over HTTPS only. There is no limit on wrong passwords, and they are not logged.
+
+## Who changed what
+
+Each change through the dashboard or its API is logged with EventId `4111`, level information, in the category `FlowOrchestrator.Dashboard.Audit`: the user, the method, the path (which names the flow, run, step, signal or
+schedule) and the status code. The body is not logged. Nothing is stored in the database, so keep this category for as long as your rules ask for. The dashboard of Hangfire is not covered.
+
+There is no access per flow or per team: a viewer sees all flows, and an operator can change all of them. Only signals can be [restricted](wait-for-signal.md#restricted-signals) to certain people.
 
 ## Local demo
 

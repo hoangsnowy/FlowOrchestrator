@@ -1,6 +1,7 @@
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Configuration;
 using FlowOrchestrator.Core.Execution;
+using FlowOrchestrator.Core.Expressions;
 using FlowOrchestrator.Core.Execution.Internal;
 using FlowOrchestrator.Core.Observability;
 using FlowOrchestrator.Core.Storage;
@@ -54,6 +55,11 @@ internal sealed class ManifestPinningHostedService : IHostedLifecycleService
             {
                 HostingLog.HandlersMissing(_logger, flow.DisplayName(), flow.Id, string.Join(", ", missing));
             }
+        }
+
+        foreach (var flow in _flows.Flows)
+        {
+            ReportUnreadableClauses(flow, flow.Manifest.Steps);
         }
 
         if (!options.Enabled)
@@ -124,6 +130,26 @@ internal sealed class ManifestPinningHostedService : IHostedLifecycleService
 
     /// <inheritdoc/>
     public Task StoppedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    // A warning and no error: such a flow has always started, and its other steps run.
+    private void ReportUnreadableClauses(IFlowDefinition flow, StepCollection steps)
+    {
+        foreach (var (key, step) in steps)
+        {
+            foreach (var condition in step.RunAfter.Values)
+            {
+                if (!string.IsNullOrWhiteSpace(condition?.When) && BooleanExpressionEvaluator.FindError(condition.When) is { } problem)
+                {
+                    HostingLog.WhenClauseUnreadable(_logger, key, flow.DisplayName(), flow.Id, problem);
+                }
+            }
+
+            if (step is LoopStepMetadata loop)
+            {
+                ReportUnreadableClauses(flow, loop.Steps);
+            }
+        }
+    }
 
     private static IEnumerable<string> StepTypes(StepCollection steps)
         => steps.Values.SelectMany(step => step is IScopedStep scoped ? StepTypes(scoped.Steps).Prepend(step.Type) : [step.Type]);

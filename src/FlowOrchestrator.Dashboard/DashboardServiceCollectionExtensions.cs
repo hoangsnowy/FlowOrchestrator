@@ -269,6 +269,10 @@ public static partial class DashboardServiceCollectionExtensions
             basePath,
             Security.DashboardAccess.ForAnonymous(options, isDevelopment)));
 
+        // Inside the access filter: it knows the user, and what it refuses has changed nothing.
+        group.AddEndpointFilter(new Security.OperatorAuditFilter(
+            endpoints.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger("FlowOrchestrator.Dashboard.Audit")));
+
         // Who the SPA is talking to, and whether it may show state-changing actions.
         group.MapGet("/api/me", (HttpContext http) =>
         {
@@ -1268,26 +1272,25 @@ public static partial class DashboardServiceCollectionExtensions
                 return;
             }
 
-            string body;
-            using (var reader = new StreamReader(http.Request.Body, Encoding.UTF8))
+            // Stored with the waiter and handed to the step, so it has the same cap as the payload of a trigger.
+            var maxBodyBytes = ResolveMaxBodyBytes(http);
+            var (bodyStatus, payload) = await TryReadJsonBodyAsync(http.Request, maxBodyBytes);
+            if (bodyStatus == ReadBodyStatus.TooLarge)
             {
-                body = await reader.ReadToEndAsync();
-            }
-            if (string.IsNullOrWhiteSpace(body))
-            {
-                body = "{}";
+                http.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+                await WriteJsonAsync(http.Response, new { error = $"Request body exceeds the configured cap of {maxBodyBytes} bytes." });
+                return;
             }
 
-            try
-            {
-                using var _ = JsonDocument.Parse(body);
-            }
-            catch (JsonException)
+            if (bodyStatus == ReadBodyStatus.InvalidJson)
             {
                 http.Response.StatusCode = StatusCodes.Status400BadRequest;
                 await WriteJsonAsync(http.Response, new { error = "Request body must be valid JSON." });
                 return;
             }
+
+            // Nothing, or null, is an empty payload.
+            var body = payload is JsonElement { ValueKind: not JsonValueKind.Null } json ? json.GetRawText() : "{}";
 
             // The dispatcher performs the durable write and the resume nudge with CancellationToken.None, so a
             // caller that disconnects here cannot strand the step; the request token is not honoured past it.
@@ -2095,6 +2098,7 @@ public static partial class DashboardServiceCollectionExtensions
         if (services.GetService<FlowRegistry>() is not { } registry)
             return;
 
+        var logger = services.GetService<ILoggerFactory>()?.CreateLogger("FlowOrchestrator.Dashboard.Webhooks");
         var hostVerifiers = services.GetService<WebhookCustomVerifierRegistry>();
         var runsGates = webhookSecurity.EnforcementMode != WebhookEnforcementMode.Off;
         foreach (var flow in registry.Flows)
@@ -2106,6 +2110,8 @@ public static partial class DashboardServiceCollectionExtensions
                     ?? (runsGates ? Webhooks.Network.WebhookIpRules.Read(inputs).Problem : null);
                 if (problem is not null)
                     throw new InvalidOperationException($"Flow '{flow.GetType().Name}' ({flow.Id}), webhook trigger '{key}', {problem}.");
+                if (runsGates && logger is not null && WebhookTriggerInputs.IsOpenToEverybody(inputs))
+                    WebhookLog.WebhookIsOpen(logger, flow.Id, key);
             }
         }
     }

@@ -12,10 +12,10 @@ We provide security fixes for the **latest minor release** of each supported lin
 | Version    | Runtimes              | Status       | Security fixes |
 | ---------- | --------------------- | ------------ | -------------- |
 | `2.x`      | .NET 10, .NET 11      | Current      | ✅ Yes         |
-| `1.34.x`   | .NET 8, .NET 9, .NET 10 | Maintenance, until six months after the 2.0.0 release | ✅ Security and critical fixes |
+| `1.34.x`   | .NET 8, .NET 9, .NET 10 | Maintenance, until 2027-05-28 (six months after 2.0.0) | ✅ Security and critical fixes |
 | `< 1.34`   | —                     | End of life  | ❌ No          |
 
-If you depend on a version no longer supported, the recommended action is to upgrade to the latest minor of a supported line — patch and minor releases are non-breaking by SemVer.
+If you depend on a version no longer supported, the recommended action is to upgrade to the latest minor of a supported line. Patch and minor releases do not break code that compiles against them. A minor can change behaviour; the changelog marks that with *Read this before you upgrade*. See the [support policy](docs/articles/support-policy.md).
 
 ---
 
@@ -59,7 +59,7 @@ You do **not** need a finished PoC to report — early heads-up on a suspected i
 
 We follow a **coordinated disclosure** model. Once a fix is ready we will:
 
-1. Cut a patch release on every supported minor.
+1. Release it in the latest minor of every supported line.
 2. Publish a GitHub Security Advisory with credit to you (unless you prefer to remain anonymous).
 3. Request a CVE via GitHub's CNA.
 4. Note the fix in [`CHANGELOG.md`](CHANGELOG.md) under a `### Security` heading, referencing the CVE.
@@ -93,7 +93,7 @@ If we do not respond within the window above, please escalate by replying to you
 These are **deployment** concerns, not library bugs, but they materially affect your production posture:
 
 - Put the dashboard behind your existing auth proxy (OIDC, mTLS, internal-only ingress). The built-in Basic Auth is a defence-in-depth control, not a primary perimeter.
-- Protect every webhook trigger, in one of two ways: a strong `webhookHmacKey` **together with** the `webhookSignatureScheme` of the sender, or a `webhookSecret` that the caller sends in the `X-Webhook-Key` header. An HMAC key without a scheme stops the host from starting. Supply the key from configuration or a secret store — do not commit it to source. See [Webhook hardening](docs/articles/webhook-hardening.md).
+- Protect every webhook trigger, in one of two ways: a strong `webhookHmacKey` **together with** the `webhookSignatureScheme` of the sender, or a `webhookSecret` that the caller sends in the `X-Webhook-Key` header. An HMAC key without a scheme stops the host from starting. Supply the key from configuration or a secret store — do not commit it to source. The host stores the manifest, with these keys in it, as plain text in `FlowDefinitions`, and operators see it on the flow page: protect the database and its backups like the secret store. See [Webhook hardening](docs/articles/webhook-hardening.md).
 - Keep `WebhookSecurityOptions.EnforcementMode` at `Enforce`, which is the default. In `Audit` a delivery with a wrong signature is recorded and still starts a run, unless a `webhookSecret` is asked for as well.
 - Rotate a signing key without downtime by moving the outgoing key to `webhookHmacKeyPrevious` before replacing `webhookHmacKey`; both are accepted during the overlap. A shared key in `X-Webhook-Key` has no overlap.
 - Do not set `webhookHmacKey` and `webhookSecret` on the same trigger. `webhookSecret` is also the v1.24 name of the signing key and still works as such, but `webhookHmacKey` wins. On a trigger with a scheme, EventId 4011 (Warning) says so once per flow, when the first delivery arrives and not at startup.

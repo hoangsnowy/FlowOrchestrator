@@ -110,7 +110,7 @@ Filter parameters:
 - Search (free text)
 
 Click a run to open the **run timeline**:
-- Step-by-step execution timeline with status badges (`Succeeded`, `Failed`, `Running`, `Pending`, **`Blocked`** — the step did not run, because a dependency did not meet its `runAfter` condition or its `When` clause was false)
+- Step-by-step execution timeline with status badges (`Succeeded`, `Failed`, `Running`, `Pending`, **`Blocked`** — the step did not run, because a dependency did not meet its `runAfter` condition or its `When` clause was false. This is the status `Skipped`, and not the same as the *blocked* steps of [pinned runs](manifest-pinning.md))
 - Input/output JSON for each step
 - Retry button on failed steps
 - Send signal button on a `WaitForSignal` step that waits
@@ -370,4 +370,4 @@ FlowOrchestrator resets the step (only a `Failed` step: anything else answers `4
 POST /flows/api/runs/{runId}/cancel
 ```
 
-Sets a cancellation flag on the run's control record. Before dispatching or executing the next step the engine re-reads that record and, when `cancelRequested` is set, stops the run and marks it `Cancelled`. Cancellation is honoured at step boundaries — a step already in flight runs to completion. A run with no step that is running or waiting is closed at once.
+Sets a cancellation flag on the run's control record. Before dispatching or executing the next step the engine re-reads that record and, when `cancelRequested` is set, stops the run and marks it `Cancelled`. Cancellation is honoured at step boundaries — a step already in flight runs to completion. A run with no step that is running or waiting is closed at once. One that only waits, for a signal or the next poll, is closed at the next sweep, 30 seconds later at the most by default.

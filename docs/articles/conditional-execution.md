@@ -132,7 +132,14 @@ Step runs only when `fetch_order` Succeeded **AND** the resolved amount is great
 ```
 
 `complete` accepts both `Succeeded` and `Skipped` from each branch, so it runs whichever branch was taken.
-When a payload has no `amount`, or it is not a number, **both** branches are skipped and `complete` still runs. See
+When a payload has no `amount`, or it is not a number (`"1500"` is a text), **both** branches are skipped, `complete` still runs, and the run
+ends `Succeeded` without an approval.
+
+> [!WARNING]
+> A clause that cannot be evaluated skips its step and does not fail the run. The host warns at startup about a clause that can never be evaluated (EventId 5037). Whether the types fit is only known with a payload, so test each
+> clause with real ones, set an alert on EventId 2005, and add a step for the case that no branch was taken.
+
+See
 [`AmountThresholdFlow`](https://github.com/hoangsnowy/FlowOrchestrator/blob/main/samples/FlowOrchestrator.SampleApp/Flows/AmountThresholdFlow.cs)
 for the runnable sample.
 

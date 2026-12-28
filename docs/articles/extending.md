@@ -30,12 +30,12 @@ What the engine relies on, whatever the database:
 - **A signal and the record that its step is to be sent are one write** (`IFlowSignalStore.DeliverSignalAsync` with a `dispatchToken`, since 2.2), if the signals are in the same
   database. Otherwise a process that ends in between leaves a step asleep whose signal has come.
 - **Step leases (`TryAcquireStepLeaseAsync`) and claims (`TryClaimStepAsync`) are exclusive.** At most one
-  worker executes a step at a time; a lease that is not renewed expires, so another worker can take a step
-  whose worker died. This is what makes "execute once" hold.
+  worker holds a step at a time; a lease that is not renewed expires, so another worker can take a step
+  whose worker died. What this means for a handler is [below](#what-a-handler-can-rely-on).
 - **A run is completed, and a step is skipped, only while the reason holds** (`TryCompleteRunAsync`,
   `TryRecordSkippedStepAsync`, since 2.1). Both must serialise with `TryRetryStepAsync` of the same run, so that an
   operator's retry comes either before or after them.
-- **The start of an attempt is fenced** (`TryRecordLeasedStepStartAsync`, since 2.2), as its outcome is: a worker whose lease was taken over writes nothing.
+- **The start of an attempt is fenced** (`TryRecordLeasedStepStartAsync`, since 2.2), as its outcome is: a worker whose lease was taken over can record neither.
 - **A retry is one transaction** (`TryRetryStepAsync`, since 2.1): the step, the skips that followed from its failure, and the
   record that it is to be sent.
 - **Status writes are durable before the call returns.** The continuation reads the frontier right after a
@@ -49,6 +49,15 @@ What the engine relies on, whatever the database:
 The library's own providers pass one shared contract suite (`tests/shared` in the repository). Run the same
 scenarios against your store: concurrent dispatch of one step, two workers racing for one claim, a retry racing the
 completion of its run (`RunTransitionStoreContract`), a parked step claimed twice (`ManifestPinStoreContract`), a lease that expires mid-step, a 500-iteration `ForEach`, and a restart with queued work.
+
+### What a handler can rely on
+
+**A step has one recorded outcome, but its handler can run more than once.** Two runs of it can also overlap for a while. This happens after a crash, when a host loses the
+database and cannot renew its lease (the handler is not told, and goes on), and when the output cannot be saved. So give every system that a handler calls
+a key that is the same each time: the run id and the step key (`RunId` + `step.Key`). A late attempt cannot change the recorded status, but it can still overwrite
+the stored output.
+
+This holds with every store and every runtime.
 
 ## Custom runtime
 
@@ -250,5 +259,7 @@ messages on restart, and a durable broker with scheduled delivery.
 ## Compatibility
 
 The interfaces on this page are public API. Within 2.x they only gain members, and a new member ships with a
-default implementation, so a store or runtime written against 2.0 keeps compiling and working. See
+default implementation, so a store or runtime written against 2.0 keeps compiling. **For a store that is not always enough:** some defaults
+lose work in rare cases, for example a retry or a signal, because the interface alone cannot do better. After each upgrade, compare your store with
+[the table of these members](storage.md#members-with-default-implementations--override-them). See also the
 [Support and Release Policy](support-policy.md).

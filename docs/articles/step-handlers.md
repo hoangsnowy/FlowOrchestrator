@@ -141,7 +141,12 @@ An exception in a handler fails the step, with the exception as the reason. **Th
 
 Handle short failures, such as a timeout of an API, inside the handler, for example with the resilience handlers of `HttpClient`. To wait for a longer time, return `Pending`.
 
-A handler can run more than once for the same step: when a host stops in the middle of it, or when the database fails before the result is saved, another run of the handler follows. Write handlers so that this does no harm, for example with a key that the called system uses to recognise a repeated request.
+There is also no time limit for a step: a handler that hangs keeps its step `Running`, and the timeout of a run does not interrupt it. Set timeouts in the handler.
+
+> [!IMPORTANT]
+> **A step has one recorded outcome, but its handler can run more than once, and two runs of it can overlap for a while:** after a crash, when a host loses the database and cannot
+> renew its hold on the step (the first handler is not told, and goes on), or when the output cannot be saved. Give the system that you call a key that is the same each time, such as `RunId` + `step.Key`, so that it
+> recognises a repeated request.
 
 ## Reading Upstream Outputs
 

@@ -150,7 +150,7 @@ Low-level transport headers:
 - `Upgrade`
 - `Content-Length`
 
-These exclusions prevent credentials from being persisted in the database and visible in the dashboard.
+Only these headers are left out. **Any other header with a credential, such as `X-Api-Key` or `Ocp-Apim-Subscription-Key`, is stored with the run** as it is. Remove it at your gateway if no step needs it.
 
 ## Resolution Timing
 

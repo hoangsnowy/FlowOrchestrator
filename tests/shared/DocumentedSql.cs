@@ -18,6 +18,7 @@ internal static class DocumentedSql
         }
 
         var text = File.ReadAllText(Path.Combine(directory.FullName, "docs", "articles", page)).Replace("\r\n", "\n", StringComparison.Ordinal);
-        return Regex.Matches(text, "^```sql\n(.*?)^```", RegexOptions.Multiline | RegexOptions.Singleline).Select(m => m.Groups[1].Value).Single(sql => sql.StartsWith(firstLine, StringComparison.Ordinal));
+        return Regex.Matches(text, "^(?<indent> *)```sql\n(?<sql>.*?)^ *```", RegexOptions.Multiline | RegexOptions.Singleline)
+            .Select(m => Regex.Replace(m.Groups["sql"].Value, "^" + m.Groups["indent"].Value, "", RegexOptions.Multiline)).Single(sql => sql.StartsWith(firstLine, StringComparison.Ordinal));
     }
 }

@@ -17,7 +17,7 @@ internal static partial class DashboardAuthLog
     [LoggerMessage(EventId = 4102, Level = LogLevel.Information, Message = "Flow dashboard sign-in: scheme '{AuthenticationScheme}', challenge '{ChallengeScheme}', Basic Auth {BasicAuth}.")]
     public static partial void IdentityAccessEnabled(ILogger logger, string authenticationScheme, string challengeScheme, string basicAuth);
 
-    [LoggerMessage(EventId = 4103, Level = LogLevel.Error, Message = "Flow dashboard has no authentication configured in the '{Environment}' environment. It is read-only for anonymous callers: state-changing calls are refused and manifest secrets are masked. Configure FlowDashboard:BasicAuth or FlowDashboard:Authorization (OpenID Connect / Keycloak).")]
+    [LoggerMessage(EventId = 4103, Level = LogLevel.Error, Message = "Flow dashboard has no authentication configured in the '{Environment}' environment. Everybody who can reach it can read the payloads of all runs; only fields with a name that looks like a secret are masked. State-changing calls are refused. Configure FlowDashboard:BasicAuth or FlowDashboard:Authorization (OpenID Connect / Keycloak).")]
     public static partial void UnprotectedReadOnly(ILogger logger, string environment);
 
     [LoggerMessage(EventId = 4104, Level = LogLevel.Error, Message = "Flow dashboard has no authentication configured in the '{Environment}' environment and FlowDashboard:AllowAnonymousOperators is true: anyone who can reach it can trigger, re-run, cancel and signal flows, change schedules, and read webhook secrets. Configure FlowDashboard:BasicAuth or FlowDashboard:Authorization (OpenID Connect / Keycloak).")]
@@ -40,4 +40,7 @@ internal static partial class DashboardAuthLog
 
     [LoggerMessage(EventId = 4110, Level = LogLevel.Warning, Message = "Signal '{SignalName}' for run {RunId} was answered 503: the run is pinned, and its signal restrictions cannot be checked on this host ({Reason}). Deploy what is missing, or unpin the run.")]
     public static partial void SignalRestrictionUnavailable(ILogger logger, string signalName, Guid runId, string reason);
+
+    [LoggerMessage(EventId = 4111, Level = LogLevel.Information, Message = "Dashboard: '{User}' ({SignIn}) {Method} {Path} -> {Outcome}")]
+    public static partial void OperatorAction(ILogger logger, string user, string signIn, string method, string path, string outcome);
 }

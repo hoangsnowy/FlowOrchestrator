@@ -261,7 +261,7 @@ dotnet run
 Navigate to `http://localhost:5000/flows` (your project may use another port, see `launchSettings.json`). You will see `HelloWorldFlow` listed in the Flows tab. Click **Trigger** to fire a manual run, or wait for the cron trigger to fire.
 
 > [!NOTE]
-> This works without a login in the `Development` environment. In any other environment the dashboard and its API are read-only until you configure a login: a trigger answers `403`.
+> This works without a login in the `Development` environment. In any other environment a trigger answers `403` until you configure a login, but everybody who can reach the URL can read the payloads of all runs.
 > See [Securing the dashboard](dashboard-security.md).
 
 ## Trigger via REST API
