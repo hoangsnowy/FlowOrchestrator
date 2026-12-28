@@ -1148,7 +1148,8 @@ public static partial class DashboardServiceCollectionExtensions
 
         // The signals a run waits for. The name of one can be an expression, or left out, and the inputs of the step show it as it is written: only the waiter has the real one.
         // One point read for each parked WaitForSignal step; ?stepKey= looks at one step only.
-        // A viewer gets the names that the manifest has as a text. The value of an expression comes from the payload or an output, where it is masked for them.
+        // A viewer gets the names that the manifest of the run has as a text, and an approver the name of each signal that they may send. The value of an expression comes from the payload or an output,
+        // where it is masked for the others.
         group.MapGet("/api/runs/{runId:guid}/signals", async (HttpContext http, IFlowRunStore runStore, Guid runId) =>
         {
             var run = await runStore.GetRunDetailAsync(runId);
@@ -1161,6 +1162,7 @@ public static partial class DashboardServiceCollectionExtensions
 
             string? stepKey = http.Request.Query.TryGetValue("stepKey", out var wanted) ? wanted.ToString() : null;
             var waiting = new List<object>();
+            RunManifest? manifest = null;
             if (http.RequestServices.GetService<IFlowSignalStore>() is { } signalStore)
             {
                 var parked = (run.Steps ?? []).Where(step =>
@@ -1169,8 +1171,18 @@ public static partial class DashboardServiceCollectionExtensions
                     && (stepKey is null || string.Equals(step.StepKey, stepKey, StringComparison.Ordinal)));
                 foreach (var step in parked)
                 {
-                    if (await signalStore.GetWaiterAsync(runId, step.StepKey, http.RequestAborted) is { DeliveredAt: null } waiter)
-                        waiting.Add(new { stepKey = step.StepKey, signalName = CanOperate(http) || HasPlainSignalName(http.RequestServices.GetService<FlowRegistry>(), run.FlowId, step.StepKey) ? waiter.SignalName : Security.ManifestSecretRedactor.Mask, waitingSince = waiter.CreatedAt, expiresAt = waiter.ExpiresAt });
+                    if (await signalStore.GetWaiterAsync(runId, step.StepKey, http.RequestAborted) is not { DeliveredAt: null } waiter)
+                        continue;
+
+                    var isShown = CanOperate(http);
+                    if (!isShown)
+                    {
+                        var registry = http.RequestServices.GetService<FlowRegistry>() ?? FlowRegistry.Empty;
+                        manifest ??= await ResolveRunManifestAsync(http, registry, runId, run.FlowId);
+                        isShown = await MayReadSignalNameAsync(http, registry, run.FlowId, manifest, waiter, options.Authorization.UnregisteredFlowSignals);
+                    }
+
+                    waiting.Add(new { stepKey = step.StepKey, signalName = isShown ? waiter.SignalName : Security.ManifestSecretRedactor.Mask, waitingSince = waiter.CreatedAt, expiresAt = waiter.ExpiresAt });
                 }
             }
 
@@ -1549,7 +1561,7 @@ public static partial class DashboardServiceCollectionExtensions
             var flowName = flow?.Name ?? "Unknown";
             var existing = await scheduleStateStore.GetAsync(jobId);
 
-            await scheduleStateStore.SaveAsync(new FlowScheduleState
+            var paused = new FlowScheduleState
             {
                 JobId = jobId,
                 FlowId = flowId,
@@ -1557,8 +1569,8 @@ public static partial class DashboardServiceCollectionExtensions
                 TriggerKey = triggerKey,
                 IsPaused = true,
                 CronOverride = OverrideOf(await CurrentCronAsync(http, jobId) ?? existing?.CronOverride, flow?.ManifestJson, triggerKey)
-            });
-            triggerDispatcher.Remove(jobId);
+            };
+            await SaveThenApplyAsync(scheduleStateStore, paused, existing, () => triggerDispatcher.Remove(jobId));
             await WriteJsonAsync(http.Response,new { success = true, message = $"Job '{jobId}' paused." });
         });
 
@@ -1598,7 +1610,7 @@ public static partial class DashboardServiceCollectionExtensions
                 return;
             }
 
-            await SaveThenRegisterAsync(
+            await SaveThenApplyAsync(
                 scheduleStateStore,
                 new FlowScheduleState
                 {
@@ -1691,7 +1703,7 @@ public static partial class DashboardServiceCollectionExtensions
             {
                 try
                 {
-                    await SaveThenRegisterAsync(scheduleStateStore, changed, existing, () => triggerDispatcher.RegisterOrUpdate(jobId, flowId, triggerKey, newCron));
+                    await SaveThenApplyAsync(scheduleStateStore, changed, existing, () => triggerDispatcher.RegisterOrUpdate(jobId, flowId, triggerKey, newCron));
                 }
                 catch (Exception ex) when (ex is ArgumentException or FormatException)
                 {
@@ -2430,22 +2442,32 @@ public static partial class DashboardServiceCollectionExtensions
     /// <param name="store">The store.</param>
     /// <param name="changed">The new state.</param>
     /// <param name="previous">The state before, if there was one.</param>
-    /// <param name="register">Registers the schedule with the runtime.</param>
+    /// <param name="apply">Tells the runtime.</param>
     /// <remarks>
     /// In this order, because the hosts of a Service Bus schedule follow the stored state: a tick of the new cron that comes before the state is stored is dropped as one of a replaced schedule. And when
-    /// the store fails, the caller gets an error and the schedule runs on as before. A runtime that rejects the expression leaves the job untouched, and the state is put back:
-    /// a stored override that is not valid would be applied again at every start.
+    /// the store fails, the caller gets an error and the schedule runs on as before. The state is put back when the runtime fails, whatever the reason: it rejects the expression, or, as Hangfire can, does not
+    /// reach its own storage. Otherwise the change that the caller was told had failed would come with the next start, and until then the page would show what is not the case.
     /// </remarks>
-    private static async Task SaveThenRegisterAsync(IFlowScheduleStateStore store, FlowScheduleState changed, FlowScheduleState? previous, Action register)
+    private static async Task SaveThenApplyAsync(IFlowScheduleStateStore store, FlowScheduleState changed, FlowScheduleState? previous, Action apply)
     {
+        // A copy: a store may hand out the object that it keeps.
+        var before = new FlowScheduleState
+        {
+            JobId = changed.JobId,
+            FlowId = changed.FlowId,
+            FlowName = changed.FlowName,
+            TriggerKey = changed.TriggerKey,
+            IsPaused = previous?.IsPaused ?? false,
+            CronOverride = previous?.CronOverride,
+        };
         await store.SaveAsync(changed);
         try
         {
-            register();
+            apply();
         }
-        catch (Exception ex) when (ex is ArgumentException or FormatException)
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            await store.SaveAsync(previous ?? new FlowScheduleState { JobId = changed.JobId, FlowId = changed.FlowId, FlowName = changed.FlowName, TriggerKey = changed.TriggerKey });
+            await store.SaveAsync(before);
             throw;
         }
     }
@@ -2474,14 +2496,27 @@ public static partial class DashboardServiceCollectionExtensions
             ? (await inspector.GetJobsAsync()).FirstOrDefault(job => string.Equals(job.Id, jobId, StringComparison.Ordinal))?.Cron
             : null;
 
-    /// <summary>Whether the manifest of a flow names the signal of a step as a text, or not at all, and not with an expression, whose value can be secret.</summary>
-    /// <returns><see langword="false"/> also when this host does not know the flow or the step.</returns>
-    private static bool HasPlainSignalName(FlowRegistry? flows, Guid flowId, string stepKey)
-        => flows is not null
-            && flows.TryGetFlow(flowId, out var flow)
-            && flow.Manifest.Steps.FindStep(stepKey) is { } step
-            && step.Inputs.Where(static input => string.Equals(input.Key, "signalName", StringComparison.OrdinalIgnoreCase))
-                .All(static input => input.Value is null || (input.Value is JsonElement json ? json.GetString() : input.Value as string) is { } name && !name.TrimStart().StartsWith('@'));
+    /// <summary>Whether somebody who is no operator may read the name of the signal that a step waits for.</summary>
+    /// <param name="http">The request.</param>
+    /// <param name="registry">The flows of this host.</param>
+    /// <param name="flowId">The flow of the run.</param>
+    /// <param name="manifest">What the run is executed from; it can be older than what this host has.</param>
+    /// <param name="waiter">The step that waits.</param>
+    /// <param name="unregistered">The rule for flows that this host does not have.</param>
+    /// <returns><see langword="true"/> when the manifest has that name as a text, or the caller may send the signal, which needs its name.</returns>
+    private static async ValueTask<bool> MayReadSignalNameAsync(
+        HttpContext http, FlowRegistry registry, Guid flowId, RunManifest manifest, FlowSignalWaiter waiter, UnregisteredFlowSignalMode unregistered)
+    {
+        if (manifest.Flow?.Manifest.Steps.FindStep(waiter.StepKey) is { } step
+            && Security.SignalAuthorization.TryGetStaticSignalName(step, out var written)
+            && string.Equals(written, waiter.SignalName, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var access = http.Items[Security.DashboardAccess.ItemKey] as Security.DashboardAccess ?? Security.DashboardAccess.Unprotected;
+        return (await Security.SignalAuthorization.DecideForRunAsync(http, access, registry.TryGetFlow(flowId, out var flow) ? flow : null, manifest, waiter.SignalName, unregistered)).Allowed;
+    }
 
     private static string? ExtractCronExpression(string manifestJson, string triggerKey)
     {

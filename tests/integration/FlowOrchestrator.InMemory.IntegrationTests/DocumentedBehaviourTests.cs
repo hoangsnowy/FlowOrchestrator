@@ -325,6 +325,7 @@ public sealed class DocumentedBehaviourTests
     [InlineData("@triggerBdy()?.amount > 10", true)]
     [InlineData("@triggerBody()?.amount > 10 &&& true", true)]
     [InlineData("@steps('typo').status == 'Succeeded'", true)]
+    [InlineData("@steps('A').status == 'Succeeded'", true)]
     [InlineData("@steps('a').result == 1", true)]
     [InlineData("@triggerBody()['amount'] == 20", true)]
     [InlineData("@triggerHeaders().X == '1'", true)]

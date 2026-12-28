@@ -38,7 +38,13 @@ var serviceBus = builder
     .RunAsEmulator();
 
 var stepTopic = serviceBus.AddServiceBusTopic("flow-steps");
-serviceBus.AddServiceBusQueue("flow-cron-triggers");
+// Duplicate detection, as the runtime sets it when it creates the queue itself; five minutes is the most that the emulator allows.
+serviceBus.AddServiceBusQueue("flow-cron-triggers")
+          .WithProperties(queue =>
+          {
+              queue.RequiresDuplicateDetection = true;
+              queue.DuplicateDetectionHistoryTimeWindow = TimeSpan.FromMinutes(5);
+          });
 
 foreach (var flowId in SampleFlowIds.All)
 {

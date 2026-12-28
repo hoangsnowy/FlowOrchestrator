@@ -165,12 +165,19 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
 
             var records = (await flowStore.GetAllAsync().ConfigureAwait(false)).ToDictionary(static record => record.Id);
             var states = (await stateStore.GetAllAsync().ConfigureAwait(false)).ToDictionary(static state => state.JobId, StringComparer.Ordinal);
-            await _hub.ReconcileAsync(triggers.ConvertAll(trigger =>
+            var schedules = new List<ServiceBusRecurringTriggerHub.SharedSchedule>(triggers.Count);
+            foreach (var trigger in triggers)
             {
                 var jobId = RecurringTriggerJobId.Create(trigger.Id, trigger.Key);
                 var schedule = Judge(records.GetValueOrDefault(trigger.Id), states.GetValueOrDefault(jobId), trigger.Key, trigger.Cron!);
-                return new ServiceBusRecurringTriggerHub.SharedSchedule(jobId, trigger.Id, trigger.Key, schedule.Cron!, schedule.Authority == ScheduleAuthority.Active);
-            })).ConfigureAwait(false);
+                // A cron that does not parse was reported when it was registered. It must not keep the others from being checked.
+                if (schedule.Cron is { } cron)
+                {
+                    schedules.Add(new(jobId, trigger.Id, trigger.Key, cron, schedule.Authority == ScheduleAuthority.Active));
+                }
+            }
+
+            await _hub.ReconcileAsync(schedules).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -265,8 +272,8 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
                 // message. If ScheduleNextAsync throws (transient SB error), abandon-redeliver lets
                 // us retry on the same message — this is what protects the cron loop from going dark
                 // forever after a single broker blip. If we crash AFTER scheduling but BEFORE
-                // CompleteMessageAsync, the message is redelivered and duplicate detection swallows
-                // the next-fire enqueue, so we don't get two fires for the same tick.
+                // CompleteMessageAsync, the message is redelivered and the next fire is not enqueued twice:
+                // this process knows that it was sent, and duplicate detection discards the copy of another one.
                 //
                 // v1.22.0 cron-drift fix: compute the next fire from envelope.ScheduledFor (the
                 // tick we just consumed), not from the consumer's wall-clock. Otherwise a backlogged
@@ -282,9 +289,7 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
                 }
                 if (nextFire < DateTimeOffset.MaxValue)
                 {
-                    await _hub.ScheduleNextAsync(
-                            envelope.JobId, envelope.FlowId, envelope.TriggerKey, envelope.Cron, nextFire, _hub.EpochOf(envelope.JobId, envelope.ChainEpoch), CancellationToken.None)
-                        .ConfigureAwait(false);
+                    await _hub.ScheduleSuccessorAsync(envelope, nextFire).ConfigureAwait(false);
                 }
 
                 perpetuated = true;
@@ -429,7 +434,7 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
 
     /// <summary>What the shared state says about a schedule.</summary>
     /// <param name="Authority">Whether it runs, and who can tell.</param>
-    /// <param name="Cron">The cron that it runs on; <see langword="null"/> when only this process's registration knows it.</param>
+    /// <param name="Cron">The cron that it runs on; <see langword="null"/> when only this process's registration knows it, or there is none that parses.</param>
     /// <param name="IsOverridden">Whether somebody has set that cron, in place of the one in the manifest.</param>
     /// <param name="ChangedAt">When somebody last paused, resumed or changed the schedule, if ever.</param>
     /// <param name="IsUnreadable">Whether the store did not answer.</param>
@@ -508,7 +513,7 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
     {
         // An unparseable override is ignored, as the startup sync ignores it.
         var isOverridden = !string.IsNullOrWhiteSpace(state?.CronOverride) && IsParseable(state.CronOverride);
-        var cron = isOverridden ? state!.CronOverride! : CronOfManifest(record?.ManifestJson, triggerKey) is { } stored && IsParseable(stored) ? stored : ownCron;
+        var cron = isOverridden ? state!.CronOverride! : CronOfManifest(record?.ManifestJson, triggerKey) is { } stored && IsParseable(stored) ? stored : IsParseable(ownCron) ? ownCron : null;
         return new Schedule(record is { IsEnabled: false } || state?.IsPaused == true ? ScheduleAuthority.Muted : ScheduleAuthority.Active, cron, isOverridden, state?.UpdatedAtUtc);
     }
 

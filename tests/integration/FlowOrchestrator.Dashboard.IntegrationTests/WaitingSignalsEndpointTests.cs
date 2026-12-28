@@ -95,21 +95,23 @@ public sealed class WaitingSignalsEndpointTests
         await server.FlowOrchestrator.Received(2).TriggerAsync(Arg.Is<ITriggerContext>(c => c.PrincipalId == "ops" && c.RunId == Guid.Empty), Arg.Any<CancellationToken>());
     }
 
-    public static TheoryData<object?, bool> Names() => new()
+    public static TheoryData<object?, string, bool> Names() => new()
     {
-        { "@triggerBody()?.approvalToken", false },
-        { " @steps('a').output", false },
-        { "tok-7", true },
-        { null, true },
+        { "@triggerBody()?.approvalToken", "tok-7", false },
+        { " @steps('a').output", "tok-7", false },
+        { "tok-7", "tok-7", true },
+        { null, "default", true },
+        // An expression when the step began to wait, and a text since the last deploy.
+        { "approve", "tok-7", false },
     };
 
     [Theory]
     [MemberData(nameof(Names))]
-    public async Task Viewer_gets_a_name_that_the_manifest_has_and_not_the_value_of_an_expression(object? name, bool isShown)
+    public async Task Viewer_gets_a_name_that_the_manifest_has_and_not_the_value_of_an_expression(object? name, string waitsFor, bool isShown)
     {
         // Arrange - a step that has looked for its signal once has the name as a plain text in its recorded inputs, whatever the manifest says.
         var signals = Substitute.For<IFlowSignalStore>();
-        signals.GetWaiterAsync(RunId, "approve", Arg.Any<CancellationToken>()).Returns(new FlowSignalWaiter { RunId = RunId, StepKey = "approve", SignalName = "tok-7" });
+        signals.GetWaiterAsync(RunId, "approve", Arg.Any<CancellationToken>()).Returns(new FlowSignalWaiter { RunId = RunId, StepKey = "approve", SignalName = waitsFor });
         var flowId = Guid.NewGuid();
         var flow = Substitute.For<IFlowDefinition>();
         flow.Id.Returns(flowId);
@@ -126,7 +128,7 @@ public sealed class WaitingSignalsEndpointTests
         var pages = await Task.WhenAll(new[] { "", "/steps", "/events" }.Select(path => server.Client.GetStringAsync($"/flows/api/runs/{RunId}{path}")));
 
         // Assert
-        Assert.Equal(isShown ? "tok-7" : "***redacted***", Assert.Single(waiting.EnumerateArray()).GetProperty("signalName").GetString());
+        Assert.Equal(isShown ? waitsFor : "***redacted***", Assert.Single(waiting.EnumerateArray()).GetProperty("signalName").GetString());
         Assert.All(pages, page => Assert.DoesNotContain("tok-7", page, StringComparison.Ordinal));
         Assert.Contains("timeoutSeconds", pages[0], StringComparison.Ordinal);
     }

@@ -75,6 +75,9 @@ internal sealed partial class ServiceBusRecurringTriggerHub
     private readonly ConcurrentDictionary<string, DateTimeOffset> _latestEpoch = new(StringComparer.Ordinal);
     private readonly Lazy<ServiceBusSender> _sender;
 
+    // The last tick that this process has put on the queue for each job (ScheduleSuccessorAsync). Bounded by the number of jobs.
+    private readonly ConcurrentDictionary<string, SentTick> _lastSent = new(StringComparer.Ordinal);
+
     // Checks in a row that found a schedule without a tick (ReconcileAsync). Bounded by the cron triggers of the registered flows.
     private readonly ConcurrentDictionary<string, int> _checksWithoutTick = new(StringComparer.Ordinal);
 
@@ -513,12 +516,36 @@ internal sealed partial class ServiceBusRecurringTriggerHub
         }
 
         var seq = await EnqueueCronMessageAsync(jobId, flowId, triggerKey, cron, fireAt, ct, chainEpoch).ConfigureAwait(false);
-        if (seq is { } s && _jobs.TryGetValue(jobId, out var js)
-            && string.Equals(js.EffectiveCron, cron, StringComparison.Ordinal))
+        if (seq is not { } s)
+        {
+            return;
+        }
+
+        _lastSent[jobId] = new SentTick(cron, fireAt, chainEpoch);
+        if (_jobs.TryGetValue(jobId, out var js) && string.Equals(js.EffectiveCron, cron, StringComparison.Ordinal))
         {
             js.NextExecution = fireAt;
             js.LastSequenceNumber = s;
         }
+    }
+
+    /// <summary>Schedules the tick after one that was received, unless this process has done so already.</summary>
+    /// <param name="tick">The tick that was received.</param>
+    /// <param name="fireAt">When the next one fires.</param>
+    /// <returns>A task that completes once the next tick is on the queue; it fails when it could not be sent.</returns>
+    /// <remarks>
+    /// A tick whose run could not be started is delivered again, and schedules its successor each time. The broker discards the second one only when the queue has duplicate detection. One that somebody has
+    /// created without it kept every copy, and each copy did the same: a store that was away for a few minutes left hundreds of ticks for each instant, for good.
+    /// Here every copy that this process receives comes down to one, so there is never more than one for each host.
+    /// It does not matter whether that tick was cancelled since: whoever cancels one starts another chain or keeps one (<see cref="RegisterOrUpdate"/>, <see cref="TryAdoptSurvivingTickAsync"/>), and that always sends.
+    /// O(1): one lookup.
+    /// </remarks>
+    internal Task ScheduleSuccessorAsync(CronEnvelope tick, DateTimeOffset fireAt)
+    {
+        var epoch = EpochOf(tick.JobId, tick.ChainEpoch);
+        return _lastSent.TryGetValue(tick.JobId, out var sent) && sent.FireAt == fireAt && sent.ChainEpoch >= epoch && IsSameCron(sent.Cron, tick.Cron)
+            ? Task.CompletedTask
+            : ScheduleNextAsync(tick.JobId, tick.FlowId, tick.TriggerKey, tick.Cron, fireAt, epoch, CancellationToken.None);
     }
 
     /// <summary>
@@ -654,6 +681,8 @@ internal sealed partial class ServiceBusRecurringTriggerHub
             }
         }
     }
+
+    private readonly record struct SentTick(string Cron, DateTimeOffset FireAt, DateTimeOffset ChainEpoch);
 
     /// <summary>A schedule as the shared state has it.</summary>
     /// <param name="JobId">The job.</param>
@@ -1116,10 +1145,10 @@ internal sealed partial class ServiceBusRecurringTriggerHub
     {
         previous = _latestEpoch.TryGetValue(jobId, out var known) ? known : null;
         var epoch = firstFire;
-        // An older version gave a cron that never fires an epoch at the end of time.
-        if (_latestEpoch.TryGetValue(jobId, out var latest) && latest >= epoch && latest < DateTimeOffset.MaxValue)
+        if (_latestEpoch.TryGetValue(jobId, out var latest) && latest >= epoch)
         {
-            epoch = latest.AddTicks(1);
+            // An older version gave a cron that never fires an epoch at the end of time. Nothing is above that one; but the new chain needs another message id than one that began at the same instant.
+            epoch = (latest < DateTimeOffset.MaxValue ? latest : epoch).AddTicks(1);
         }
 
         _latestEpoch[jobId] = epoch;

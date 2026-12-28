@@ -147,7 +147,9 @@ the extra deliveries, but one step then costs one delivery per registered flow. 
 correlation filter per subscription; `AutoCreateTopology = true` creates the equivalent SQL filter.
 
 Create the topic and the cron queue with duplicate detection as well, as the runtime does. When several hosts schedule
-the same cron tick, or a host stops between two sends, the broker then keeps one message.
+the same cron tick, or a host stops between two sends, the broker then keeps one message. It can only be switched on when
+a queue is created. Without it there can be one tick for each host at the same instant. They still start one run, unless
+you have set `IdempotencyHeaderName` to an empty text.
 
 ---
 

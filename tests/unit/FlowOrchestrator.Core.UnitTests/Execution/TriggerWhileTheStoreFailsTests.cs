@@ -143,6 +143,33 @@ public sealed class TriggerWhileTheStoreFailsTests
         Assert.False(again.Duplicate);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARunThatIsGivenUp_IsLoggedAsFailed_UnlessAWorkerHasEndedIt(bool isEndedByAWorker)
+    {
+        // Arrange - the first step was sent and the answer to that is lost. A fast worker can have run it, and logged the end of the run, by the time the trigger gives up.
+        var log = new CapturingLogger<FlowOrchestratorEngine>();
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false) { EngineLogger = log };
+        await sim.StartReplicaAsync(0, Flow(FlowId, "1", new StepCollection { ["a"] = Work() }), recover: false);
+        var runId = Guid.NewGuid();
+        sim.ShouldFail = (call, after) =>
+        {
+            if (call != nameof(IFlowRunStore.TryRecordDispatchAsync))
+                return false;
+            if (after && isEndedByAWorker)
+                sim.Store.CompleteRunAsync(runId, "Succeeded").GetAwaiter().GetResult();
+            return after;
+        };
+
+        // Act
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, runId, Key));
+
+        // Assert
+        Assert.Equal(isEndedByAWorker ? "Succeeded" : "Failed", sim.RunStatus(runId));
+        Assert.Equal(isEndedByAWorker ? [1000] : [1000, 1001], log.Ids.Where(id => id is 1000 or 1001));
+    }
+
     [Fact]
     public async Task AKeyThatCannotBeReleasedAtTheFirstTry_IsFreeAllTheSame()
     {

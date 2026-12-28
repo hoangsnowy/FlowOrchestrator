@@ -59,7 +59,7 @@ internal sealed class ManifestPinningHostedService : IHostedLifecycleService
 
         foreach (var flow in _flows.Flows)
         {
-            ReportUnreadableClauses(flow, flow.Manifest.Steps, StepKeys(flow.Manifest.Steps).ToHashSet(StringComparer.OrdinalIgnoreCase));
+            ReportUnreadableClauses(flow, flow.Manifest.Steps, StepKeys(flow.Manifest.Steps).ToHashSet(StringComparer.Ordinal));
         }
 
         if (!options.Enabled)

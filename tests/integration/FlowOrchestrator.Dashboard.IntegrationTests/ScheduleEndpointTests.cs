@@ -331,6 +331,30 @@ public sealed class ScheduleEndpointTests : IDisposable
     }
 
     [Theory]
+    [InlineData("pause", false)]
+    [InlineData("resume", true)]
+    [InlineData("cron", false)]
+    public async Task Change_of_a_schedule_that_the_runtime_cannot_make_is_taken_back(string action, bool isPaused)
+    {
+        // Arrange - Hangfire writes to a storage of its own, which can be away or locked while that of the flows is not.
+        var (_, jobId) = FlowWithCron(ManifestCron, new FlowScheduleState { IsPaused = isPaused, CronOverride = "0 6 * * *" });
+        var saved = new List<(bool, string?)>();
+        _server.ScheduleStateStore.When(s => s.SaveAsync(Arg.Any<FlowScheduleState>())).Do(call => saved.Add((call.Arg<FlowScheduleState>().IsPaused, call.Arg<FlowScheduleState>().CronOverride)));
+        _server.TriggerDispatcher.WhenForAnyArgs(d => d.RegisterOrUpdate(default!, default, default!, default!)).Do(_ => throw new TimeoutException("lock"));
+        _server.TriggerDispatcher.WhenForAnyArgs(d => d.Remove(default!)).Do(_ => throw new TimeoutException("lock"));
+
+        // Act
+        var error = await Record.ExceptionAsync(async () => (action == "cron"
+            ? await _client.PutAsync($"/flows/api/schedules/{jobId}/cron", JsonBody(new { cronExpression = "0 0 * * *" }))
+            : await _client.PostAsync($"/flows/api/schedules/{jobId}/{action}", null)).EnsureSuccessStatusCode());
+
+        // Assert - the caller hears of the failure, and the next start does not make the change after all.
+        Assert.NotNull(error);
+        Assert.Equal(2, saved.Count);
+        Assert.Equal((isPaused, "0 6 * * *"), saved[1]);
+    }
+
+    [Theory]
     [InlineData("pause")]
     [InlineData("resume")]
     [InlineData("cron")]
