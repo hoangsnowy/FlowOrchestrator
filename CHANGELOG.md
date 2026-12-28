@@ -135,6 +135,7 @@ With `PersistOverrides = false`, the list of schedules shows the cron that a job
 - **The payload of a signal** had no size limit. `WebhookSecurityOptions.MaxBodyBytes` (1 MiB) applies to it now, as to the payload of a trigger; a larger one gets `413`.
 - **A storage backend of your own without `IFlowSignalStore`** did not start in Development. Only `WaitForSignal` steps fail there now.
 - **PostgreSQL: a host whose account may not create tables** did not start, although the schema was complete. The [production checklist](docs/articles/production-checklist.md#owning-ddl-changes) has the rights that it needs.
+- **SQL Server: the page of a run** could answer `503` while its steps were written, because the query was chosen as a deadlock victim. It gives way to the writes and reads again.
 - **The Mermaid diagram** had no arrow for a `RunAfter` without statuses, and a box too many for a condition on the trigger.
 - **The webhooks of the sample application** can be called with the commands in its README.
 
