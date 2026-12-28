@@ -143,4 +143,45 @@ public sealed class WebhookKeyPrecedenceTests
             Records.Add((logLevel, eventId, formatter(state, exception)));
         }
     }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("  ")]
+    public async Task HmacKeyWithoutAValue_LeavesTheSecretAsTheKey(string? hmacKey)
+    {
+        // Arrange
+        var body = Encoding.UTF8.GetBytes("hello");
+        var inputs = new Dictionary<string, object?> { ["webhookSignatureScheme"] = "GitHub", ["webhookHmacKey"] = hmacKey, ["webhookSecret"] = "v124-key" };
+        var pipeline = NewPipeline(new RecordingLogger<WebhookSecurityPipeline>());
+
+        // Act
+        var result = await pipeline.EvaluateAsync(NewHttpContext(), Guid.NewGuid(), "wh", inputs, body, SignedWith("v124-key", body));
+
+        // Assert
+        Assert.Equal(WebhookSecurityPipeline.Decision.Accept, result.Decision);
+    }
+
+    [Theory]
+    [InlineData("webhookHmacKey")]
+    [InlineData("webhookHmacKeyPrevious")]
+    public async Task BlankKey_NeverVerifiesASignature(string name)
+    {
+        // Arrange - a blank text as the key is known to everybody.
+        var body = Encoding.UTF8.GetBytes("hello");
+        var inputs = new Dictionary<string, object?> { ["webhookSignatureScheme"] = "GitHub", ["webhookHmacKey"] = "v125-key" };
+        inputs[name] = " ";
+        var pipeline = NewPipeline(new RecordingLogger<WebhookSecurityPipeline>());
+
+        // Act
+        var result = await pipeline.EvaluateAsync(NewHttpContext(), Guid.NewGuid(), "wh", inputs, body, SignedWith(" ", body));
+
+        // Assert
+        Assert.Equal(WebhookSecurityPipeline.Decision.Reject, result.Decision);
+    }
+
+    private static Dictionary<string, string> SignedWith(string key, byte[] body) => new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["X-Hub-Signature-256"] = "sha256=" + SignatureTestHelper.ToHex(SignatureTestHelper.Hmac(HmacAlgorithm.Sha256, key, body)),
+    };
 }

@@ -192,11 +192,12 @@ public static partial class DashboardServiceCollectionExtensions
         return described;
     }
 
-    /// <summary>A pushed event without the hash of a manifest version; see <see cref="BlockedDetail"/>.</summary>
+    /// <summary>A pushed event without the hash of a manifest version, see <see cref="BlockedDetail"/>, and without the text of an exception.</summary>
     private static FlowLifecycleEvent EventForViewer(FlowLifecycleEvent evt) => evt switch
     {
         RunBlockedEvent { Reason: not RunBlockedReason.MissingHandler } blocked => blocked with { Detail = null },
         RunUnpinnedEvent unpinned => unpinned with { ManifestHash = string.Empty },
+        StepCompletedEvent completed => completed with { FailedReason = Security.ManifestSecretRedactor.RedactError(completed.FailedReason) },
         _ => evt
     };
 

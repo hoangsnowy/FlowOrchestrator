@@ -210,9 +210,13 @@ side. The demo realm is for local use only.
   `*password*`, `*pwd*`, `*token*`, `*apikey*`, `*privatekey*`, `*subscriptionkey*`, `*functionskey*`,
   `*accesskey*`, `*authorization*`, `*cookie*`, `*signature*`, HMAC / signing keys, SAS …). Names are
   compared case-insensitively with `-`, `_`, `.` and spaces ignored, so `X-Api-Key`, `api_key` and `apiKey`
-  are the same name. Matching is deliberately broad: a harmless name such as `tokenCount` is masked too.
+  are the same name. JSON that is stored as a string is masked as well. Matching is deliberately broad: a harmless name such as `tokenCount` is masked too.
   Operators see everything as stored, so treat the operator role as privileged. Masking is by name — keep
   real secrets out of manifests where you can.
+- **Errors.** When a step throws, viewers see the type of the exception only. Its message and stack trace are for operators: they
+  repeat values that are masked elsewhere, and name hosts and paths. A reason that a handler returns itself
+  (`StepResult.FailedReason`) is shown to viewers, unless it speaks of something that looks like a secret. The values that a `When`
+  clause read are hidden when they hold a secret or an error. Viewers cannot search step payloads (`deep=true`) either.
 - **Reverse proxies.** Over plain HTTP browsers send no `Sec-Fetch-Site`, so the dashboard compares
   `Origin` with `Host`. If your proxy rewrites `Host` (and ForwardedHeaders middleware does not restore it),
   list the public origin in `FlowDashboard:TrustedOrigins` (e.g. `["http://flows.corp"]`) or the

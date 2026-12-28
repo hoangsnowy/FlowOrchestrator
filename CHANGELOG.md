@@ -6,6 +6,38 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Security — a webhook could be open although it had a key
+
+**Read this before you upgrade: a host with one of these settings no longer starts.** The message names the flow, the trigger and what to change.
+
+- **`webhookHmacKey` without `webhookSignatureScheme`.** No signature was checked, so everybody who knew the URL could start runs. The hardening checklist in `SECURITY.md` asked for the key and did not mention the scheme. Name the scheme of the
+  sender, use `webhookSecret` if it sends a shared key, or set the scheme to `None` if its requests are not signed.
+- **`webhookSecret` or `webhookHmacKey` without a usable value,** most often because the setting that it is read from is missing, or because it is not a text (`GetSection("Key")` without `.Value`). An empty secret left the webhook open. Supply the
+  value, or leave the input out if everybody may call the webhook.
+- **An IP list that cannot be read:** an unknown preset (`githb`), an entry that is not an address in full (`203.0.113` means 203.0.0.113 to .NET), or an allow list without entries. Such entries were dropped, and an allow list with nothing left in
+  it admitted everybody.
+- **An input that is set twice in different spellings** (`webhookSecret` and `WebhookSecret`).
+
+On a host that has not seen the flow at startup, the deliveries are refused instead: `401` with `signature_scheme_missing`, `key_not_configured` or `secret_not_configured`, `403` with `ip_rules_invalid`. EventId 4015 says once what is wrong.
+
+**These protections now work where they did not, so requests that got through may be refused:**
+
+- IPv4 entries on a listener for both address families (`http://*:8080`, the default in containers), which reports callers as `::ffff:203.0.113.7`. A deny list blocked nobody there, and an allow list everybody. Entries in that notation
+  apply to IPv4 callers as well.
+- Callers behind a proxy that appends the port in `X-Forwarded-For`, as Azure Application Gateway does. The rules were applied to the address of the proxy.
+- A `webhookSecret` or IP list in a manifest that was read from JSON, and a `webhookSecret` in another case or given as a number. All of them were ignored.
+- A blank `webhookHmacKey` or `webhookHmacKeyPrevious` beside a scheme. A signature made with that blank text was accepted.
+
+### Security — viewers could read what the dashboard masks
+
+This concerns callers with the role `flow-viewer`, and everybody on a dashboard without authentication outside Development. Operators see what they saw before.
+
+- **Search.** `GET /flows/api/runs?deep=true` told whether a masked value contains a text, and so gave it away piece by piece. `deep` is ignored for viewers now, and the page does not offer it to them.
+- **Errors.** The message and stack trace of an exception were shown in run detail, the timeline and the event stream. Viewers see its type now. A reason that your handler returns in `StepResult.FailedReason` stays visible, unless it speaks of something
+  that looks like a secret.
+- **Why a step was skipped.** The evaluation of a `When` clause showed the values that it read, such as a whole output with a token in it, or the error of another step.
+- **JSON in a string,** such as the body that a step received from an API, was not masked.
+
 ### Changed — Service Bus runs 32 steps of a flow at once, not 8
 
 The default of `ServiceBusRuntimeOptions.MaxConcurrentCallsPerSubscription` goes from 8 to 32. A step on this runtime mostly waits for the broker and the store, so with 8 messages waited while the host had

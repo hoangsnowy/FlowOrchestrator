@@ -89,6 +89,36 @@ public sealed class SseEndpointTests : IDisposable
         Assert.Equal((isOperator, isOperator), (frames[0].Contains("abc123", StringComparison.Ordinal), frames[1].Contains("abc123", StringComparison.Ordinal)));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task The_text_of_an_exception_is_only_sent_to_operators(bool isOperator)
+    {
+        // Arrange - anonymous callers are operators in Development and viewers in Production
+        using var server = DashboardTestServer.InEnvironment(isOperator ? Microsoft.Extensions.Hosting.Environments.Development : Microsoft.Extensions.Hosting.Environments.Production);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/flows/api/events/stream");
+        using var response = await server.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+        await using var stream = await response.Content.ReadAsStreamAsync(cts.Token);
+        using var reader = new StreamReader(stream);
+        await ReadFrameAsync(reader, cts.Token);
+        await WaitForConnectionAsync(server, expected: 1, cts.Token);
+
+        // Act
+        await server.Broadcaster.PublishAsync(new StepCompletedEvent
+        {
+            RunId = Guid.NewGuid(),
+            StepKey = "pay",
+            Status = "Failed",
+            FailedReason = "System.FormatException: The input string 'abc123' was not in a correct format.\n   at Shop.PayHandler.ExecuteAsync()",
+        }, cts.Token);
+        var frame = await ReadFrameAsync(reader, cts.Token);
+
+        // Assert
+        Assert.Contains("System.FormatException", frame, StringComparison.Ordinal);
+        Assert.Equal((isOperator, isOperator), (frame.Contains("abc123", StringComparison.Ordinal), frame.Contains("PayHandler", StringComparison.Ordinal)));
+    }
+
     [Fact]
     public async Task Published_event_reaches_connected_client()
     {
