@@ -70,6 +70,22 @@ internal static partial class SampleCompiler
         return [.. failures.OrderBy(f => f.Sample.Page, StringComparer.Ordinal).ThenBy(f => f.Sample.Line).Select(f => f.Text)];
     }
 
+    /// <summary>Compiles samples together as the files of one application, where nothing is left to the reader.</summary>
+    /// <param name="files">The files.</param>
+    /// <returns>The errors.</returns>
+    public static IReadOnlyList<string> FindErrorsOfApplication(IEnumerable<string> files)
+    {
+        const string ImplicitUsings =
+            """
+            global using System; global using System.Collections.Generic; global using System.IO; global using System.Linq; global using System.Net.Http; global using System.Net.Http.Json; global using System.Threading;
+            global using System.Threading.Tasks; global using Microsoft.AspNetCore.Builder; global using Microsoft.AspNetCore.Hosting; global using Microsoft.AspNetCore.Http; global using Microsoft.AspNetCore.Routing;
+            global using Microsoft.Extensions.Configuration; global using Microsoft.Extensions.DependencyInjection; global using Microsoft.Extensions.Hosting; global using Microsoft.Extensions.Logging;
+            """;
+        var trees = files.Prepend(ImplicitUsings).Select(file => CSharpSyntaxTree.ParseText(file, new CSharpParseOptions(LanguageVersion.Latest)));
+        var options = new CSharpCompilationOptions(OutputKind.ConsoleApplication, nullableContextOptions: NullableContextOptions.Enable);
+        return [.. CSharpCompilation.Create("Application", trees, _references, options).GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).Select(Describe)];
+    }
+
     private static List<Diagnostic> ErrorsOf(Sample sample)
     {
         var usings = string.Join('\n', UsingLine().Matches(sample.Code).Select(u => u.Value.Trim()));

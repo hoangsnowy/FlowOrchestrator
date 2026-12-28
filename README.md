@@ -274,8 +274,6 @@ app.MapFlowDashboard("/flows");
 app.Run();
 ```
 
-Every step type of a flow needs a handler. The host logs a warning at startup for each type that has none, and such a step fails.
-
 Define a flow:
 
 ```csharp
@@ -302,11 +300,34 @@ public sealed class OrderFulfillmentFlow : IFlowDefinition
 }
 ```
 
+And a handler for each step type. The host logs a warning at startup for a type that has none, and such a step fails:
+
+```csharp
+using FlowOrchestrator.Core.Abstractions;
+using FlowOrchestrator.Core.Execution;
+
+public sealed class FetchOrdersStep : IStepHandler
+{
+    // What you return is stored as the output of the step. The dashboard shows it, and later steps can read it.
+    public ValueTask<object?> ExecuteAsync(IExecutionContext context, IFlowDefinition flow, IStepInstance step)
+        => new(new { orders = 3 });
+}
+
+public sealed class SubmitToWmsStep(ILogger<SubmitToWmsStep> logger) : IStepHandler
+{
+    public ValueTask<object?> ExecuteAsync(IExecutionContext context, IFlowDefinition flow, IStepInstance step)
+    {
+        logger.LogInformation("Submitting the orders of run {RunId}", context.RunId);
+        return new(new { submitted = true });
+    }
+}
+```
+
 Open `http://localhost:5000/flows` — trigger the flow, watch steps execute in the DAG view, retry any failure. (Your project may use another port: see `launchSettings.json`.)
 
 ## Quick Start — InMemory (zero infrastructure)
 
-For local development, prototypes, and single-node side projects — no Hangfire server, no database:
+For local development, prototypes, and single-node side projects — no Hangfire server, no database. The flow and the handlers are the ones from above:
 
 ```csharp
 // Program.cs — packages: FlowOrchestrator.Core + .InMemory + .Dashboard. No Hangfire anywhere.

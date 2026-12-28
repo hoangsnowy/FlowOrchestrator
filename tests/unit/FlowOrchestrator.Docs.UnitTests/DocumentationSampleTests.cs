@@ -18,6 +18,35 @@ public sealed class DocumentationSampleTests
     }
 
     [Theory]
+    [InlineData("README.md", "## Quick Start", 3)]
+    [InlineData("docs/articles/getting-started.md", "# ", 3)]
+    public void QuickStarts_AreCompleteApplications(string page, string from, int count)
+    {
+        // Arrange - somebody who copies the blocks of the page into a new web project has a program that compiles, and does not have to guess a class.
+        var text = Documentation.Pages[page];
+        var blocks = SampleCompiler.SamplesOf(page, text[text.IndexOf(from, StringComparison.Ordinal)..]).Select(s => s.Code).ToList();
+        var programs = blocks.Where(b => b.Contains("AddFlowOrchestrator(", StringComparison.Ordinal))
+            .Select(b => b.Contains("WebApplication.CreateBuilder", StringComparison.Ordinal) ? b : InsertBuilder(b)).ToList();
+        var classes = blocks.Where(b => b.Contains("public sealed class", StringComparison.Ordinal));
+
+        // Act
+        var errors = programs.SelectMany(program => SampleCompiler.FindErrorsOfApplication([program, .. classes])).Distinct();
+
+        // Assert
+        Assert.Equal(count, programs.Count);
+        Assert.Empty(errors);
+    }
+
+    // "The samples go between these two lines, with the using lines at the top of the file."
+    private static string InsertBuilder(string block)
+    {
+        var lines = block.Split('\n');
+        var usings = lines.Where(l => l.StartsWith("using ", StringComparison.Ordinal));
+        var rest = lines.Where(l => !l.StartsWith("using ", StringComparison.Ordinal));
+        return string.Join('\n', [.. usings, "var builder = WebApplication.CreateBuilder(args);", "var connectionString = \"\";", .. rest, "var app = builder.Build();", "app.Run();"]);
+    }
+
+    [Theory]
     [InlineData("options.UseInMemroy();", "UseInMemroy")]
     [InlineData("""new StepMetadata { Typ = "Log" }""", "Typ")]
     [InlineData("public sealed class Mine : IStepHandlr { }", "IStepHandlr")]
