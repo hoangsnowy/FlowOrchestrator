@@ -780,6 +780,26 @@ public sealed class ScheduleEndpointTests : IDisposable
     }
 
     [Theory]
+    [InlineData(true, "0 6 * * *")]
+    [InlineData(false, ManifestCron)]
+    public async Task ActiveSchedule_WhoseRowHasItsIdInUpperCase_ShowsTheCronThatTheStoreHasForIt(bool storeIgnoresCase, string expected)
+    {
+        // Arrange - up to 2.3 a change was stored under the id as it was sent. SQL Server finds that row under the right id, PostgreSQL does not.
+        var (flowId, jobId) = FlowWithCron(ManifestCron, null);
+        var row = new FlowScheduleState { JobId = $"flow-{flowId.ToString("D").ToUpperInvariant()}-cron", FlowId = flowId, FlowName = "Nightly", TriggerKey = "cron", CronOverride = "0 6 * * *" };
+        _server.ScheduleStateStore.GetAllAsync().Returns([row]);
+        _server.ScheduleStateStore.GetAsync(jobId).Returns(storeIgnoresCase ? row : null);
+        _server.TriggerInspector.GetJobsAsync().Returns([new RecurringTriggerInfo(jobId, "0 1 * * *", null, null, null, null, null)]);
+
+        // Act
+        var body = await _client.GetStringAsync("/flows/api/schedules");
+
+        // Assert
+        using var json = JsonDocument.Parse(body);
+        Assert.Equal(expected, Assert.Single(json.RootElement.EnumerateArray().ToList()).GetProperty("cron").GetString());
+    }
+
+    [Theory]
     [InlineData("""{"triggers":{"cron":{"type":"Cron","inputs":null}}}""")]
     [InlineData("""{"triggers":{"cron":{"type":"Cron","inputs":{"cronExpression":5}}}}""")]
     [InlineData("""{"triggers":null}""")]

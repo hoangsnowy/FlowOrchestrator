@@ -138,7 +138,7 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
     /// <remarks>
     /// Only where every replica can see that a job is paused. Without shared pause state, the replica a job was paused on ends
     /// its chain on purpose, and the others must not bring it back.
-    /// Two store reads per check, whatever the number of flows; none when no registered flow has a cron trigger.
+    /// Two store reads per check, whatever the number of flows, and one for each schedule whose row has its id in another spelling; none when no registered flow has a cron trigger.
     /// </remarks>
     internal async Task CheckChainsAsync()
     {
@@ -165,11 +165,19 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
 
             var records = (await flowStore.GetAllAsync().ConfigureAwait(false)).ToDictionary(static record => record.Id);
             var states = (await stateStore.GetAllAsync().ConfigureAwait(false)).ToDictionary(static state => state.JobId, StringComparer.Ordinal);
+            var spellings = states.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
             var schedules = new List<ServiceBusRecurringTriggerHub.SharedSchedule>(triggers.Count);
             foreach (var trigger in triggers)
             {
                 var jobId = RecurringTriggerJobId.Create(trigger.Id, trigger.Key);
-                var schedule = Judge(records.GetValueOrDefault(trigger.Id), states.GetValueOrDefault(jobId), trigger.Key, trigger.Cron!);
+                if (!states.TryGetValue(jobId, out var state) && spellings.Contains(jobId))
+                {
+                    // Up to 2.3 a row could be written under an id with an upper-case GUID. SQL Server finds it under this id, too, and PostgreSQL does not. The consumer asks the store,
+                    // so this has to do the same: otherwise each would take the other's ticks for those of a replaced schedule.
+                    state = await stateStore.GetAsync(jobId).ConfigureAwait(false);
+                }
+
+                var schedule = Judge(records.GetValueOrDefault(trigger.Id), state, trigger.Key, trigger.Cron!);
                 // A cron that does not parse was reported when it was registered. It must not keep the others from being checked.
                 if (schedule.Cron is { } cron)
                 {

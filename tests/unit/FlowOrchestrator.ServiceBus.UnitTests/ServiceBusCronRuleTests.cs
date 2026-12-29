@@ -194,6 +194,28 @@ public sealed class ServiceBusCronRuleTests
         Assert.Empty(_fires);
     }
 
+    [Theory]
+    [InlineData(true, "*/10 * * * *")]
+    [InlineData(false, EveryMinute)]
+    public async Task Check_takes_a_row_with_its_id_in_upper_case_as_the_consumer_does(bool storeIgnoresCase, string expected)
+    {
+        // Arrange - up to 2.3 the dashboard stored a change under the id as it was sent. SQL Server finds that row under the right id, PostgreSQL does not.
+        _state.IgnoresCase = storeIgnoresCase;
+        await _state.SaveAsync(new() { JobId = $"flow-{_flowId.ToString("D").ToUpperInvariant()}-tick", FlowId = _flowId, TriggerKey = "tick", CronOverride = "*/10 * * * *" }, At(12, 0));
+        var replica = await StartAsync();
+
+        // Act
+        for (var check = 0; check < 3; check++)
+        {
+            await replica.Consumer.CheckChainsAsync();
+        }
+
+        // Assert - otherwise the check puts a tick on the queue that the consumer drops, and the schedule is without one.
+        Assert.Equal(1, _queue.Count);
+        Assert.True(_queue.TryReceive(At(23, 59), out var tick, out _));
+        Assert.Equal(expected, tick.Body.ToObjectFromJson<CronEnvelope>()!.Cron);
+    }
+
     [Fact]
     public async Task Tick_that_this_host_does_not_hold_waits_until_the_state_can_be_read()
     {
@@ -426,6 +448,9 @@ public sealed class ServiceBusCronRuleTests
 
         public int FailingReads { get; set; }
 
+        /// <summary>As SQL Server with its usual collation.</summary>
+        public bool IgnoresCase { get; set; }
+
         public Task<FlowScheduleState?> GetAsync(string jobId)
         {
             if (FailingReads > 0)
@@ -434,7 +459,7 @@ public sealed class ServiceBusCronRuleTests
                 throw new TimeoutException("The schedule state could not be read.");
             }
 
-            return Task.FromResult(jobId == _saved?.JobId ? _saved : null);
+            return Task.FromResult(string.Equals(jobId, _saved?.JobId, IgnoresCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ? _saved : null);
         }
 
         public Task<IReadOnlyList<FlowScheduleState>> GetAllAsync() => Task.FromResult<IReadOnlyList<FlowScheduleState>>(_saved is null ? [] : [_saved]);

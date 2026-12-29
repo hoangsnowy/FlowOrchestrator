@@ -1469,6 +1469,16 @@ public static partial class DashboardServiceCollectionExtensions
             var states = await scheduleStateStore.GetAllAsync();
             var stateLookup = states.ToDictionary(s => s.JobId, StringComparer.Ordinal);
 
+            // Up to 2.3 a row could be written under an id with an upper-case GUID. Whether it is that of the job, the store knows: SQL Server finds it under the right id, too, PostgreSQL does not.
+            var spellings = stateLookup.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var jobId in recurringJobs.Select(j => j.Id).Where(id => !stateLookup.ContainsKey(id) && spellings.Contains(id)).ToList())
+            {
+                if (await scheduleStateStore.GetAsync(jobId) is { } found)
+                {
+                    stateLookup[jobId] = found;
+                }
+            }
+
             // Without PersistOverrides an override lasts until the host restarts, and its row is left over then.
             var persistsOverrides = PersistsOverrides(http);
 
