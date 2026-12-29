@@ -25,7 +25,7 @@ them and lets them through, except for `secret_not_configured`; for `webhook_sec
 **With `EnforcementMode = Off`, the default of 1.x, the host starts as before.** Signatures and IP lists are not checked in that mode, as documented, and that includes a trigger that names its scheme and key. Two things change:
 
 - **A `webhookSecret` without a value refuses every delivery** with `401`, whatever stands beside it (EventId 4015). The webhook was open.
-- **The host logs a warning with the first delivery to a trigger with a scheme, an HMAC key or an IP list** (EventId 4018): nothing checks them. Set `EnforcementMode` to `Enforce`, or first to `Audit`.
+- **The host logs a warning with the first delivery to a trigger with a scheme, an HMAC key or an IP list** (EventId 4019): nothing checks them. Set `EnforcementMode` to `Enforce`, or first to `Audit`.
 
 A trigger with an input that is set twice in different spellings answers `500` in that mode. It did so before, except on a host without `AddFlowDashboard(...)`.
 

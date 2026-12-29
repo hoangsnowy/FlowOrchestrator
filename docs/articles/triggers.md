@@ -149,7 +149,7 @@ services.AddFlowDashboard(opts => opts.UseWebhookSecurity(sec =>
 *configure* what is enforced. `WebhookSecurityOptions.EnforcementMode` defaults to `Off`, and under
 `Off` the pipeline accepts the request before any gate runs, and records no violation. A flow can declare `webhookHmacKey`, `webhookReplayToleranceSeconds` and
 `webhookNonceHeader` and have a bad signature, a replayed nonce and a denied IP all sail through, with
-nothing in the response to say so; the host logs a warning with the first delivery to such a trigger (EventId 4018). Check `/flows/api/webhooks/stats`: if violation counters are
+nothing in the response to say so; the host logs a warning with the first delivery to such a trigger (EventId 4019). Check `/flows/api/webhooks/stats`: if violation counters are
 climbing while requests still return `200`, you are in `Audit`; if they are flat, you are in `Off`.
 
 Note the asymmetry with the legacy `webhookSecret` / `X-Webhook-Key` check, which runs *outside* the

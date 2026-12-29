@@ -407,9 +407,9 @@ public sealed class WebhookUncheckedKeyTests
         (string Name, object? Value, int EventId)[] inputs =
         [
             ("webhookSecret", "", 4015),
-            ("webhookHmacKey", Key, 4018),
-            ("webhookSignatureScheme", "GitHub", 4018),
-            ("webhookIpAllowListPreset", "github", 4018),
+            ("webhookHmacKey", Key, 4019),
+            ("webhookSignatureScheme", "GitHub", 4019),
+            ("webhookIpAllowListPreset", "github", 4019),
             ("webhookSecret", Key, 0),
             ("webhookReplayToleranceSeconds", 60, 0),
         ];
@@ -508,7 +508,7 @@ public sealed class WebhookUncheckedKeyTests
         Assert.Equal((HttpStatusCode.Unauthorized, HttpStatusCode.OK), shared);
         Assert.Equal((HttpStatusCode.Unauthorized, HttpStatusCode.Unauthorized), blank);
         Assert.Equal((2, 3), (reported, logs.Entries.Count(entry => entry.Id == 4015)));   // once for each trigger, not for each delivery
-        Assert.Equal(2, logs.Entries.Count(entry => entry.Id == 4018));
+        Assert.Equal(2, logs.Entries.Count(entry => entry.Id == 4019));
     }
 
     [Theory]
