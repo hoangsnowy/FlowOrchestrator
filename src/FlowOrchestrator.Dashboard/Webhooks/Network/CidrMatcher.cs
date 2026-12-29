@@ -40,7 +40,7 @@ internal sealed class CidrMatcher
     /// <param name="unreadable">Gets the entries that are none of the forms listed on this type.</param>
     internal CidrMatcher(IEnumerable<string> entries, ICollection<string>? unreadable)
     {
-        var parsed = new List<Entry>();
+        var parsed = new List<Entry>(entries is ICollection<string> { Count: var count } ? count : 0);
         foreach (var raw in entries ?? Array.Empty<string>())
         {
             if (TryParse(raw, out var entry))

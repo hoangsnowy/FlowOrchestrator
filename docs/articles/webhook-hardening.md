@@ -156,12 +156,12 @@ and `Audit`), and a delivery to such a trigger is rejected with `401` /
 ### A key that nothing checks
 
 A trigger with a key was meant to be protected. When nothing would check that key, `MapFlowDashboard` throws for a
-registered flow, and a delivery on a host that has not seen the flow at startup is refused (EventId 4015):
+registered flow. On a host that has not seen the flow at startup, its deliveries are treated as the table says (EventId 4015):
 
 | The trigger sets | Delivery | Do this |
 | --- | --- | --- |
 | `webhookHmacKey` without `webhookSignatureScheme` | `401` / `signature_scheme_missing` in `Enforce`, recorded in `Audit`, not looked at in `Off` | Name the scheme of the sender. If its requests are not signed, use `webhookSecret` instead, or set the scheme to `None`. |
-| `webhookSecret` without a value, for example because the setting is missing | `401` / `secret_not_configured` in every mode | Supply the value, or leave the input out if everybody may call the webhook. |
+| `webhookSecret` without a value, for example because the setting is missing | `401` / `secret_not_configured` in every mode. In `Enforce` and `Audit`, not when `webhookHmacKey` and its scheme stand beside it | Supply the value, or leave the input out if everybody may call the webhook. |
 | `webhookSignatureScheme` and a `webhookHmacKey` without a value | `401` / `key_not_configured` in `Enforce`, recorded in `Audit`, not looked at in `Off` | Supply the value. |
 
 A blank text counts as no value, and so does anything that is not a text or a number, such as `configuration.GetSection("Key")`
