@@ -36,7 +36,8 @@ internal sealed partial class FlowOrchestratorEngine
         var isNewRunId = triggerContext.RunId == Guid.Empty;
         var isOwnRunId = isNewRunId || (s_idsLeftOpen.TryGetValue(triggerContext, out var left) && left.Value == triggerContext.RunId);
         var hasBegun = false;
-        var isLeftOpen = new StrongBox<bool>();
+        // The run of an earlier call with this context may be open until this call has found out about it.
+        var isLeftOpen = new StrongBox<bool>(!isNewRunId && isOwnRunId);
         triggerContext.RunId = isNewRunId ? Guid.NewGuid() : triggerContext.RunId;
         triggerContext.TriggerData = triggerContext.Trigger.Data;
         triggerContext.TriggerHeaders = triggerContext.Trigger.Headers;
@@ -93,8 +94,8 @@ internal sealed partial class FlowOrchestratorEngine
                 {
                     // Catch-and-rethrow: never swallowed. The key may have been taken, and only the answer was lost.
                     // While it may still be reserved for this id, the id stays: the next call with this context has the key already then, and need not wait until the reservation has expired.
-                    // An id that an earlier call has left with this context can have an open run, which the key belongs to.
-                    isLeftOpen.Value = (isOwnRunId && !isNewRunId) || !await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey, unlessStarted: true).ConfigureAwait(false);
+                    // Where an earlier call has left a run open, the key belongs to that.
+                    isLeftOpen.Value = isLeftOpen.Value || !await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey, unlessStarted: true).ConfigureAwait(false);
                     throw;
                 }
 
@@ -113,10 +114,12 @@ internal sealed partial class FlowOrchestratorEngine
             List<string>? skippedEntryKeys = null;
             var hasRun = false;
             var hasTouchedSteps = false;
+
+            // A run with an id of the caller and no key stays open when it cannot be started.
+            var closesOnFailure = isOwnRunId || registeredIdempotencyKey;
             try
             {
-                // A run with an id of the caller and no key stays open when it cannot be started, as in the handler below.
-                var closesOnFailure = isOwnRunId || registeredIdempotencyKey;
+                isLeftOpen.Value = false;
 
                 // As the outputs repository stores it: recovery and a re-run take the payload from the record of the run.
                 var triggerDataJson = triggerContext.Trigger.Data is null or JsonElement ? SafeSerialize(triggerContext.Trigger.Data) : JsonSerializer.Serialize(triggerContext.Trigger.Data, WebJsonOptions);
@@ -187,7 +190,7 @@ internal sealed partial class FlowOrchestratorEngine
                 // Only now: as long as the trigger can fail over the next step, a skipped one is no work.
                 hasBegun = triggerContext.EntryStepsStarted |= anyEntrySkipped;
             }
-            catch (Exception) when ((registeredIdempotencyKey || isOwnRunId) && !anyEntryScheduled)
+            catch (Exception) when (closesOnFailure && !anyEntryScheduled)
             {
                 // This trigger failed before any entry step was dispatched (StartRunAsync, run
                 // control, trigger payload, or the entry dispatch itself threw). Left alone, the run stays
@@ -200,13 +203,13 @@ internal sealed partial class FlowOrchestratorEngine
                 // Catch-and-rethrow: never swallowed.
                 if (hasRun)
                 {
-                    isLeftOpen.Value = !await CloseRunThatMayHaveStartedAsync(triggerContext, pinned?.ManifestHash, registeredIdempotencyKey ? idempotencyKey : null, hasTouchedSteps).ConfigureAwait(false);
+                    isLeftOpen.Value = !await CloseRunThatMayHaveStartedAsync(triggerContext, pinned?.ManifestHash, closesOnFailure ? idempotencyKey : null, hasTouchedSteps).ConfigureAwait(false);
                 }
-                else if (registeredIdempotencyKey && !isLeftOpen.Value)
+                else if (idempotencyKey is not null && !isLeftOpen.Value)
                 {
                     // Not while the run may still be open: the next host that starts would run it beside that of the repeated request. The key stays with it, until its reservation has expired and the run is cancelled.
                     // When that fails, the id stays with the key, as above.
-                    isLeftOpen.Value = !await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey!).ConfigureAwait(false);
+                    isLeftOpen.Value = !await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey).ConfigureAwait(false);
                 }
 
                 throw;

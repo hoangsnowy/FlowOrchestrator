@@ -113,6 +113,9 @@ internal sealed class InterleavingSim
     /// <summary>Flow store the replicas sync their manifest to.</summary>
     public InMemoryFlowStore FlowStore { get; } = new();
 
+    /// <summary>Whether the calls that an engine makes to <see cref="FlowStore"/> can fail as well; set it before a replica starts.</summary>
+    public bool FlowStoreIsRemote { get; set; }
+
     /// <summary>
     /// Whether reads and writes of step outputs and trigger data are yield points and can fail, too, and one failure in three is followed by more of the same worker. Finds more, and takes several times as long.
     /// </summary>
@@ -678,7 +681,7 @@ internal sealed class InterleavingSim
         var manifests = _manifests[replica] = new PinnedManifests(PinningOf.GetValueOrDefault(replica, Pinning), NullLogger<PinnedManifests>.Instance);
         var executor = new DefaultStepExecutor(handlers, Substitute.For<IServiceProvider>(), _outputs, _runStore) { Pause = static _ => Task.CompletedTask };
         return new FlowOrchestratorEngine(
-            _dispatcher, new FlowGraphPlanner(), executor, FlowStore, _runStore, _outputs, Substitute.For<IExecutionContextAccessor>(), registry,
+            _dispatcher, new FlowGraphPlanner(), executor, FlowStoreIsRemote ? YieldingProxy.Wrap<IFlowStore>(FlowStore, this) : FlowStore, _runStore, _outputs, Substitute.For<IExecutionContextAccessor>(), registry,
             [_runtimeStore], [_controlStore], new FlowRunControlOptions(), new FlowObservabilityOptions { EnableOpenTelemetry = EmitsMetrics },
             Telemetry, EngineLogger, NoopFlowEventNotifier.Instance,
             signalStore: SignalStore, leaseKeeper: _keeper, pinStore: _pinStore, manifests: manifests, registration: registration)
