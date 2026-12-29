@@ -590,7 +590,8 @@ public static partial class DashboardServiceCollectionExtensions
                 // back as X-Webhook-Key, so demanding it would reject every correctly signed delivery.
                 // A webhookSecret without a value refuses everybody: the trigger was meant to be protected.
                 var hostVerifiers = http.RequestServices.GetService<WebhookCustomVerifierRegistry>();
-                var secretIsMissing = WebhookTriggerInputs.HasSecretWithoutValue(triggerInputs, hostVerifiers);
+                var checksSignatures = dashboardOpts?.WebhookSecurity.EnforcementMode != WebhookEnforcementMode.Off;
+                var secretIsMissing = WebhookTriggerInputs.HasSecretWithoutValue(triggerInputs, checksSignatures, hostVerifiers);
                 if ((expectedSecret is not null || secretIsMissing) && !signatureVerified)
                 {
                     var providedKey = http.Request.Headers["X-Webhook-Key"].FirstOrDefault()
@@ -599,7 +600,7 @@ public static partial class DashboardServiceCollectionExtensions
                     {
                         var keyLogger = http.RequestServices.GetService<ILoggerFactory>()?.CreateLogger("FlowOrchestrator.Webhook");
                         if (secretIsMissing)
-                            pipeline?.ReportMisconfigured(flow.Id, triggerKey, WebhookTriggerInputs.DescribeUncheckedKey(triggerInputs, checksSignatures: true, hostVerifiers)!);
+                            pipeline?.ReportMisconfigured(flow.Id, triggerKey, WebhookTriggerInputs.DescribeUncheckedKey(triggerInputs, checksSignatures, hostVerifiers)!);
                         else if (keyLogger is not null)
                             WebhookLog.SecretInvalid(keyLogger, flow.Id, triggerKey);
                         if (pipeline is not null)
