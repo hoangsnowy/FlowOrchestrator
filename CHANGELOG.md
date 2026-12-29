@@ -31,7 +31,7 @@ value of the host applies. EventId 4015 says once what is wrong.
 - Callers behind a proxy that appends the port in `X-Forwarded-For`, as Azure Application Gateway does. The rules were applied to the address of the proxy.
 - A `webhookSecret` or IP list in a manifest that was read from JSON, and a `webhookSecret` in another case or given as a number. All of them were ignored.
 - A blank `webhookHmacKey` or `webhookHmacKeyPrevious` beside a scheme. A signature made with that blank text was accepted.
-- The body of a Twilio webhook that is no form. Twilio signs the URL then, with the hash of the body in it, and nobody compared the hash. A JSON body without `bodySHA256` in the URL is refused.
+- The body of a Twilio webhook that is no form. Twilio signs the URL then, with the hash of the body in it, and nobody compared the hash. A JSON body without `bodySHA256` in the URL is refused, and so is any other body than the one of the hash.
 
 ### Security — viewers could read what the dashboard masks
 
