@@ -159,6 +159,14 @@ internal sealed class StoreOutageScenario : IScenario
         var ghosts = flapping.OfType<Guid>().Count(id => !known.Contains(id));
         var lost = flapping.OfType<Guid>().Count(id => known.Contains(id) && !endedWell.Contains(id));
         var cronRuns = (await runStore.GetRunsPageAsync(cronFlow.Id, null, 0, 1_000, null).ConfigureAwait(false)).Runs;
+        for (var since = Stopwatch.StartNew(); cronRuns.Any(r => r.Status == "Running") && since.Elapsed < Quiet;)
+        {
+            // The schedule goes on, so a run of it can have begun a moment ago. Only one that stays open is stuck.
+            await Task.Delay(1_000, ct).ConfigureAwait(false);
+            var seen = cronRuns.Select(r => r.Id).ToHashSet();
+            cronRuns = (await runStore.GetRunsPageAsync(cronFlow.Id, null, 0, 1_000, null).ConfigureAwait(false)).Runs.Where(r => seen.Contains(r.Id)).ToList();
+        }
+
         var statuses = runs.GroupBy(r => r.Status).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
         var stuck = new List<string>();
         foreach (var run in runs.Concat(signalled).Where(r => r.Status == "Running").Take(8))

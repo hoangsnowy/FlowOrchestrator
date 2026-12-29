@@ -60,6 +60,9 @@ internal sealed class FlakyStepHandler(DurableLedger ledger) : IStepHandler
     /// <summary>Manifest type name.</summary>
     public const string TypeName = "Flaky";
 
+    /// <summary>Why the first execution fails.</summary>
+    public const string Reason = "harness: first attempt of a flaky step fails";
+
     /// <inheritdoc/>
     public async ValueTask<object?> ExecuteAsync(IExecutionContext context, IFlowDefinition flow, IStepInstance step)
     {
@@ -69,7 +72,7 @@ internal sealed class FlakyStepHandler(DurableLedger ledger) : IStepHandler
         if (flaky && attempt == 1)
         {
             await ledger.EndAsync(context.RunId, step.Key, "Failed").ConfigureAwait(false);
-            return new StepResult { Key = step.Key, Status = StepStatus.Failed, FailedReason = "harness: first attempt of a flaky step fails" };
+            return new StepResult { Key = step.Key, Status = StepStatus.Failed, FailedReason = Reason };
         }
 
         await ledger.EndAsync(context.RunId, step.Key, "Succeeded").ConfigureAwait(false);

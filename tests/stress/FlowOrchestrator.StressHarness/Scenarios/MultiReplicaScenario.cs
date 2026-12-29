@@ -176,7 +176,7 @@ internal sealed class MultiReplicaScenario : IScenario
         result.Line("Final run statuses: " + string.Join(", ", statusCounts.Select(kv => Inv($"{kv.Key}={kv.Value}"))));
         result.Line("Handler executions by replica: " + string.Join(", ", stepsByReplica.Select(kv => Inv($"r{kv.Key}={kv.Value}"))));
         result.Line(Inv($"Cron: {ticksChecked} whole-minute ticks checked; per minute: {string.Join(", ", perMinute.OrderBy(kv => kv.Key).Select(kv => Inv($"{kv.Key:HH:mm}={kv.Value}")))}"));
-        await set.ReportWorkersAsync(result).ConfigureAwait(false);
+        await set.ReportWorkersAsync(result, failureExpected: $"Step f failed: {FlakyStepHandler.Reason}").ConfigureAwait(false);
 
         result.Check("every run terminal and Succeeded", statusCounts.Keys.All(k => k == "Succeeded") && runIds.Count == runs,
             string.Join(", ", statusCounts.Select(kv => Inv($"{kv.Key}={kv.Value}"))) + Inv($"; triggered={runIds.Count}/{runs}"));

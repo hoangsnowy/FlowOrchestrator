@@ -300,7 +300,7 @@ internal sealed class LongWaitScenario : IScenario
             result.Line(Inv($"- stuck: `{sd}`"));
         }
 
-        await set.ReportWorkersAsync(result).ConfigureAwait(false);
+        await set.ReportWorkersAsync(result, failureExpected: Inv($"Step wait failed: Signal '{StressFlows.SignalName}' not received within {TimeoutS}s.")).ConfigureAwait(false);
 
         result.Check("A: every signalled run resumed and Succeeded", Count("A", "Succeeded") == k, Inv($"{Count("A", "Succeeded")}/{k}"));
         result.Check("C: signal before expiry → Succeeded", Count("C", "Succeeded") == k, Inv($"{Count("C", "Succeeded")}/{k}"));
