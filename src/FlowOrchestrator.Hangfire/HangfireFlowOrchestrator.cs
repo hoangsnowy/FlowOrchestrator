@@ -89,7 +89,6 @@ internal sealed class HangfireFlowOrchestrator : IHangfireFlowTrigger, IHangfire
         };
         return _engine.TriggerAsync(new TriggerContext
         {
-            RunId = Guid.NewGuid(),
             Flow = flow,
             Trigger = new Trigger(triggerKey, "Cron", null, headers),
             JobId = job.Id,

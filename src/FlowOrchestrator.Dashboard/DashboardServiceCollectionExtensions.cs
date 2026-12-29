@@ -420,7 +420,6 @@ public static partial class DashboardServiceCollectionExtensions
 
             var ctx = new TriggerContext
             {
-                RunId = Guid.NewGuid(),
                 Flow = flow,
                 Trigger = new Trigger("manual", "Manual", body, headers)
             };
@@ -609,7 +608,6 @@ public static partial class DashboardServiceCollectionExtensions
 
                 ctx = new TriggerContext
                 {
-                    RunId = Guid.NewGuid(),
                     Flow = flow,
                     Trigger = new Trigger(triggerKey, TriggerType.Webhook.ToString(), buffered.Parsed, headers)
                 };
@@ -1329,7 +1327,6 @@ public static partial class DashboardServiceCollectionExtensions
             var triggerKey = string.IsNullOrWhiteSpace(run.TriggerKey) ? "manual" : run.TriggerKey!;
             var ctx = new TriggerContext
             {
-                RunId = Guid.NewGuid(),
                 Flow = flow,
                 Trigger = new Trigger(triggerKey, triggerKey, data, rehydratedHeaders),
                 SourceRunId = runId  // lineage — links the new run back to the one being re-run

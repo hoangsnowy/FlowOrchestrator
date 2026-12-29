@@ -69,7 +69,6 @@ internal sealed class ServiceBusFlowOrchestrator : IServiceBusFlowRunner
         await _engine.TriggerAsync(
             new TriggerContext
             {
-                RunId = Guid.NewGuid(),
                 Flow = flow,
                 Trigger = new Trigger(triggerKey, "Cron", null, headers),
                 JobId = jobId,

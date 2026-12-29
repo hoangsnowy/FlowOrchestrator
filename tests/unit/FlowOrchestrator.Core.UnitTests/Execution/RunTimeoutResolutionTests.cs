@@ -155,4 +155,62 @@ public sealed class RunTimeoutResolutionTests
         Assert.NotNull(offset);
         Assert.True(offset < TimeSpan.FromMinutes(5), $"deadline offset was {offset}, expected the 30s default");
     }
+
+    [Theory]
+    [InlineData("""{"runTimeoutSeconds":"3600"}""")]
+    [InlineData("""{"runTimeoutSeconds":3600}""")]
+    public async Task TriggerAsync_withSecondsAsANumberOrAsText_honoursTheOverride(string body)
+    {
+        // Arrange - an IDictionary payload always took both.
+        var harness = Harness(TimeSpan.FromSeconds(30));
+        var triggeredAt = DateTimeOffset.UtcNow;
+
+        // Act
+        var fromJson = await harness.TriggerAsync(JsonSerializer.Deserialize<JsonElement>(body));
+        var fromMap = await harness.TriggerAsync(JsonSerializer.Deserialize<Dictionary<string, object?>>(body)!);
+
+        // Assert
+        Assert.True(await DeadlineOffsetAsync(harness, fromJson, triggeredAt) > TimeSpan.FromMinutes(30));
+        Assert.True(await DeadlineOffsetAsync(harness, fromMap, triggeredAt) > TimeSpan.FromMinutes(30));
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("true")]
+    [InlineData("1.5")]
+    [InlineData("-5")]
+    [InlineData("0")]
+    [InlineData("99999999999")]
+    [InlineData("\"soon\"")]
+    [InlineData("\"\"")]
+    [InlineData("\"\\ud800\"")]
+    [InlineData("[60]")]
+    [InlineData("{\"value\":60}")]
+    public async Task TriggerAsync_withAnythingElseInTheOverride_startsTheRunWithTheDefault(string value)
+    {
+        // Arrange - the payload is the caller's: the field may mean something else to them, or be left empty.
+        var harness = Harness(TimeSpan.FromSeconds(30));
+        var triggeredAt = DateTimeOffset.UtcNow;
+
+        // Act
+        var runId = await harness.TriggerAsync(JsonSerializer.Deserialize<JsonElement>($$"""{"runTimeoutSeconds":{{value}}}"""));
+
+        // Assert
+        var offset = await DeadlineOffsetAsync(harness, runId, triggeredAt);
+        Assert.NotNull(offset);
+        Assert.InRange(offset.Value, TimeSpan.FromSeconds(29), TimeSpan.FromMinutes(5));
+    }
+
+    [Fact]
+    public async Task TriggerAsync_withADefaultBeyondTheCalendar_setsNoDeadline()
+    {
+        // Arrange - TimeSpan.MaxValue is how some say "no limit". No such date exists.
+        var harness = Harness(TimeSpan.MaxValue);
+
+        // Act
+        var runId = await harness.TriggerAsync(null);
+
+        // Assert
+        Assert.Null(await DeadlineOffsetAsync(harness, runId, DateTimeOffset.UtcNow));
+    }
 }

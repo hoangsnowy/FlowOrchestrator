@@ -1,3 +1,4 @@
+using System.Text.Json;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Execution;
 using FlowOrchestrator.Core.Execution.Internal;
@@ -79,6 +80,9 @@ internal sealed class RunRecoverer
         _pinStore = pinStore;
     }
 
+    /// <summary>Waits between two tries; replaced in tests.</summary>
+    internal Func<TimeSpan, Task> Pause { get; init; } = Task.Delay;
+
     /// <summary>
     /// Settles finished loop barriers and re-dispatches orphaned ready steps for one run; if nothing is left to
     /// dispatch and no step is in-flight, closes the run with the canonical terminal
@@ -98,7 +102,7 @@ internal sealed class RunRecoverer
         // re-records them nor mistakes them for never-dispatched work.
         var dispatched = new HashSet<string>(ledger, StringComparer.Ordinal);
 
-        var ctx = await BuildContextAsync(run).ConfigureAwait(false);
+        var ctx = await BuildContextAsync(run, flow).ConfigureAwait(false);
         var recovered = 0;
         var failedDispatches = 0;
 
@@ -347,7 +351,7 @@ internal sealed class RunRecoverer
         {
             var statuses = await _runtimeStore.GetStepStatusesAsync(run.Id).ConfigureAwait(false);
             var ledger = await _runStore.GetDispatchedStepKeysAsync(run.Id).ConfigureAwait(false);
-            await RedeliverLostQueuedStepsAsync(await BuildContextAsync(run).ConfigureAwait(false), registered, run, statuses, ledger).ConfigureAwait(false);
+            await RedeliverLostQueuedStepsAsync(await BuildContextAsync(run, registered).ConfigureAwait(false), registered, run, statuses, ledger).ConfigureAwait(false);
         }
     }
 
@@ -791,18 +795,46 @@ internal sealed class RunRecoverer
         }
     }
 
-    private async Task<IExecutionContext> BuildContextAsync(FlowRunRecord run)
+    /// <summary>The context that the steps of a run are sent with.</summary>
+    /// <remarks>
+    /// Also completes a trigger that ended between the record of the run and its payload. The steps read the payload from the outputs, so it is saved there.
+    /// When the storage does not answer within two seconds, the recovery of the run fails: with an empty payload its steps would do the wrong thing, and a
+    /// <c>When</c> clause that reads it would skip a step for good.
+    /// </remarks>
+    private async Task<IExecutionContext> BuildContextAsync(FlowRunRecord run, IFlowDefinition flow)
     {
         var ctx = new Execution.ExecutionContext { RunId = run.Id };
-        try
+        for (var tries = 0; ; tries++)
         {
-            ctx.TriggerData = await _outputsRepository.GetTriggerDataAsync(run.Id).ConfigureAwait(false);
-            ctx.TriggerHeaders = await _outputsRepository.GetTriggerHeadersAsync(run.Id).ConfigureAwait(false);
+            try
+            {
+                ctx.TriggerData = await _outputsRepository.GetTriggerDataAsync(run.Id).ConfigureAwait(false);
+                ctx.TriggerHeaders = await _outputsRepository.GetTriggerHeadersAsync(run.Id).ConfigureAwait(false);
+                break;
+            }
+            catch (Exception ex) when (StorageOutage.IsTransient(ex) && tries < StorageRetry.Pauses.Length)
+            {
+                await Pause(StorageRetry.Pauses[tries]).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException && !StorageOutage.IsTransient(ex))
+            {
+                HostingLog.RecoveryTriggerDataUnavailable(_logger, ex, run.Id);
+                return ctx;
+            }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+
+        if (ctx.TriggerData is null && !string.IsNullOrWhiteSpace(run.TriggerDataJson))
         {
-            HostingLog.RecoveryTriggerDataUnavailable(_logger, ex, run.Id);
+            var data = JsonSerializer.Deserialize<JsonElement>(run.TriggerDataJson);
+            if (data.ValueKind != JsonValueKind.Null)
+            {
+                var trigger = new Trigger(run.TriggerKey ?? string.Empty, string.Empty, data);
+                await _outputsRepository.SaveTriggerDataAsync(new TriggerContext { RunId = run.Id, Flow = flow, Trigger = trigger, TriggerData = data }, flow, trigger).ConfigureAwait(false);
+                ctx.TriggerData = data;
+                HostingLog.RecoveryRestoredTriggerData(_logger, run.Id);
+            }
         }
+
         return ctx;
     }
 

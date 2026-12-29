@@ -1,4 +1,7 @@
 using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Execution.Internal;
@@ -22,7 +25,12 @@ internal sealed partial class FlowOrchestratorEngine
             ? _telemetry.ActivitySource.StartActivity("flow.trigger", ActivityKind.Internal)
             : null;
 
-        triggerContext.RunId = triggerContext.RunId == Guid.Empty ? Guid.NewGuid() : triggerContext.RunId;
+        // An id of the caller can come again with the same trigger, when whoever delivers it keeps the context. An id made here is known to nobody
+        // else, so a run that fails before its first step can be closed at once.
+        var isOwnRunId = triggerContext.RunId == Guid.Empty;
+        var hasBegun = false;
+        var isLeftOpen = new StrongBox<bool>();
+        triggerContext.RunId = isOwnRunId ? Guid.NewGuid() : triggerContext.RunId;
         triggerContext.TriggerData = triggerContext.Trigger.Data;
         triggerContext.TriggerHeaders = triggerContext.Trigger.Headers;
         _contextAccessor.CurrentContext = triggerContext;
@@ -48,6 +56,11 @@ internal sealed partial class FlowOrchestratorEngine
             {
                 EngineLog.TriggerRejectedDisabledFlow(_logger, triggerContext.Flow.Id, triggerContext.Trigger.Key);
                 activity?.SetTag("flow.disabled", true);
+                if (isOwnRunId)
+                {
+                    triggerContext.RunId = Guid.Empty;
+                }
+
                 return new FlowTriggerResult(null, Disabled: true);
             }
 
@@ -92,15 +105,19 @@ internal sealed partial class FlowOrchestratorEngine
             var hasRun = false;
             try
             {
-                var triggerDataJson = SafeSerialize(triggerContext.Trigger.Data);
+                // A run with an id of the caller and no key stays open when it cannot be started, as in the handler below.
+                var closesOnFailure = isOwnRunId || registeredIdempotencyKey;
+
+                // As the outputs repository stores it: recovery and a re-run take the payload from the record of the run.
+                var triggerDataJson = triggerContext.Trigger.Data is null or JsonElement ? SafeSerialize(triggerContext.Trigger.Data) : JsonSerializer.Serialize(triggerContext.Trigger.Data, WebJsonOptions);
 
                 if (pinned is null)
                 {
-                    await StartUnpinnedRunAsync(triggerContext, triggerDataJson).ConfigureAwait(false);
+                    await StartUnpinnedRunAsync(triggerContext, triggerDataJson, closesOnFailure, isLeftOpen).ConfigureAwait(false);
                 }
                 else
                 {
-                    await StartPinnedRunAsync(triggerContext, pinned, triggerDataJson).ConfigureAwait(false);
+                    await StartPinnedRunAsync(triggerContext, pinned, triggerDataJson, closesOnFailure, isLeftOpen).ConfigureAwait(false);
                 }
 
                 hasRun = true;
@@ -128,32 +145,40 @@ internal sealed partial class FlowOrchestratorEngine
                     {
                         anyEntrySkipped = true;
                         (skippedEntryKeys ??= []).Add(entry.Key);
-                        triggerContext.EntryStepsStarted = true;
                         continue;
                     }
 
                     if (await TryScheduleStepAsync(triggerContext, triggerContext.Flow, entry, null).ConfigureAwait(false))
                     {
                         anyEntryScheduled = true;
-                        triggerContext.EntryStepsStarted = true;
+                        hasBegun = triggerContext.EntryStepsStarted = true;
                     }
                 }
+
+                if (anyEntrySkipped)
+                {
+                    // Only now: as long as the trigger can fail over the next entry step, a skipped one is no work.
+                    hasBegun = triggerContext.EntryStepsStarted = true;
+                }
             }
-            catch (Exception) when (registeredIdempotencyKey && !anyEntryScheduled && !anyEntrySkipped)
+            catch (Exception) when ((registeredIdempotencyKey || isOwnRunId) && !anyEntryScheduled)
             {
-                // This trigger registered the idempotency key and then failed before any entry step was
-                // dispatched or skipped (StartRunAsync, run control, trigger payload, or the entry dispatch
-                // itself threw). Left alone, the key keeps answering "duplicate" of a run that will never
-                // start work, so a caller retrying the failed delivery is silently absorbed. Neutralise the
-                // dead run and release the key, then rethrow so the caller still sees the failure.
+                // This trigger failed before any entry step was dispatched (StartRunAsync, run
+                // control, trigger payload, or the entry dispatch itself threw). Left alone, the run stays
+                // Running without a step until a host starts, which then runs it although the caller was told
+                // that it had failed; and an idempotency key keeps answering "duplicate" of it, so a caller
+                // retrying the failed delivery is silently absorbed. Neutralise the dead run and release the
+                // key, then rethrow so the caller still sees the failure.
+                // A run with an id of the caller and no key stays as it is: the same trigger may be delivered
+                // again and goes on with it, which a closed run would refuse.
                 // Catch-and-rethrow: never swallowed.
                 if (hasRun)
                 {
-                    await AbandonUnstartedRunAsync(triggerContext, idempotencyKey!).ConfigureAwait(false);
+                    isLeftOpen.Value = !await AbandonUnstartedRunAsync(triggerContext, registeredIdempotencyKey ? idempotencyKey : null).ConfigureAwait(false);
                 }
-                else
+                else if (registeredIdempotencyKey && !isLeftOpen.Value)
                 {
-                    // The run's id may be another run's, which is not to be cancelled.
+                    // Not while the run may still be open: the next host that starts would run it beside that of the repeated request. The key stays with it, until its reservation has expired and the run is cancelled.
                     await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey!).ConfigureAwait(false);
                 }
 
@@ -200,6 +225,13 @@ internal sealed partial class FlowOrchestratorEngine
             // Mark the trigger activity as failed before propagating. Without this, APM tools
             // see a span that simply ended with no error indicator and never raise an alert.
             activity?.RecordError(ex);
+            if (isOwnRunId && !hasBegun && !isLeftOpen.Value)
+            {
+                // The caller can call again with the same context, and gets a new run: this one is closed, or was never there.
+                // A run that could not be closed keeps its id, so that the next call goes on with it instead of starting a second one.
+                triggerContext.RunId = Guid.Empty;
+            }
+
             throw;
         }
         finally
@@ -432,12 +464,14 @@ internal sealed partial class FlowOrchestratorEngine
     }
 
     /// <summary>
-    /// Compensates a trigger that registered its idempotency key and then failed before dispatching or
-    /// skipping any entry step: cancels and fails the run it created, then releases the key so the
-    /// caller's retry of the same delivery starts a new run instead of being answered "duplicate".
+    /// Compensates a trigger that failed before dispatching or skipping any entry step: cancels and fails
+    /// the run it created, then releases the idempotency key if it registered one, so the caller's retry of
+    /// the same delivery starts a new run instead of being answered "duplicate".
     /// </summary>
     /// <param name="triggerContext">The failed trigger; its run id is the one the key points at.</param>
-    /// <param name="idempotencyKey">The key this trigger registered.</param>
+    /// <param name="idempotencyKey">The key this trigger registered, or <see langword="null"/>.</param>
+    /// <param name="tries">How many of the tries are used up.</param>
+    /// <returns><see langword="false"/> when the run may still be open.</returns>
     /// <remarks>
     /// <para>
     /// Releasing the key (rather than letting a duplicate re-drive the existing run) is the safer choice
@@ -454,30 +488,82 @@ internal sealed partial class FlowOrchestratorEngine
     /// Each write is best-effort and logged: the caller rethrows the original failure either way. None of
     /// these store calls takes a cancellation token, so a caller that disconnects cannot interrupt them.
     /// </para>
+    /// <para>
+    /// What failed the trigger is often still there, so the writes are repeated for up to two seconds. A run
+    /// that cannot be closed by then is started by the next host that starts.
+    /// </para>
     /// </remarks>
-    private async Task AbandonUnstartedRunAsync(ITriggerContext triggerContext, string idempotencyKey)
+    private async Task<bool> AbandonUnstartedRunAsync(ITriggerContext triggerContext, string? idempotencyKey, int tries = 0)
     {
         var runId = triggerContext.RunId;
-        for (var isLast = false; ; isLast = true)
+        Exception? last = null;
+        var isCancelled = false;
+        var isClosed = false;
+        for (; !isCancelled || !isClosed; tries++)
         {
-            try
+            isCancelled = isCancelled || await TryAsync(CancelAsync).ConfigureAwait(false);
+
+            // The cancel comes first, but does not hold this up for ever: it is another table, and a run that is closed is not started later either.
+            if (!isClosed && (isCancelled || tries > 0))
             {
-                await _runControlStore.RequestCancelAsync(runId, AbandonedReason).ConfigureAwait(false);
-                await _runStore.CompleteRunIfActiveAsync(runId, StepStatus.Failed.ToString()).ConfigureAwait(false);
+                isClosed = await TryAsync(() => _runStore.CompleteRunIfActiveAsync(runId, StepStatus.Failed.ToString())).ConfigureAwait(false);
+
+                // The store is there again, and this can be the last try. Without the cancel, a step that the queue took although it reported a failure would run beside the repeated request.
+                isCancelled = isCancelled || (isClosed && await TryAsync(CancelAsync).ConfigureAwait(false));
+            }
+
+            if (tries == StorageRetry.Pauses.Length)
+            {
                 break;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+
+            if (!isCancelled || !isClosed)
             {
-                // Best-effort compensation on a path that is already failing: logged, never masks the original. Twice, as a connection may just have been cut.
-                EngineLog.IdempotencyKeyReleaseFailed(_logger, ex, runId);
-                if (isLast)
-                {
-                    return;
-                }
+                await Pause(StorageRetry.Pauses[tries]).ConfigureAwait(false);
             }
         }
 
-        await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey).ConfigureAwait(false);
+        if (!isClosed)
+        {
+            // Best-effort compensation on a path that is already failing: logged, never masks the original.
+            EngineLog.IdempotencyKeyReleaseFailed(_logger, last!, runId);
+            return isCancelled;   // A cancelled run ends with the next sweep.
+        }
+
+        if (idempotencyKey is not null)
+        {
+            await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey).ConfigureAwait(false);
+        }
+
+        return true;
+
+        async Task<bool> TryAsync(Func<Task> write)
+        {
+            try
+            {
+                await write().ConfigureAwait(false);
+                return true;
+            }
+            // Any failure, a driver's own cancellation included: no token was passed, and it must not hide the failure of the trigger.
+            catch (Exception ex) when (ex is not null)
+            {
+                last = ex;
+                return false;
+            }
+        }
+
+        async Task CancelAsync()
+        {
+            if (await _runControlStore.RequestCancelAsync(runId, AbandonedReason).ConfigureAwait(false))
+            {
+                return;
+            }
+
+            // The run has no control record when the trigger failed over that. Without the cancel, a step that a host has sent which started just now
+            // would run, and the ones after it, although the run is closed: they look at the control record only.
+            await _runControlStore.ConfigureRunAsync(runId, triggerContext.Flow.Id, triggerContext.Trigger.Key, idempotencyKey, timeoutAtUtc: null).ConfigureAwait(false);
+            await _runControlStore.RequestCancelAsync(runId, AbandonedReason).ConfigureAwait(false);
+        }
     }
 
     /// <summary>Frees the idempotency key of a trigger that is failing, so that the caller can send the same request again. Best-effort, with a second try.</summary>
@@ -537,18 +623,25 @@ internal sealed partial class FlowOrchestratorEngine
     /// <remarks>
     /// A write that reports a failure may have gone through, and a runtime can deliver a trigger again whose run was created the first time. So the run is looked for before
     /// the write is made once more, and after that. No more reads than before when the write succeeds.
+    /// A read that fails says nothing about the run: then the write is made again, and at the end the run is closed. It must not end the trigger past that.
     /// </remarks>
-    /// <exception cref="InvalidOperationException">The id belongs to a run of another flow.</exception>
-    private async Task StartUnpinnedRunAsync(ITriggerContext triggerContext, string? triggerDataJson)
+    /// <param name="triggerContext">The trigger.</param>
+    /// <param name="triggerDataJson">Its payload.</param>
+    /// <param name="closesOnFailure">Whether to close a run that is there although this fails.</param>
+    /// <param name="isLeftOpen">Set when such a run could not be closed.</param>
+    /// <exception cref="InvalidOperationException">The id belongs to a run of another flow, or to one that was closed before it had begun.</exception>
+    private async Task StartUnpinnedRunAsync(ITriggerContext triggerContext, string? triggerDataJson, bool closesOnFailure, StrongBox<bool> isLeftOpen)
     {
+        Exception first;
         try
         {
             await StartAsync().ConfigureAwait(false);
             return;
         }
-        catch (Exception first)
+        catch (Exception ex)
         {
             // Any failure, cancellation included: no token was passed.
+            first = ex;
             EngineLog.RunStartTrackingFailed(_logger, first);
         }
 
@@ -561,12 +654,19 @@ internal sealed partial class FlowOrchestratorEngine
         {
             await StartAsync().ConfigureAwait(false);
         }
-        catch (Exception)
+        catch (Exception second)
         {
             // Rethrown unless the run is there.
             if (!await IsThereAsync().ConfigureAwait(false))
             {
-                await CloseRunThatMayHaveStartedAsync(triggerContext.RunId, triggerContext.Flow.Id).ConfigureAwait(false);
+                isLeftOpen.Value = closesOnFailure && !await CloseRunThatMayHaveStartedAsync(triggerContext).ConfigureAwait(false);
+                if (StorageOutage.IsTransient(first) && !StorageOutage.IsTransient(second))
+                {
+                    // When the first write has gone through, a database refuses the id. The caller has to hear of the outage, not of that: an endpoint answers it with 503.
+                    EngineLog.RunStartTrackingFailed(_logger, second);
+                    ExceptionDispatchInfo.Throw(first);
+                }
+
                 throw;
             }
         }
@@ -583,11 +683,14 @@ internal sealed partial class FlowOrchestratorEngine
         async Task<bool> IsThereAsync()
         {
             FlowRunRecord? run;
+            var wasClosed = false;
             try
             {
                 run = await _runStore.GetRunAsync(triggerContext.RunId).ConfigureAwait(false);
+                wasClosed = run?.FlowId == triggerContext.Flow.Id && await WasClosedBeforeItBeganAsync(run).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            // Any failure, a driver's own cancellation included: no token was passed.
+            catch (Exception ex) when (ex is not null)
             {
                 EngineLog.RunStartTrackingFailed(_logger, ex);
                 return false;
@@ -598,37 +701,33 @@ internal sealed partial class FlowOrchestratorEngine
                 throw new InvalidOperationException($"Run {run.Id} exists already, and belongs to another flow. Nothing was started.");
             }
 
-            if (run is null)
-            {
-                return false;
-            }
-
-            await ThrowIfClosedBeforeItBeganAsync(run).ConfigureAwait(false);
-            return true;
+            return wasClosed ? throw ClosedBeforeItBegan(run!) : run is not null;
         }
     }
 
     /// <summary>
-    /// Refuses a trigger with a fixed id that a runtime delivers again, and whose run was closed when it failed the first time: nobody would look after the steps of a closed run.
+    /// Whether a run was closed when its trigger failed the first time. A runtime can deliver a trigger with a fixed id again, which is refused then: nobody would look after the steps of a closed run.
     /// </summary>
-    /// <exception cref="InvalidOperationException">The run was closed before it had begun.</exception>
-    private async Task ThrowIfClosedBeforeItBeganAsync(FlowRunRecord? run)
-    {
+    /// <remarks>One or two reads, each of which can fail.</remarks>
+    private async Task<bool> WasClosedBeforeItBeganAsync(FlowRunRecord run)
         // An abandoned run can still be Running, when it could be cancelled and not closed any more.
-        if (run is not null
-            && (await IsAbandonedAsync(run.Id).ConfigureAwait(false)
-                || (run.Status != nameof(StepStatus.Running) && !await HasStartedWorkAsync(run.Id).ConfigureAwait(false))))
-        {
-            throw new InvalidOperationException($"Run {run.Id} was closed as {run.Status} before it had begun. Nothing was started.");
-        }
-    }
+        => await IsAbandonedAsync(run.Id).ConfigureAwait(false)
+            || (run.Status != nameof(StepStatus.Running) && !await HasStartedWorkAsync(run.Id).ConfigureAwait(false));
+
+    private static InvalidOperationException ClosedBeforeItBegan(FlowRunRecord run)
+        => new($"Run {run.Id} was closed as {run.Status} before it had begun. Nothing was started.");
 
     /// <summary>Creates the run with its pin. A failure here fails the trigger: without its row, the run would have lost its pin.</summary>
     /// <remarks>
     /// A write that reports a failure may have gone through, so it is made once more: the store tells whether the run is there already.
     /// </remarks>
+    /// <param name="triggerContext">The trigger.</param>
+    /// <param name="view">The version.</param>
+    /// <param name="triggerDataJson">The payload.</param>
+    /// <param name="closesOnFailure">Whether to close a run that is there although this fails.</param>
+    /// <param name="isLeftOpen">Set when such a run could not be closed.</param>
     /// <exception cref="InvalidOperationException">The id belongs to another run.</exception>
-    private async Task StartPinnedRunAsync(ITriggerContext triggerContext, PinnedFlowDefinition view, string? triggerDataJson)
+    private async Task StartPinnedRunAsync(ITriggerContext triggerContext, PinnedFlowDefinition view, string? triggerDataJson, bool closesOnFailure, StrongBox<bool> isLeftOpen)
     {
         var run = new PinnedRunStart
         {
@@ -658,7 +757,7 @@ internal sealed partial class FlowOrchestratorEngine
             catch (Exception)
             {
                 // Catch-and-rethrow: never swallowed.
-                await CloseRunThatMayHaveStartedAsync(run.RunId, run.FlowId, run.ManifestHash).ConfigureAwait(false);
+                isLeftOpen.Value = closesOnFailure && !await CloseRunThatMayHaveStartedAsync(triggerContext, run.ManifestHash).ConfigureAwait(false);
                 throw;
             }
         }
@@ -666,18 +765,23 @@ internal sealed partial class FlowOrchestratorEngine
         if (result == PinnedRunStartResult.AlreadyStarted)
         {
             FlowRunRecord? existing;
+            bool wasClosed;
             try
             {
                 existing = await _runStore.GetRunAsync(run.RunId).ConfigureAwait(false);
+                wasClosed = existing is not null && await WasClosedBeforeItBeganAsync(existing).ConfigureAwait(false);
             }
             catch (Exception)
             {
                 // Catch-and-rethrow: never swallowed.
-                await CloseRunThatMayHaveStartedAsync(run.RunId, run.FlowId, run.ManifestHash).ConfigureAwait(false);
+                isLeftOpen.Value = closesOnFailure && !await CloseRunThatMayHaveStartedAsync(triggerContext, run.ManifestHash).ConfigureAwait(false);
                 throw;
             }
 
-            await ThrowIfClosedBeforeItBeganAsync(existing).ConfigureAwait(false);
+            if (wasClosed)
+            {
+                throw ClosedBeforeItBegan(existing!);
+            }
         }
 
         if (result == PinnedRunStartResult.RunIdInUse)
@@ -687,27 +791,51 @@ internal sealed partial class FlowOrchestratorEngine
     }
 
     /// <summary>
-    /// Fails a run whose creation was reported as failed twice, if it is there and has not begun. Otherwise startup recovery would start it later, without its
-    /// trigger payload. Best-effort.
+    /// Cancels and fails a run whose creation was reported as failed twice, if it is there and nobody has begun it. Otherwise startup recovery would start it later, although
+    /// the caller has heard that the trigger failed. Best-effort.
     /// </summary>
-    /// <param name="runId">The run.</param>
-    /// <param name="flowId">The flow it has to belong to.</param>
-    /// <param name="manifestHash">The version it has to be pinned to; <see langword="null"/> for a run that is not pinned.</param>
-    private async Task CloseRunThatMayHaveStartedAsync(Guid runId, Guid flowId, string? manifestHash = null)
+    /// <param name="triggerContext">The trigger. Its idempotency key is not released here.</param>
+    /// <param name="manifestHash">The version the run has to be pinned to; <see langword="null"/> for a run that is not pinned.</param>
+    /// <returns><see langword="false"/> when the run may still be open, or goes on.</returns>
+    /// <remarks>Tries for two seconds: what cut the connection is often a failover, which takes a moment.</remarks>
+    private async Task<bool> CloseRunThatMayHaveStartedAsync(ITriggerContext triggerContext, string? manifestHash = null)
     {
-        try
+        var runId = triggerContext.RunId;
+        var tries = 0;
+        for (var isKnown = false; !isKnown; tries += isKnown ? 0 : 1)
         {
-            if ((manifestHash is null || (await _pinStore!.GetRunPinAsync(runId).ConfigureAwait(false)).ManifestHash == manifestHash)
-                && (await _runStore.GetRunAsync(runId).ConfigureAwait(false))?.FlowId == flowId
-                && !await HasStartedWorkAsync(runId).ConfigureAwait(false))
+            try
             {
-                await _runStore.CompleteRunIfActiveAsync(runId, StepStatus.Failed.ToString()).ConfigureAwait(false);
+                if ((manifestHash is not null && (await _pinStore!.GetRunPinAsync(runId).ConfigureAwait(false)).ManifestHash != manifestHash)
+                    || (await _runStore.GetRunAsync(runId).ConfigureAwait(false))?.FlowId != triggerContext.Flow.Id)
+                {
+                    // Not there, or another run.
+                    return true;
+                }
+
+                if (await HasStartedWorkAsync(runId).ConfigureAwait(false))
+                {
+                    // A host that has started just now has begun it. It goes on, and so its idempotency key stays: the repeated request is a duplicate of it.
+                    return false;
+                }
+
+                isKnown = true;
+            }
+            // Any failure, a driver's own cancellation included: no token was passed, and it must not hide the failure of the trigger.
+            catch (Exception ex) when (ex is not null)
+            {
+                if (tries == StorageRetry.Pauses.Length)
+                {
+                    EngineLog.UnstartedRunNotClosed(_logger, ex, runId);
+                    return false;
+                }
+
+                await Pause(StorageRetry.Pauses[tries]).ConfigureAwait(false);
             }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            EngineLog.UnstartedRunNotClosed(_logger, ex, runId);
-        }
+
+        // With the tries that are left. Closing it is not enough: a host that has started just now may have read it as open, and sends its first step.
+        return await AbandonUnstartedRunAsync(triggerContext, idempotencyKey: null, tries).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -732,9 +860,9 @@ internal sealed partial class FlowOrchestratorEngine
             return new FlowTriggerResult(null);
         }
 
+        // Without an id: each call is a run of its own.
         var ctx = new TriggerContext
         {
-            RunId = Guid.NewGuid(),
             Flow = flow,
             Trigger = new Trigger(triggerKey, ScheduleTriggerType, null),
             JobId = jobId
@@ -743,46 +871,41 @@ internal sealed partial class FlowOrchestratorEngine
         return await TriggerAsync(ctx, ct).ConfigureAwait(false);
     }
 
-    private TimeSpan? ResolveTimeoutFromTriggerData(object? triggerData)
+    /// <summary>The timeout that the payload asks for in <c>runTimeoutSeconds</c>.</summary>
+    /// <param name="triggerData">The payload, as JSON or as a dictionary.</param>
+    /// <returns>The timeout; <see langword="null"/> when there is none, or something else than a positive whole number of seconds.</returns>
+    /// <remarks>Must not throw: the payload is the caller's, and the run is already recorded when this is asked.</remarks>
+    private static TimeSpan? ResolveTimeoutFromTriggerData(object? triggerData)
     {
-        if (triggerData is null)
+        var value = triggerData switch
         {
-            return null;
-        }
-
-        if (triggerData is JsonElement element)
+            JsonElement { ValueKind: JsonValueKind.Object } json when json.TryGetProperty("runTimeoutSeconds", out var property) => property,
+            IDictionary<string, object?> map when map.TryGetValue("runTimeoutSeconds", out var entry) => entry,
+            _ => null,
+        };
+        int? seconds = value switch
         {
-            if (element.ValueKind == JsonValueKind.Object
-                && element.TryGetProperty("runTimeoutSeconds", out var timeoutProp)
-                && timeoutProp.TryGetInt32(out var seconds)
-                && seconds > 0)
-            {
-                return TimeSpan.FromSeconds(seconds);
-            }
+            int whole => whole,
+            long whole when whole <= int.MaxValue => (int)Math.Max(whole, 0),
+            string text => ParseSeconds(text),
+            // The raw text: GetString() throws for a text that is no valid Unicode.
+            JsonElement { ValueKind: JsonValueKind.Number } json when json.TryGetInt32(out var whole) => whole,
+            JsonElement { ValueKind: JsonValueKind.String } json => ParseSeconds(json.GetRawText().AsSpan().Trim('"')),
+            _ => null,
+        };
+        return seconds > 0 ? TimeSpan.FromSeconds(seconds.Value) : null;
 
-            return null;
-        }
-
-        if (triggerData is IDictionary<string, object?> map
-            && map.TryGetValue("runTimeoutSeconds", out var value))
-        {
-            if (value is int i && i > 0) return TimeSpan.FromSeconds(i);
-            if (value is long l && l > 0) return TimeSpan.FromSeconds(l);
-            if (value is string s && int.TryParse(s, out var parsed) && parsed > 0) return TimeSpan.FromSeconds(parsed);
-        }
-
-        return null;
+        static int? ParseSeconds(ReadOnlySpan<char> text)
+            => int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) ? parsed : null;
     }
 
     private DateTimeOffset? ResolveTimeoutAtUtc(object? triggerData)
     {
         var timeout = ResolveTimeoutFromTriggerData(triggerData) ?? _runControlOptions.DefaultRunTimeout;
-        if (timeout is null || timeout <= TimeSpan.Zero)
-        {
-            return null;
-        }
+        var now = DateTimeOffset.UtcNow;
 
-        return DateTimeOffset.UtcNow + timeout.Value;
+        // TimeSpan.MaxValue as "no limit": there is no such date.
+        return timeout is { } length && length > TimeSpan.Zero && length < DateTimeOffset.MaxValue - now ? now + length : null;
     }
 
     private string? TryGetIdempotencyKey(IReadOnlyDictionary<string, string>? headers)

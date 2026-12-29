@@ -74,6 +74,9 @@ internal static partial class HostingLog
     [LoggerMessage(EventId = 5032, Level = LogLevel.Warning, Message = "FlowRunRecoveryHostedService: could not restore trigger data for run {RunId}.")]
     public static partial void RecoveryTriggerDataUnavailable(ILogger logger, Exception ex, Guid runId);
 
+    [LoggerMessage(EventId = 5035, Level = LogLevel.Warning, Message = "FlowRunRecoveryHostedService: the payload of run {RunId} had not been saved: its trigger ended too early, or is still at work on another host. It was taken from the record of the run, which has no trigger headers.")]
+    public static partial void RecoveryRestoredTriggerData(ILogger logger, Guid runId);
+
     [LoggerMessage(EventId = 5033, Level = LogLevel.Information, Message = "FlowRunRecoveryHostedService: re-enqueued step '{StepKey}' for run {RunId} — it was queued on a runtime whose queue does not survive a restart.")]
     public static partial void RecoveryRedeliveredLostStep(ILogger logger, string stepKey, Guid runId);
 

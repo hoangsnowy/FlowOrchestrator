@@ -26,8 +26,8 @@ public interface ITriggerContext : IExecutionContext
     Guid? SourceRunId { get => null; set { } }
 
     /// <summary>
-    /// Set by the engine once <see cref="IFlowOrchestrator.TriggerAsync"/> has dispatched or skipped at least one
-    /// entry step — from then on the run is alive (recovery re-dispatches it) even if the trigger call later throws.
+    /// Set by the engine once <see cref="IFlowOrchestrator.TriggerAsync"/> has dispatched an entry step, or has decided
+    /// about all of them — from then on the run is alive (recovery re-dispatches it) even if the trigger call later throws.
     /// </summary>
     /// <remarks>
     /// A caller that sees <c>TriggerAsync</c> throw while this is still <see langword="false"/> knows no work was
