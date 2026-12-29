@@ -6,6 +6,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.34.10] - 2026-12-30
+
+Security release for the 1.34 line (.NET 8 / 9 / 10). Every host with a webhook, or with users who may only view the dashboard, should upgrade. No API change and no manual migration step.
+
+It fixes [GHSA-hxf6-462w-pv7c](https://github.com/hoangsnowy/FlowOrchestrator/security/advisories/GHSA-hxf6-462w-pv7c) (webhook keys that nothing checked), [GHSA-vv79-5q8p-4252](https://github.com/hoangsnowy/FlowOrchestrator/security/advisories/GHSA-vv79-5q8p-4252) (IP lists),
+[GHSA-wqjj-fmvh-3rq2](https://github.com/hoangsnowy/FlowOrchestrator/security/advisories/GHSA-wqjj-fmvh-3rq2) (the body of Twilio webhooks) and
+[GHSA-pj34-264c-vgx8](https://github.com/hoangsnowy/FlowOrchestrator/security/advisories/GHSA-pj34-264c-vgx8) (what viewers of the dashboard could read).
+
 ### Security — a webhook could be open although it had a key
 
 **Read this before you upgrade if you use `WebhookEnforcementMode.Enforce` or `Audit`: a host with one of these settings no longer starts.** The message names the flow, the trigger and what to change.
