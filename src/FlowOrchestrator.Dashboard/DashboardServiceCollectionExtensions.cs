@@ -1529,6 +1529,7 @@ public static partial class DashboardServiceCollectionExtensions
 
         group.MapPost("/api/schedules/{jobId}/trigger", async (HttpContext http, IRecurringTriggerDispatcher triggerDispatcher, IFlowScheduleStateStore scheduleStateStore, string jobId) =>
         {
+            TryParseJobId(ref jobId, out _, out _);
             try
             {
                 var state = await scheduleStateStore.GetAsync(jobId);
@@ -1549,12 +1550,12 @@ public static partial class DashboardServiceCollectionExtensions
         });
 
         // One change of a schedule after the other: each reads the stored state, writes it, tells the runtime, and may put it back.
-        // Many gates, picked by the id of the job, so that a runtime that hangs over one schedule does not keep an operator from pausing another one.
+        // Many gates, picked by the id of the job, so that a runtime that hangs over one schedule hardly ever keeps an operator from pausing another one.
         var scheduleGates = Array.ConvertAll(new SemaphoreSlim[64], static _ => new SemaphoreSlim(1, 1));
 
         group.MapPost("/api/schedules/{jobId}/pause", async (HttpContext http, IRecurringTriggerDispatcher triggerDispatcher, IFlowStore store, IFlowScheduleStateStore scheduleStateStore, string jobId) =>
         {
-            if (!RecurringTriggerJobId.TryParse(jobId, out var flowId, out var triggerKey))
+            if (!TryParseJobId(ref jobId, out var flowId, out var triggerKey))
             {
                 http.Response.StatusCode = StatusCodes.Status400BadRequest;
                 await WriteJsonAsync(http.Response,new { error = "Invalid job ID format." });
@@ -1563,7 +1564,7 @@ public static partial class DashboardServiceCollectionExtensions
 
             var flow = await store.GetByIdAsync(flowId);
             var flowName = flow?.Name ?? "Unknown";
-            using var turn = await EnterAsync(scheduleGates[(uint)jobId.GetHashCode(StringComparison.Ordinal) % scheduleGates.Length], http.RequestAborted);
+            using var turn = await EnterAsync(scheduleGates, jobId, http.RequestAborted);
             var existing = await scheduleStateStore.GetAsync(jobId);
 
             await scheduleStateStore.SaveAsync(new FlowScheduleState
@@ -1582,7 +1583,7 @@ public static partial class DashboardServiceCollectionExtensions
 
         group.MapPost("/api/schedules/{jobId}/resume", async (HttpContext http, IRecurringTriggerDispatcher triggerDispatcher, IFlowStore store, IFlowScheduleStateStore scheduleStateStore, string jobId) =>
         {
-            if (!RecurringTriggerJobId.TryParse(jobId, out var flowId, out var triggerKey))
+            if (!TryParseJobId(ref jobId, out var flowId, out var triggerKey))
             {
                 http.Response.StatusCode = StatusCodes.Status400BadRequest;
                 await WriteJsonAsync(http.Response,new { error = "Invalid job ID format." });
@@ -1597,7 +1598,7 @@ public static partial class DashboardServiceCollectionExtensions
                 return;
             }
 
-            using var turn = await EnterAsync(scheduleGates[(uint)jobId.GetHashCode(StringComparison.Ordinal) % scheduleGates.Length], http.RequestAborted);
+            using var turn = await EnterAsync(scheduleGates, jobId, http.RequestAborted);
             var existing = await scheduleStateStore.GetAsync(jobId);
 
             // An override persisted by an older version may not parse (the cron endpoint did not validate it).
@@ -1635,7 +1636,7 @@ public static partial class DashboardServiceCollectionExtensions
 
         group.MapPut("/api/schedules/{jobId}/cron", async (HttpContext http, IRecurringTriggerDispatcher triggerDispatcher, IFlowStore store, IFlowScheduleStateStore scheduleStateStore, string jobId) =>
         {
-            if (!RecurringTriggerJobId.TryParse(jobId, out var flowId, out var triggerKey))
+            if (!TryParseJobId(ref jobId, out var flowId, out var triggerKey))
             {
                 http.Response.StatusCode = StatusCodes.Status400BadRequest;
                 await WriteJsonAsync(http.Response,new { error = "Invalid job ID format." });
@@ -1690,9 +1691,10 @@ public static partial class DashboardServiceCollectionExtensions
                 return;
             }
 
-            using var turn = await EnterAsync(scheduleGates[(uint)jobId.GetHashCode(StringComparison.Ordinal) % scheduleGates.Length], http.RequestAborted);
+            using var turn = await EnterAsync(scheduleGates, jobId, http.RequestAborted);
             var existing = await scheduleStateStore.GetAsync(jobId);
-            var paused = existing?.IsPaused ?? false;
+            // Without PersistOverrides the row can say paused although a restart, or enabling the flow, has started the schedule again. A job that is there is then not paused.
+            var paused = existing?.IsPaused == true && await CurrentCronAsync(http, jobId) is null;
 
             var changed = new FlowScheduleState
             {
@@ -1705,9 +1707,10 @@ public static partial class DashboardServiceCollectionExtensions
             };
             if (paused)
             {
-                await scheduleStateStore.SaveAsync(changed);
-                // Usually there is none. A pause that the runtime failed to make has left it, on the old cron.
+                // Usually there is no job. A pause that the runtime failed to make has left it, on the old cron.
+                // Before the state is stored: when the runtime fails, nothing has changed, and a job that another host makes for a resume right after it is not removed.
                 triggerDispatcher.Remove(jobId);
+                await scheduleStateStore.SaveAsync(changed);
             }
             else
             {
@@ -2487,12 +2490,31 @@ public static partial class DashboardServiceCollectionExtensions
         }
     }
 
-    /// <summary>Waits until nobody else is in.</summary>
-    /// <param name="gate">A semaphore with one place.</param>
+    /// <summary>Reads the id of a schedule that a caller sent, and writes it as every part of the library does.</summary>
+    /// <param name="jobId">The id; unchanged when it is none.</param>
+    /// <param name="flowId">The flow.</param>
+    /// <param name="triggerKey">The cron trigger.</param>
+    /// <returns><see langword="true"/> when it is the id of a schedule.</returns>
+    /// <remarks>A GUID can come in upper case. The runtimes and some stores compare ids by character, so a change under that spelling made a second schedule beside the first.</remarks>
+    private static bool TryParseJobId(ref string jobId, out Guid flowId, out string triggerKey)
+    {
+        if (!RecurringTriggerJobId.TryParse(jobId, out flowId, out triggerKey))
+        {
+            return false;
+        }
+
+        jobId = RecurringTriggerJobId.Create(flowId, triggerKey);
+        return true;
+    }
+
+    /// <summary>Waits until nobody else on this host changes the schedule.</summary>
+    /// <param name="gates">Semaphores with one place each. Two schedules can share one.</param>
+    /// <param name="jobId">The schedule.</param>
     /// <param name="ct">Ends the wait; nothing has been written then.</param>
     /// <returns>Lets the next one in when it is disposed.</returns>
-    private static async ValueTask<GateTurn> EnterAsync(SemaphoreSlim gate, CancellationToken ct)
+    private static async ValueTask<GateTurn> EnterAsync(SemaphoreSlim[] gates, string jobId, CancellationToken ct)
     {
+        var gate = gates[(uint)jobId.GetHashCode(StringComparison.Ordinal) % gates.Length];
         await gate.WaitAsync(ct);
         return new GateTurn(gate);
     }

@@ -168,7 +168,7 @@ An override wins over the manifest until you remove it. To remove it, set the cr
 
 With `PersistOverrides = false`:
 
-- **A paused schedule starts again when the host restarts**, on the cron expression of the manifest.
+- **A paused schedule starts again when the host restarts**, or when its flow is disabled and enabled again, on the cron expression of the manifest.
 - The rows are written to `FlowScheduleStates` all the same. When you set the option to `true` later, they apply again.
 - On the Service Bus runtime a host does not see that a schedule was paused on another host, and hosts do not look once a
   minute for schedules whose message was lost.

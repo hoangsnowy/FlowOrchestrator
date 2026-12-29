@@ -340,6 +340,7 @@ public sealed class ScheduleEndpointTests : IDisposable
     [InlineData("resume", true, true)]
     [InlineData("cron", false, false)]
     [InlineData("cron", false, true)]
+    [InlineData("cron", true, false)]
     [InlineData("pause", false, false)]
     public async Task Change_of_a_schedule_that_the_runtime_cannot_make_is_taken_back(string action, bool isPaused, bool isChangedElsewhere)
     {
@@ -391,6 +392,51 @@ public sealed class ScheduleEndpointTests : IDisposable
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal((true, false), (isLeft, isJobThere));
         Assert.Equal((true, "0 0 * * *"), (stored.State.IsPaused, stored.State.CronOverride));
+    }
+
+    [Fact]
+    public async Task New_cron_of_a_paused_schedule_does_not_remove_the_job_of_a_resume_on_another_host()
+    {
+        // Arrange - another host resumes the schedule as soon as it can read the new cron.
+        var (_, jobId) = FlowWithCron(ManifestCron, null);
+        var stored = Stateful(jobId, new FlowScheduleState { JobId = jobId, IsPaused = true });
+        var isJobThere = false;
+        _server.TriggerDispatcher.When(d => d.Remove(jobId)).Do(_ => isJobThere = false);
+        _server.ScheduleStateStore.When(s => s.SaveAsync(Arg.Any<FlowScheduleState>())).Do(call =>
+        {
+            stored.State = new FlowScheduleState { JobId = jobId, CronOverride = call.Arg<FlowScheduleState>().CronOverride };
+            isJobThere = true;
+        });
+
+        // Act
+        var response = await _client.PutAsync($"/flows/api/schedules/{jobId}/cron", JsonBody(new { cronExpression = "0 0 * * *" }));
+
+        // Assert - it would be active in the store and have no job, so that it neither fires nor shows on the page.
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal((false, "0 0 * * *"), (stored.State.IsPaused, stored.State.CronOverride));
+        Assert.True(isJobThere);
+    }
+
+    [Theory]
+    [InlineData("pause")]
+    [InlineData("resume")]
+    [InlineData("cron")]
+    [InlineData("trigger")]
+    public async Task Id_of_a_schedule_with_a_GUID_in_upper_case_means_the_same_schedule(string action)
+    {
+        // Arrange - the runtimes compare ids by character: a second schedule used to run beside the first.
+        var (flowId, jobId) = FlowWithCron(ManifestCron, null);
+        var sent = $"flow-{flowId.ToString("D").ToUpperInvariant()}-cron";
+
+        // Act
+        var response = action == "cron"
+            ? await _client.PutAsync($"/flows/api/schedules/{sent}/cron", JsonBody(new { cronExpression = "0 0 * * *" }))
+            : await _client.PostAsync($"/flows/api/schedules/{sent}/{action}", null);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(jobId, Assert.Single(_server.TriggerDispatcher.ReceivedCalls()).GetArguments()[0]);
+        await _server.ScheduleStateStore.Received(action == "trigger" ? 0 : 1).SaveAsync(Arg.Is<FlowScheduleState>(s => s.JobId == jobId));
     }
 
     [Fact]
@@ -676,6 +722,30 @@ public sealed class ScheduleEndpointTests : IDisposable
         await server.ScheduleStateStore.Received(1).SaveAsync(Arg.Is<FlowScheduleState>(s => s.IsPaused && s.CronOverride == stored));
         await server.ScheduleStateStore.Received(1).SaveAsync(Arg.Is<FlowScheduleState>(s => !s.IsPaused && s.CronOverride == stored));
         server.TriggerDispatcher.Received(1).RegisterOrUpdate(jobId, flowId, "cron", stored ?? ManifestCron);
+    }
+
+    [Theory]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, true, true)]
+    public async Task NewCron_WithoutPersistOverrides_IsForTheJobThatRuns_NotForThePauseFromBeforeTheRestart(bool persistsOverrides, bool isJobThere, bool staysPaused)
+    {
+        // Arrange - a restart without PersistOverrides starts a paused schedule again and leaves the row as it is. Then the job counts; without a job, or with PersistOverrides, the row does.
+        using var server = DashboardTestServer.WithServices(s => { s.AddSingleton(new FlowSchedulerOptions { PersistOverrides = persistsOverrides }); s.AddFlowDashboard(); });
+        var flowId = Guid.NewGuid();
+        var jobId = JobId(flowId, "cron");
+        server.FlowStore.GetByIdAsync(flowId).Returns(new FlowDefinitionRecord { Id = flowId, Name = "Nightly", ManifestJson = """{"triggers":{"cron":{"type":"Cron","inputs":{"cronExpression":"0 3 * * *"}}}}""" });
+        server.ScheduleStateStore.GetAsync(jobId).Returns(new FlowScheduleState { JobId = jobId, FlowId = flowId, FlowName = "Nightly", TriggerKey = "cron", IsPaused = true });
+        server.TriggerInspector.GetJobsAsync().Returns(isJobThere ? [new RecurringTriggerInfo(jobId, ManifestCron, null, null, null, null, null)] : []);
+
+        // Act
+        var response = await server.Client.PutAsync($"/flows/api/schedules/{jobId}/cron", JsonBody(new { cronExpression = "0 0 * * *" }));
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        await server.ScheduleStateStore.Received(1).SaveAsync(Arg.Is<FlowScheduleState>(s => s.IsPaused == staysPaused && s.CronOverride == "0 0 * * *"));
+        server.TriggerDispatcher.Received(staysPaused ? 0 : 1).RegisterOrUpdate(jobId, flowId, "cron", "0 0 * * *");
+        server.TriggerDispatcher.Received(staysPaused ? 1 : 0).Remove(jobId);
     }
 
     [Fact]

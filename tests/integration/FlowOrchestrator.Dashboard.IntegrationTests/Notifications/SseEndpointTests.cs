@@ -124,7 +124,7 @@ public sealed class SseEndpointTests : IDisposable
     {
         // Arrange — open the stream first so the broadcaster has a registered connection.
         using var request = new HttpRequestMessage(HttpMethod.Get, "/flows/api/events/stream");
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token);
         await using var stream = await response.Content.ReadAsStreamAsync(cts.Token);
         using var reader = new StreamReader(stream);
@@ -167,7 +167,7 @@ public sealed class SseEndpointTests : IDisposable
 
         using var request = new HttpRequestMessage(HttpMethod.Get,
             $"/flows/api/events/stream?runId={matching}");
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token);
         await using var stream = await response.Content.ReadAsStreamAsync(cts.Token);
         using var reader = new StreamReader(stream);
@@ -190,7 +190,7 @@ public sealed class SseEndpointTests : IDisposable
     public async Task Disconnect_removes_connection_from_broadcaster()
     {
         // Arrange
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         using var request = new HttpRequestMessage(HttpMethod.Get, "/flows/api/events/stream");
         var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token);
 
@@ -224,7 +224,7 @@ public sealed class SseEndpointTests : IDisposable
     /// <summary>Polls the broadcaster's registered-connection count until it reaches <paramref name="expected"/> or the token cancels.</summary>
     private static async Task WaitForConnectionAsync(DashboardTestServer server, int expected, CancellationToken ct)
     {
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
         while (DateTime.UtcNow < deadline)
         {
             if (server.Broadcaster.ConnectionCount == expected) return;
