@@ -49,14 +49,13 @@ internal static class WebhookTriggerInputs
     /// <returns>The text; <see langword="null"/> when the input is not set, has a blank value, or one that is not a text, a number or the like.</returns>
     /// <remarks>
     /// A configuration section, a byte array or a list is no text: what .NET makes of it is the name of its type, and as a key
-    /// that would be known to everybody.
+    /// that would be known to everybody. So would "False".
     /// </remarks>
     public static string? GetText(IReadOnlyDictionary<string, object?> inputs, string name)
     {
         var text = inputs.GetValueOrDefault(name) switch
         {
             string value => value,
-            bool flag => flag.ToString(),
             IFormattable value => value.ToString(null, CultureInfo.InvariantCulture),
             _ => null,
         };
@@ -125,7 +124,8 @@ internal static class WebhookTriggerInputs
     private static object? ToPlainValue(JsonElement json) => json.ValueKind switch
     {
         JsonValueKind.String => json.GetString(),
-        JsonValueKind.Number => json.TryGetInt64(out var whole) ? whole : json.GetDouble(),
+        // A decimal keeps all digits, and the zeros at the end: a number can be a key.
+        JsonValueKind.Number => json.TryGetInt64(out var whole) ? whole : json.TryGetDecimal(out var number) ? number : json.GetDouble(),
         JsonValueKind.True => true,
         JsonValueKind.False => false,
         JsonValueKind.Array => json.EnumerateArray().Select(ToPlainValue).ToList(),

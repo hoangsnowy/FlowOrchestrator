@@ -2029,7 +2029,8 @@ public static partial class DashboardServiceCollectionExtensions
                     continue;
 
                 var inputs = WebhookTriggerInputs.Read(flow.Id, key, trigger.Inputs);
-                if (WebhookTriggerInputs.GetText(inputs, "webhookSignatureScheme") is not { } scheme
+                // As the pipeline reads it: what is no text names no scheme that can be verified.
+                if (inputs.GetValueOrDefault("webhookSignatureScheme")?.ToString() is not { } scheme
                     || customVerifiers?.Contains(scheme) == true)
                     continue;
 
