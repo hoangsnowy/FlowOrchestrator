@@ -1074,8 +1074,10 @@ public sealed class TriggerWhileTheStoreFailsTests
         Assert.IsType<SimulatedOutage>(error);
     }
 
-    [Fact]
-    public async Task AStartWithManyRuns_WhosePayloadsCannotBeRead_WaitsOnce()
+    [Theory]
+    [InlineData(int.MaxValue, 10, 0)]   // the runs are left for the next host
+    [InlineData(3, 4, 19)]
+    public async Task AStartWithManyRuns_WhosePayloadsCannotBeRead_WaitsTenSecondsAtTheMost(int secondsAway, int waited, int recovered)
     {
         // Arrange - the runs can be read and their payloads cannot, as when these are in another store. Two seconds for each run would hold up the start of the host.
         var sim = new InterleavingSim(seed: 1, yieldInStores: false) { OutputsAreRemote = true };
@@ -1084,14 +1086,104 @@ public sealed class TriggerWhileTheStoreFailsTests
             await sim.Store.StartRunAsync(FlowId, "Flow", Guid.NewGuid(), "manual", """{"order":7}""", null);
         }
 
-        sim.ShouldFail = static (call, after) => call == nameof(IOutputsRepository.GetTriggerDataAsync) && !after;
+        double Waited() => sim.WaitedInRecovery.Sum(wait => wait.TotalSeconds);
+        sim.ShouldFail = (call, after) => call == nameof(IOutputsRepository.GetTriggerDataAsync) && !after && Waited() < secondsAway;
 
         // Act
         await sim.StartReplicaAsync(0, Flow(FlowId, "1", new StepCollection { ["a"] = Work() }), recover: true);
         sim.Drain(workers: 1);
 
         // Assert
-        Assert.Equal(StorageRetry.Pauses, sim.WaitedInRecovery);
-        Assert.Empty(sim.Executions);
+        Assert.InRange(Waited(), 0, waited);
+        Assert.Equal(recovered, sim.Executions.Count);
+    }
+
+    [Theory]
+    [InlineData(Key)]
+    [InlineData(null)]
+    public async Task AContextThatIsSentAgainAndAgain_StartsInTheEnd_AndItsWorkIsDoneOnce(string? key)
+    {
+        // Arrange - a retry policy around the call. The id of a run that could not be closed stays with the context, and must not make it a trigger that nobody closes, or that is refused for ever.
+        var flow = Flow(FlowId, "1", new StepCollection { ["a"] = Work() });
+        var problems = new List<string>();
+
+        // Act
+        for (var seed = 0; seed < 1_000; seed++)
+        {
+            var random = new Random(seed);
+            var sim = new InterleavingSim(seed: 1, yieldInStores: false);
+            await sim.StartReplicaAsync(0, flow, recover: false);
+            var places = 0;
+            var context = Context(flow, key: key);
+            sim.ShouldFail = (call, after) => (places++ < 60 && random.Next(10) < 3)
+                || (call == nameof(IFlowRunStore.StartRunAsync) && !after && sim.RunStatus(context.RunId) is not null);   // a database refuses the id the second time
+            Exception? last = null;
+            for (var calls = 0; calls < 30; calls++)
+            {
+                last = await Record.ExceptionAsync(() => sim.TriggerDirectlyAsync(0, context));
+                if (last is null)
+                {
+                    break;
+                }
+
+                sim.Advance(TimeSpan.FromMinutes(1));
+            }
+
+            sim.ShouldFail = null;
+            sim.Drain(workers: 1);
+            await sim.StartReplicaAsync(1, flow, recover: true);
+            sim.Drain(workers: 1);
+            await sim.SweepUnsentAsync(0);
+            sim.Drain(workers: 1);
+            var open = (await sim.Store.GetRunsAsync()).Count(run => run.Status == "Running");
+            if (last is not null || (sim.Executions.Count, open) != (1, 0))
+            {
+                problems.Add($"{seed}: done {sim.Executions.Count} times, {open} open, {last?.Message}");
+            }
+        }
+
+        // Assert
+        Assert.True(problems.Count == 0, $"{problems.Count}:{Environment.NewLine}{string.Join(Environment.NewLine, problems.Take(10))}");
+    }
+
+    [Theory]
+    [InlineData(Key, "Succeeded")]
+    [InlineData(Key, "Failed")]
+    [InlineData(null, "Succeeded")]
+    public async Task AStepThatAWorkerGot_AlthoughItsQueueReportedAFailure_IsNotDoneAgain(string? key, string endsAs)
+    {
+        // Arrange - a host has started meanwhile and sent the same step, or the queue took the message and its answer was lost. The worker is fast.
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false);
+        var flow = Flow(FlowId, "1", new StepCollection { ["a"] = Work(), ["b"] = Work("a") });
+        await sim.StartReplicaAsync(0, flow, recover: false);
+        if (endsAs == "Failed")
+        {
+            sim.OnExecute = static _ => throw new InvalidOperationException("declined");
+        }
+
+        var isFirst = true;
+        sim.ShouldFail = (call, after) =>
+        {
+            if (call != "Enqueue" || !after || !isFirst)
+            {
+                return false;
+            }
+
+            isFirst = false;
+            sim.Step(workers: 1);
+            return true;
+        };
+
+        // Act
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, Guid.Empty, key));
+        sim.Drain(workers: 1);
+        var run = Assert.Single(await sim.Store.GetRunsAsync());
+        var again = key is null ? null : await sim.TriggerDirectlyAsync(0, Guid.Empty, key);
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.Equal(endsAs, sim.RunStatus(run.Id));
+        Assert.Equal(endsAs == "Failed" ? 1 : 2, sim.Executions.Count);
+        Assert.True(again is null || (again.RunId, again.Duplicate) == (run.Id, true));
     }
 }

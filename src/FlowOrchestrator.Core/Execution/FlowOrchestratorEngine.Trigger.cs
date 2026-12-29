@@ -18,6 +18,12 @@ namespace FlowOrchestrator.Core.Execution;
 /// </summary>
 internal sealed partial class FlowOrchestratorEngine
 {
+    /// <summary>
+    /// The run ids made here that stay with their context, because the run may still be open. When the caller calls again with that context, the id is not taken for one of the caller.
+    /// </summary>
+    /// <remarks>Written only when a trigger has failed and its run could not be closed; read only for a context that comes with an id.</remarks>
+    private static readonly ConditionalWeakTable<ITriggerContext, StrongBox<Guid>> s_idsLeftOpen = new();
+
     /// <inheritdoc/>
     public async ValueTask<object?> TriggerAsync(ITriggerContext triggerContext, CancellationToken ct = default)
     {
@@ -27,10 +33,11 @@ internal sealed partial class FlowOrchestratorEngine
 
         // An id of the caller can come again with the same trigger, when whoever delivers it keeps the context. An id made here is known to nobody
         // else, so a run that fails before its first step can be closed at once.
-        var isOwnRunId = triggerContext.RunId == Guid.Empty;
+        var isNewRunId = triggerContext.RunId == Guid.Empty;
+        var isOwnRunId = isNewRunId || (s_idsLeftOpen.TryGetValue(triggerContext, out var left) && left.Value == triggerContext.RunId);
         var hasBegun = false;
         var isLeftOpen = new StrongBox<bool>();
-        triggerContext.RunId = isOwnRunId ? Guid.NewGuid() : triggerContext.RunId;
+        triggerContext.RunId = isNewRunId ? Guid.NewGuid() : triggerContext.RunId;
         triggerContext.TriggerData = triggerContext.Trigger.Data;
         triggerContext.TriggerHeaders = triggerContext.Trigger.Headers;
         _contextAccessor.CurrentContext = triggerContext;
@@ -86,7 +93,8 @@ internal sealed partial class FlowOrchestratorEngine
                 {
                     // Catch-and-rethrow: never swallowed. The key may have been taken, and only the answer was lost.
                     // While it may still be reserved for this id, the id stays: the next call with this context has the key already then, and need not wait until the reservation has expired.
-                    isLeftOpen.Value = !await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey, unlessStarted: true).ConfigureAwait(false);
+                    // An id that an earlier call has left with this context can have an open run, which the key belongs to.
+                    isLeftOpen.Value = (isOwnRunId && !isNewRunId) || !await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey, unlessStarted: true).ConfigureAwait(false);
                     throw;
                 }
 
@@ -158,11 +166,26 @@ internal sealed partial class FlowOrchestratorEngine
                     }
                 }
 
-                if (anyEntrySkipped)
+                // A When-skipped entry step is a status change no step completion will report: continue the graph
+                // from it, so its dependents are classified now (a dependent that runs after a skip is dispatched,
+                // one that needs Succeeded is cascade-skipped) and a run whose every entry was skipped terminates.
+                // Since the continuation reads only the changed steps' frontier (#189 P0-1), this is also needed
+                // when other entries were scheduled: no later continuation re-reads the whole graph before the run
+                // is about to close. The gate cannot close the run under the scheduled entries — their ledger rows
+                // have no status row yet, which reads as in-flight work.
+                if (skippedEntryKeys is not null)
                 {
-                    // Only now: as long as the trigger can fail over the next entry step, a skipped one is no work.
-                    hasBegun = triggerContext.EntryStepsStarted = true;
+                    // Here, and not after the handler below: when every entry was skipped, a failure would leave a run that nobody goes on with.
+                    await RunGraphContinuationAsync(
+                        triggerContext,
+                        triggerContext.Flow,
+                        CreateRunLevelStep(triggerContext.RunId),
+                        new StepResult { Key = "__entry_skipped", Status = StepStatus.Skipped },
+                        skippedEntryKeys).ConfigureAwait(false);
                 }
+
+                // Only now: as long as the trigger can fail over the next step, a skipped one is no work.
+                hasBegun = triggerContext.EntryStepsStarted |= anyEntrySkipped;
             }
             catch (Exception) when ((registeredIdempotencyKey || isOwnRunId) && !anyEntryScheduled)
             {
@@ -175,14 +198,9 @@ internal sealed partial class FlowOrchestratorEngine
                 // A run with an id of the caller and no key stays as it is: the same trigger may be delivered
                 // again and goes on with it, which a closed run would refuse.
                 // Catch-and-rethrow: never swallowed.
-                if (hasTouchedSteps)
+                if (hasRun)
                 {
-                    isLeftOpen.Value = !await AbandonUnstartedRunAsync(triggerContext, registeredIdempotencyKey ? idempotencyKey : null).ConfigureAwait(false);
-                }
-                else if (hasRun)
-                {
-                    // This trigger has not come to the steps, so a step that is there is the work of a host that has started meanwhile and found the run.
-                    isLeftOpen.Value = !await CloseRunThatMayHaveStartedAsync(triggerContext, pinned?.ManifestHash, registeredIdempotencyKey ? idempotencyKey : null).ConfigureAwait(false);
+                    isLeftOpen.Value = !await CloseRunThatMayHaveStartedAsync(triggerContext, pinned?.ManifestHash, registeredIdempotencyKey ? idempotencyKey : null, hasTouchedSteps).ConfigureAwait(false);
                 }
                 else if (registeredIdempotencyKey && !isLeftOpen.Value)
                 {
@@ -192,23 +210,6 @@ internal sealed partial class FlowOrchestratorEngine
                 }
 
                 throw;
-            }
-
-            // A When-skipped entry step is a status change no step completion will report: continue the graph
-            // from it, so its dependents are classified now (a dependent that runs after a skip is dispatched,
-            // one that needs Succeeded is cascade-skipped) and a run whose every entry was skipped terminates.
-            // Since the continuation reads only the changed steps' frontier (#189 P0-1), this is also needed
-            // when other entries were scheduled: no later continuation re-reads the whole graph before the run
-            // is about to close. The gate cannot close the run under the scheduled entries — their ledger rows
-            // have no status row yet, which reads as in-flight work.
-            if (skippedEntryKeys is not null)
-            {
-                await RunGraphContinuationAsync(
-                    triggerContext,
-                    triggerContext.Flow,
-                    CreateRunLevelStep(triggerContext.RunId),
-                    new StepResult { Key = "__entry_skipped", Status = StepStatus.Skipped },
-                    skippedEntryKeys).ConfigureAwait(false);
             }
 
             if (_observabilityOptions.EnableOpenTelemetry)
@@ -234,11 +235,18 @@ internal sealed partial class FlowOrchestratorEngine
             // Mark the trigger activity as failed before propagating. Without this, APM tools
             // see a span that simply ended with no error indicator and never raise an alert.
             activity?.RecordError(ex);
-            if (isOwnRunId && !hasBegun && !isLeftOpen.Value)
+            if (isOwnRunId && !hasBegun)
             {
                 // The caller can call again with the same context, and gets a new run: this one is closed, or was never there.
                 // A run that could not be closed keeps its id, so that the next call goes on with it instead of starting a second one.
-                triggerContext.RunId = Guid.Empty;
+                if (isLeftOpen.Value)
+                {
+                    s_idsLeftOpen.AddOrUpdate(triggerContext, new StrongBox<Guid>(triggerContext.RunId));
+                }
+                else
+                {
+                    triggerContext.RunId = Guid.Empty;
+                }
             }
 
             throw;
@@ -251,7 +259,7 @@ internal sealed partial class FlowOrchestratorEngine
 
     /// <summary>
     /// The cancel reason of a run whose trigger has failed. Its rows do not tell that nothing came of it: a step can have been recorded as sent although it was not, or as skipped. At the most
-    /// its first step has run, when the queue took the message, reported a failure, and a worker was faster than the cancel; nothing follows from that step any more.
+    /// its first step has run, when the queue took the message, reported a failure, and a worker took it just before the cancel; nothing follows from that step any more.
     /// </summary>
     private const string AbandonedReason = "Trigger failed before any step was dispatched.";
 
@@ -363,6 +371,10 @@ internal sealed partial class FlowOrchestratorEngine
     private async Task<bool> HasStartedWorkAsync(Guid runId)
         => (await _runStore.GetDispatchedStepKeysAsync(runId).ConfigureAwait(false)).Count > 0
             || (await _runtimeStore.GetStepStatusesAsync(runId).ConfigureAwait(false)).Count > 0;
+
+    /// <summary>Whether a worker has taken a step of a run. A step that is only recorded as sent, or as skipped, can be the work of the trigger that asks.</summary>
+    private async Task<bool> HasStepAtWorkAsync(Guid runId)
+        => (await _runtimeStore.GetStepStatusesAsync(runId).ConfigureAwait(false)).Values.Any(static status => status != StepStatus.Skipped);
 
     /// <summary>
     /// Reserves <paramref name="idempotencyKey"/> for the trigger's run, taking over a stale reservation whose
@@ -804,15 +816,16 @@ internal sealed partial class FlowOrchestratorEngine
     }
 
     /// <summary>
-    /// Cancels and fails the run of a trigger that failed before it came to the steps, if the run is there and nobody has begun it. Otherwise startup recovery would start it later, although
+    /// Cancels and fails the run of a trigger that failed, if the run is there and nobody has begun it. Otherwise startup recovery would start it later, although
     /// the caller has heard that the trigger failed. Best-effort.
     /// </summary>
     /// <param name="triggerContext">The trigger.</param>
     /// <param name="manifestHash">The version the run has to be pinned to; <see langword="null"/> for a run that is not pinned.</param>
     /// <param name="idempotencyKey">The key to release with the run; <see langword="null"/> when there is none, or the caller of this releases it.</param>
+    /// <param name="hasTouchedSteps">Whether this trigger has come to the steps, so that a row of a step can be its own.</param>
     /// <returns><see langword="false"/> when the run may still be open, or goes on.</returns>
     /// <remarks>Tries for two seconds: what cut the connection is often a failover, which takes a moment.</remarks>
-    private async Task<bool> CloseRunThatMayHaveStartedAsync(ITriggerContext triggerContext, string? manifestHash = null, string? idempotencyKey = null)
+    private async Task<bool> CloseRunThatMayHaveStartedAsync(ITriggerContext triggerContext, string? manifestHash = null, string? idempotencyKey = null, bool hasTouchedSteps = false)
     {
         var runId = triggerContext.RunId;
         var tries = 0;
@@ -827,9 +840,9 @@ internal sealed partial class FlowOrchestratorEngine
                     return true;
                 }
 
-                if (await HasStartedWorkAsync(runId).ConfigureAwait(false))
+                if (hasTouchedSteps ? await HasStepAtWorkAsync(runId).ConfigureAwait(false) : await HasStartedWorkAsync(runId).ConfigureAwait(false))
                 {
-                    // A host that has started just now has begun it. It goes on, and so its idempotency key stays: the repeated request is a duplicate of it.
+                    // A host that has started just now has begun it, or a worker got the step although the queue reported a failure. It goes on, and so its idempotency key stays: the repeated request is a duplicate of it.
                     return false;
                 }
 

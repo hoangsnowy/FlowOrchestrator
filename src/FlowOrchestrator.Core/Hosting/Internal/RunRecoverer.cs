@@ -83,8 +83,8 @@ internal sealed class RunRecoverer
     /// <summary>Waits between two tries; replaced in tests.</summary>
     internal Func<TimeSpan, Task> Pause { get; init; } = Task.Delay;
 
-    /// <summary>Whether the last run could not get its payload although it was waited for. The next one is not waited for: a host with many runs would start late by two seconds for each.</summary>
-    private bool _arePayloadsAway;
+    /// <summary>How many more times the payload of a run is waited for: ten seconds in all. Two seconds for each run would hold up a host with many of them for minutes.</summary>
+    private int _pausesLeft = 5 * StorageRetry.Pauses.Length;
 
     /// <summary>
     /// Settles finished loop barriers and re-dispatches orphaned ready steps for one run; if nothing is left to
@@ -801,7 +801,7 @@ internal sealed class RunRecoverer
     /// <summary>The context that the steps of a run are sent with.</summary>
     /// <remarks>
     /// Also completes a trigger that ended between the record of the run and its payload. The steps read the payload from the outputs, so it is saved there.
-    /// When the storage does not answer within two seconds (which are waited once, not for each run), the recovery of the run fails: with an empty payload its steps would do the wrong thing, and a
+    /// When the storage does not answer within two seconds (ten for all runs of a start), the recovery of the run fails: with an empty payload its steps would do the wrong thing, and a
     /// <c>When</c> clause that reads it would skip a step for good.
     /// </remarks>
     private async Task<IExecutionContext> BuildContextAsync(FlowRunRecord run, IFlowDefinition flow)
@@ -813,17 +813,11 @@ internal sealed class RunRecoverer
             {
                 ctx.TriggerData = await _outputsRepository.GetTriggerDataAsync(run.Id).ConfigureAwait(false);
                 ctx.TriggerHeaders = await _outputsRepository.GetTriggerHeadersAsync(run.Id).ConfigureAwait(false);
-                _arePayloadsAway = false;
                 break;
             }
-            catch (Exception ex) when (StorageOutage.IsTransient(ex) && !_arePayloadsAway)
+            catch (Exception ex) when (StorageOutage.IsTransient(ex) && tries < StorageRetry.Pauses.Length && _pausesLeft > 0)
             {
-                if (tries == StorageRetry.Pauses.Length)
-                {
-                    _arePayloadsAway = true;
-                    throw;
-                }
-
+                _pausesLeft--;
                 await Pause(StorageRetry.Pauses[tries]).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException && !StorageOutage.IsTransient(ex))
