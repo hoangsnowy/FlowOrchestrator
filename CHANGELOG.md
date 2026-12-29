@@ -11,11 +11,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 When a trigger failed after its run had been recorded, and before the first step was sent, the caller was told so, but the run stayed `Running` without a step. The next host that started then ran it, often beside
 the run of the repeated request, and with an empty payload if that had not been saved yet. With an idempotency key the run was closed, but not when the database was away for more than a moment.
 
-- **`runTimeoutSeconds` in the payload did this every time when it was not a number:** `"60"` and `null` were answered with a `500`. Seconds may be given as text now, and anything that is not a positive whole number is ignored, as the documentation always said.
-- **Such a run is closed as `Failed` now, also without an idempotency key.** The engine tries for two seconds, so a trigger takes that much longer to fail while the database is away.
+- **`runTimeoutSeconds` in the payload did this every time when it was not a number:** `"60"` and `null` were answered with a `500`. Seconds may be given as text now, and also in a dictionary that was read from JSON. Anything that is not a positive whole number is ignored, as the documentation always said.
+- **Such a run is closed as `Failed` now, also without an idempotency key.** The engine tries up to four times, with two seconds of waiting in all, so a trigger takes longer to fail while the database is away: by that, and by what the calls themselves take. These are up to
+  eight, where there were one to five.
   This includes a run whose write went through while the connection was cut: when the next read failed as well, the run stayed `Running` and no log line named it.
 - **A run that could not be closed keeps its idempotency key.** The repeated request is asked to come again, and gets a run of its own once the reservation has expired (`IdempotencyReservationTimeout`, 30 seconds); the first run is cancelled then.
   The key was freed at once, so the repeated request did the work, and the next host that started did it again with the first run.
+- **A run that another host has begun meanwhile goes on.** A host that starts while a trigger hangs finds its run and does the work. The trigger cancelled that run when it failed after that, or freed its key although the work was done, and the repeated request did it again. Now the key stays,
+  and the repeated request is a duplicate.
 - **A run that a host finds without its payload gets it from its own record** (EventId 5035), and is left for the next host when the storage does not answer. The record has no trigger headers: when the process ended before they were saved, they are lost.
 - **If you call `IFlowOrchestrator.TriggerAsync` yourself,** leave `TriggerContext.RunId` empty, and use the same context when you call again. A run with an id of yours is left open when the trigger fails, because the same trigger may be
   delivered again and goes on with it. With an idempotency key it is closed as before, and its id is refused from then on.

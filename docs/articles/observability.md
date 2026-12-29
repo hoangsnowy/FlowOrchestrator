@@ -210,6 +210,10 @@ LogEvents.StepLeaseLost                      = 3031   // an attempt found its le
 LogEvents.StepLeasePinFailed                 = 3032   // a loop step parked on its barrier could not make its lease permanent (2.0) — warning
 // 1013 = IdempotencyReservationTakenOver — a retry took over the key of a trigger that died before its run started (2.0).
 // 1014 = StaleReservationRunCompletionFailed — the abandoned run of that key could not be completed Failed (2.0).
+// 1003 = a run could not be recorded at once; the trigger fails, unless a second try records it (warning).
+// 1011 = a trigger failed, and its run could not be closed or its idempotency key not be freed (error).
+// 1027 = a trigger failed, and nobody knows whether its run was recorded; if it was, it can be run later, at the latest by the next host that starts (2.2) — warning.
+// 5032 = the payload of a run could not be read; its steps may run without it (warning). 5035 = it was taken from the record of the run, which has no trigger headers (2.3.2) — warning.
 // 5050–5054 = step-lease sweep and renewal (FlowStepLeaseHostedService, 2.0): 5050 an expired lease's step was
 //        redelivered (warning — a worker died holding it), 5051 that redelivery failed, 5052 the step is unknown to
 //        this host, 5053 a renewal failed (leases expire if renewals keep failing), 5054 the sweep pass failed.
@@ -225,7 +229,7 @@ LogEvents.ManifestIntegrityMismatch          = 3042   // the stored text of a ma
 LogEvents.RunBlocked                         = 3043   // a step has been parked for ParkReportAfter (2.2) — error, once per park
 LogEvents.RunUnpinned                        = 3044   // an operator released a run from its version (2.2)
 LogEvents.ParkTimedOut                       = 3049   // a run is ended because a step was parked for ParkTimeout (2.2) — warning
-// 1020, 1023, 1025–1027, 3040, 3045–3048, 5070–5075 = further pinning events: a flow is pinned, two manifests under one version name, handlers
+// 1020, 1023, 1025, 1026, 3040, 3045–3048, 5070–5075 = further pinning events: a flow is pinned, two manifests under one version name, handlers
 //        or versions missing at startup, a pin that could not be read, the sweep of parked steps. The messages say what to do.
 // 7221 = SQL Server / PostgreSQL migration: adding the columns for pinned runs waits for a transaction that uses the table; tried again (2.2).
 // 7222 = SQL Server / PostgreSQL migration: another host is creating the schema at the same time; tried again (2.2).

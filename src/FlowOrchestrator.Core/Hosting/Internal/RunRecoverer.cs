@@ -83,6 +83,9 @@ internal sealed class RunRecoverer
     /// <summary>Waits between two tries; replaced in tests.</summary>
     internal Func<TimeSpan, Task> Pause { get; init; } = Task.Delay;
 
+    /// <summary>Whether the last run could not get its payload although it was waited for. The next one is not waited for: a host with many runs would start late by two seconds for each.</summary>
+    private bool _arePayloadsAway;
+
     /// <summary>
     /// Settles finished loop barriers and re-dispatches orphaned ready steps for one run; if nothing is left to
     /// dispatch and no step is in-flight, closes the run with the canonical terminal
@@ -798,7 +801,7 @@ internal sealed class RunRecoverer
     /// <summary>The context that the steps of a run are sent with.</summary>
     /// <remarks>
     /// Also completes a trigger that ended between the record of the run and its payload. The steps read the payload from the outputs, so it is saved there.
-    /// When the storage does not answer within two seconds, the recovery of the run fails: with an empty payload its steps would do the wrong thing, and a
+    /// When the storage does not answer within two seconds (which are waited once, not for each run), the recovery of the run fails: with an empty payload its steps would do the wrong thing, and a
     /// <c>When</c> clause that reads it would skip a step for good.
     /// </remarks>
     private async Task<IExecutionContext> BuildContextAsync(FlowRunRecord run, IFlowDefinition flow)
@@ -810,10 +813,17 @@ internal sealed class RunRecoverer
             {
                 ctx.TriggerData = await _outputsRepository.GetTriggerDataAsync(run.Id).ConfigureAwait(false);
                 ctx.TriggerHeaders = await _outputsRepository.GetTriggerHeadersAsync(run.Id).ConfigureAwait(false);
+                _arePayloadsAway = false;
                 break;
             }
-            catch (Exception ex) when (StorageOutage.IsTransient(ex) && tries < StorageRetry.Pauses.Length)
+            catch (Exception ex) when (StorageOutage.IsTransient(ex) && !_arePayloadsAway)
             {
+                if (tries == StorageRetry.Pauses.Length)
+                {
+                    _arePayloadsAway = true;
+                    throw;
+                }
+
                 await Pause(StorageRetry.Pauses[tries]).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException && !StorageOutage.IsTransient(ex))
@@ -825,7 +835,18 @@ internal sealed class RunRecoverer
 
         if (ctx.TriggerData is null && !string.IsNullOrWhiteSpace(run.TriggerDataJson))
         {
-            var data = JsonSerializer.Deserialize<JsonElement>(run.TriggerDataJson);
+            JsonElement data;
+            try
+            {
+                data = JsonSerializer.Deserialize<JsonElement>(run.TriggerDataJson);
+            }
+            catch (JsonException ex)
+            {
+                // A store of the host can keep it in a form of its own, encrypted for example. The run goes on as before without a payload.
+                HostingLog.RecoveryTriggerDataUnavailable(_logger, ex, run.Id);
+                return ctx;
+            }
+
             if (data.ValueKind != JsonValueKind.Null)
             {
                 var trigger = new Trigger(run.TriggerKey ?? string.Empty, string.Empty, data);

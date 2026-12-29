@@ -146,7 +146,7 @@ A database failover or a throttled queue does not need a restart afterwards:
   expired, as after a crash, so its handler runs twice. With leases turned off it is recorded `Failed`, and so is a step with a value that the database refuses. A custom store takes part when its calls end with
   a `DbException`.
 - **A trigger whose run cannot be recorded fails** (since 2.3), and no step has run. The dashboard and the webhook endpoint answer `503` with `Retry-After` in an outage; the caller has to
-  send the request again. Hangfire and Service Bus deliver a scheduled trigger again by themselves. The in-memory runtime does not: that tick is lost, and the next one comes on time.
+  send the request again. A run that was recorded before the trigger failed is closed as `Failed` (since 2.3.2), unless another host has started meanwhile and begun it: then it goes on, and with an idempotency key the repeated request is a duplicate of it. The engine tries to close it up to four times, with two seconds of waiting in all, and each call can take as long as the database driver needs to give up. A run that is still open after that can be run later, at the latest by the next host that starts. Hangfire and Service Bus deliver a scheduled trigger again by themselves. The in-memory runtime does not: that tick is lost, and the next one comes on time.
 - **Hangfire** retries a failed job by itself. Jobs it gives up on because its own storage was unavailable are put back on
   their queue (Warning 3162).
 - **Service Bus** delivers a message again after a delay, for about two hours (Warnings 3158 and 3170). Alert on the

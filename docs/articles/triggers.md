@@ -283,7 +283,7 @@ Content-Type: application/json
 { "batchId": "BATCH-001", "runTimeoutSeconds": 900 }
 ```
 
-The value must be a positive integer (a numeric string is also accepted when the payload is a dictionary); anything else is ignored and the global default applies. Once the deadline passes the run is marked `TimedOut` — lazily when a step is dispatched after the deadline, and proactively by the sweep governed by `options.RunControl.TimeoutEnforcementInterval`.
+The value must be a positive whole number of seconds, as a number or, since 2.3.2, as text; anything else is ignored and the global default applies. Once the deadline passes the run is marked `TimedOut` — lazily when a step is dispatched after the deadline, and proactively by the sweep governed by `options.RunControl.TimeoutEnforcementInterval`.
 
 ---
 
