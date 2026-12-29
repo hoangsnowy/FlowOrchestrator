@@ -156,7 +156,7 @@ internal static partial class EngineLog
     [LoggerMessage(EventId = 1010, Level = LogLevel.Warning, Message = "Trigger rejected: flow {FlowId} ('{TriggerKey}') is disabled.")]
     public static partial void TriggerRejectedDisabledFlow(ILogger logger, Guid flowId, string triggerKey);
 
-    [LoggerMessage(EventId = 1027, Level = LogLevel.Warning, Message = "Run {RunId} could not be started, and neither could be found out whether its row was written after all. If it was, it can be run later, at the latest by the next host that starts.")]
+    [LoggerMessage(EventId = 1027, Level = LogLevel.Warning, Message = "The trigger of run {RunId} failed, and it could not be found out whether the run was recorded or begun by another host. If it is open, it can be run later, at the latest by the next host that starts.")]
     public static partial void UnstartedRunNotClosed(ILogger logger, Exception ex, Guid runId);
 
     [LoggerMessage(EventId = 3040, Level = LogLevel.Warning, Message = "Could not find out which manifest version run {RunId} is pinned to, or park its step {StepKey}. The step is delivered again in a few seconds.")]
