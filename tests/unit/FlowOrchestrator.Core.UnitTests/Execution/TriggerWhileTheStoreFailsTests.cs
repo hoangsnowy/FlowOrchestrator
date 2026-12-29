@@ -669,9 +669,132 @@ public sealed class TriggerWhileTheStoreFailsTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ARunWithAnIdOfTheCaller_IsLeftOpen_AlsoWhenNobodyHeardThatItWasRecorded(bool isPinned)
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public async Task AnOutageOfAnyLengthDuringATriggerWithAKey_TheWorkIsDoneOnce(bool isPinned, bool startsAHostFirst)
+    {
+        // Arrange - longer than the engine tries, so that a run can stay open. The key has to stay with it then: otherwise the repeated request starts a second run, and the next host that starts runs the first one, too.
+        var flow = Flow(FlowId, "1", new StepCollection { ["a"] = Work() });
+        var problems = new List<string>();
+        var isReached = true;
+
+        // Act - the store is away from every place on, for every number of calls.
+        for (var from = 0; isReached; from++)
+        {
+            for (var length = 1; length <= 16 && isReached; length++)
+            {
+                var sim = new InterleavingSim(seed: 1, yieldInStores: false) { Pinning = isPinned ? new ManifestPinningOptions { Enabled = true }.PinAll() : new() };
+                await sim.StartReplicaAsync(0, flow, recover: false);
+                var failed = new List<string>();
+                var place = -1;
+                var isWritten = false;
+                sim.ShouldFail = (call, after) =>
+                {
+                    if (call == nameof(IFlowRunStore.StartRunAsync))
+                    {
+                        if (!after && isWritten)
+                        {
+                            return true;   // a database refuses the id the second time
+                        }
+
+                        isWritten |= after;
+                    }
+
+                    if (++place < from || place >= from + length)
+                    {
+                        return false;
+                    }
+
+                    failed.Add($"{call} {(after ? "after" : "before")}");
+                    return true;
+                };
+                await Record.ExceptionAsync(() => sim.TriggerDirectlyAsync(0, Context(flow, key: Key)));
+                isReached = failed.Count > 0;
+                sim.ShouldFail = null;
+                sim.Drain(workers: 1);
+                await Record.ExceptionAsync(() => sim.TriggerDirectlyAsync(0, Context(flow, key: Key)));   // may hear that it has to come again
+                sim.Drain(workers: 1);
+                if (startsAHostFirst)
+                {
+                    await sim.StartReplicaAsync(1, flow, recover: true);
+                    sim.Drain(workers: 1);
+                }
+
+                sim.Advance(TimeSpan.FromMinutes(1));   // a reservation is taken over after 30 seconds
+                var last = await Record.ExceptionAsync(() => sim.TriggerDirectlyAsync(0, Context(flow, key: Key)));
+                sim.Drain(workers: 1);
+                await sim.StartReplicaAsync(2, flow, recover: true);
+                sim.Drain(workers: 1);
+                await sim.SweepUnsentAsync(0);   // a step that is in the ledger and never reached the queue
+                sim.Drain(workers: 1);
+                var open = (await sim.Store.GetRunsAsync()).Count(r => r.Status == "Running");
+                if ((sim.Executions.Count, open) != (1, 0) || last is not null)
+                {
+                    problems.Add($"{length} from {from} ({string.Join(", ", failed)}): done {sim.Executions.Count} times, {open} open, {last?.Message}");
+                }
+            }
+        }
+
+        // Assert
+        Assert.True(problems.Count == 0, $"{problems.Count}:{Environment.NewLine}{string.Join(Environment.NewLine, problems.Take(20))}");
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData(Key, false)]
+    [InlineData(null, true)]
+    [InlineData(Key, true)]
+    public async Task ARunThatIsClosed_IsCancelledToo_WhenNobodyHeardThatItWasRecorded(string? key, bool isPinned)
+    {
+        // Arrange - a host that has just started can have read the run while it was open, and sends its first step after it was closed.
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false) { Pinning = isPinned ? new ManifestPinningOptions { Enabled = true }.PinAll() : new() };
+        await sim.StartReplicaAsync(0, Flow(FlowId, "1", new StepCollection { ["a"] = Work() }), recover: false);
+        var reads = 0;
+        sim.ShouldFail = (call, after) => call is nameof(IFlowRunStore.StartRunAsync) or nameof(IFlowManifestPinStore.StartPinnedRunAsync) ? after : call == nameof(IFlowRunStore.GetRunAsync) && !after && reads++ < 2;
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, Guid.Empty, key));
+        sim.ShouldFail = null;
+        var closed = Assert.Single(await sim.Store.GetRunsAsync());
+
+        // Act - the step arrives
+        await sim.Dispatcher.EnqueueStepAsync(Context(sim.Flow(0), closed.Id), sim.Flow(0), new StepInstance("a", "Work") { RunId = closed.Id });
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.True((await sim.Store.GetRunControlAsync(closed.Id))?.CancelRequested);
+        Assert.Empty(sim.Executions);
+        Assert.Equal("Failed", sim.RunStatus(closed.Id));
+    }
+
+    [Fact]
+    public async Task ACallerHearsOfTheOutage_NotOfTheIdThatTheSecondWriteFindsTaken()
+    {
+        // Arrange - the endpoints answer an outage with 503 and Retry-After, and anything else with 500.
+        var sim = await StartAsync();
+        var writes = 0;
+        var reads = 0;
+        sim.FailureOf = call => call == nameof(IFlowRunStore.StartRunAsync) && writes == 2 ? new InvalidOperationException("duplicate key") : new SimulatedOutage(call);
+        sim.ShouldFail = (call, after) => call switch
+        {
+            nameof(IFlowRunStore.StartRunAsync) => after || ++writes == 2,
+            nameof(IFlowRunStore.GetRunAsync) => !after && reads++ < 2,
+            _ => false
+        };
+
+        // Act
+        var error = await Record.ExceptionAsync(() => sim.TriggerDirectlyAsync(0, Guid.Empty));
+
+        // Assert
+        Assert.Equal(2, writes);
+        Assert.IsType<SimulatedOutage>(error);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ARunWithAnIdOfTheCaller_IsLeftOpen_AlsoWhenNobodyHeardThatItWasRecorded(bool isPinned, bool secondWriteFindsTheRun)
     {
         // Arrange - the write went through, and neither its answer nor a read came back.
         var sim = new InterleavingSim(seed: 1, yieldInStores: false) { Pinning = isPinned ? new ManifestPinningOptions { Enabled = true }.PinAll() : new() };
@@ -681,7 +804,7 @@ public sealed class TriggerWhileTheStoreFailsTests
         var reads = 0;
         sim.ShouldFail = (call, after) => call switch
         {
-            nameof(IFlowRunStore.StartRunAsync) or nameof(IFlowManifestPinStore.StartPinnedRunAsync) => after || writes++ > 0,
+            nameof(IFlowRunStore.StartRunAsync) or nameof(IFlowManifestPinStore.StartPinnedRunAsync) => after ? writes == 1 : ++writes > 1 && !secondWriteFindsTheRun,
             nameof(IFlowRunStore.GetRunAsync) => !after && reads++ < 2,
             _ => false
         };

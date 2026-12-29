@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Execution.Internal;
@@ -179,9 +180,9 @@ internal sealed partial class FlowOrchestratorEngine
                 {
                     isLeftOpen.Value = !await AbandonUnstartedRunAsync(triggerContext, registeredIdempotencyKey ? idempotencyKey : null, isLogged).ConfigureAwait(false);
                 }
-                else if (registeredIdempotencyKey)
+                else if (registeredIdempotencyKey && !isLeftOpen.Value)
                 {
-                    // The run's id may be another run's, which is not to be cancelled.
+                    // Not while the run may still be open: the next host that starts would run it beside that of the repeated request. The key stays with it, until its reservation has expired and the run is cancelled.
                     await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey!).ConfigureAwait(false);
                 }
 
@@ -474,6 +475,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="triggerContext">The failed trigger; its run id is the one the key points at.</param>
     /// <param name="idempotencyKey">The key this trigger registered, or <see langword="null"/>.</param>
     /// <param name="isLogged">Whether the log says that the run has started; then it says how it ended, too.</param>
+    /// <param name="tries">How many of the tries are used up.</param>
     /// <returns><see langword="false"/> when the run may still be open.</returns>
     /// <remarks>
     /// <para>
@@ -496,14 +498,14 @@ internal sealed partial class FlowOrchestratorEngine
     /// that cannot be closed by then is started by the next host that starts.
     /// </para>
     /// </remarks>
-    private async Task<bool> AbandonUnstartedRunAsync(ITriggerContext triggerContext, string? idempotencyKey, bool isLogged)
+    private async Task<bool> AbandonUnstartedRunAsync(ITriggerContext triggerContext, string? idempotencyKey, bool isLogged, int tries = 0)
     {
         var runId = triggerContext.RunId;
         Exception? last = null;
         var isCancelled = false;
         var isClosed = false;
         var isOurs = false;   // a worker that was faster has said itself how the run ended
-        for (var tries = 0; !isCancelled || !isClosed; tries++)
+        for (; !isCancelled || !isClosed; tries++)
         {
             isCancelled = isCancelled || await TryAsync(CancelAsync).ConfigureAwait(false);
 
@@ -511,6 +513,9 @@ internal sealed partial class FlowOrchestratorEngine
             if (!isClosed && (isCancelled || tries > 0))
             {
                 isClosed = await TryAsync(async () => isOurs = await _runStore.CompleteRunIfActiveAsync(runId, StepStatus.Failed.ToString()).ConfigureAwait(false)).ConfigureAwait(false);
+
+                // The store is there again, and this can be the last try. Without the cancel, a step that the queue took although it reported a failure would run beside the repeated request.
+                isCancelled = isCancelled || (isClosed && await TryAsync(CancelAsync).ConfigureAwait(false));
             }
 
             if (tries == StorageRetry.Pauses.Length)
@@ -635,17 +640,19 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="triggerDataJson">Its payload.</param>
     /// <param name="closesOnFailure">Whether to close a run that is there although this fails.</param>
     /// <param name="isLeftOpen">Set when such a run could not be closed.</param>
-    /// <exception cref="InvalidOperationException">The id belongs to a run of another flow.</exception>
+    /// <exception cref="InvalidOperationException">The id belongs to a run of another flow, or to one that was closed before it had begun.</exception>
     private async Task StartUnpinnedRunAsync(ITriggerContext triggerContext, string? triggerDataJson, bool closesOnFailure, StrongBox<bool> isLeftOpen)
     {
+        Exception first;
         try
         {
             await StartAsync().ConfigureAwait(false);
             return;
         }
-        catch (Exception first)
+        catch (Exception ex)
         {
             // Any failure, cancellation included: no token was passed.
+            first = ex;
             EngineLog.RunStartTrackingFailed(_logger, first);
         }
 
@@ -658,12 +665,18 @@ internal sealed partial class FlowOrchestratorEngine
         {
             await StartAsync().ConfigureAwait(false);
         }
-        catch (Exception)
+        catch (Exception second)
         {
             // Rethrown unless the run is there.
             if (!await IsThereAsync().ConfigureAwait(false))
             {
-                isLeftOpen.Value = closesOnFailure && !await CloseRunThatMayHaveStartedAsync(triggerContext.RunId, triggerContext.Flow.Id).ConfigureAwait(false);
+                isLeftOpen.Value = closesOnFailure && !await CloseRunThatMayHaveStartedAsync(triggerContext).ConfigureAwait(false);
+                if (StorageOutage.IsTransient(first) && !StorageOutage.IsTransient(second))
+                {
+                    // When the first write has gone through, a database refuses the id. The caller has to hear of the outage, not of that: an endpoint answers it with 503.
+                    ExceptionDispatchInfo.Throw(first);
+                }
+
                 throw;
             }
         }
@@ -754,7 +767,7 @@ internal sealed partial class FlowOrchestratorEngine
             catch (Exception)
             {
                 // Catch-and-rethrow: never swallowed.
-                isLeftOpen.Value = closesOnFailure && !await CloseRunThatMayHaveStartedAsync(run.RunId, run.FlowId, run.ManifestHash).ConfigureAwait(false);
+                isLeftOpen.Value = closesOnFailure && !await CloseRunThatMayHaveStartedAsync(triggerContext, run.ManifestHash).ConfigureAwait(false);
                 throw;
             }
         }
@@ -771,7 +784,7 @@ internal sealed partial class FlowOrchestratorEngine
             catch (Exception)
             {
                 // Catch-and-rethrow: never swallowed.
-                isLeftOpen.Value = closesOnFailure && !await CloseRunThatMayHaveStartedAsync(run.RunId, run.FlowId, run.ManifestHash).ConfigureAwait(false);
+                isLeftOpen.Value = closesOnFailure && !await CloseRunThatMayHaveStartedAsync(triggerContext, run.ManifestHash).ConfigureAwait(false);
                 throw;
             }
 
@@ -788,28 +801,30 @@ internal sealed partial class FlowOrchestratorEngine
     }
 
     /// <summary>
-    /// Fails a run whose creation was reported as failed twice, if it is there and has not begun. Otherwise startup recovery would start it later, although
+    /// Cancels and fails a run whose creation was reported as failed twice, if it is there and has not begun. Otherwise startup recovery would start it later, although
     /// the caller has heard that the trigger failed. Best-effort.
     /// </summary>
-    /// <param name="runId">The run.</param>
-    /// <param name="flowId">The flow it has to belong to.</param>
-    /// <param name="manifestHash">The version it has to be pinned to; <see langword="null"/> for a run that is not pinned.</param>
+    /// <param name="triggerContext">The trigger. Its idempotency key is not released here.</param>
+    /// <param name="manifestHash">The version the run has to be pinned to; <see langword="null"/> for a run that is not pinned.</param>
     /// <returns><see langword="false"/> when the run may still be open.</returns>
     /// <remarks>Tries for two seconds: what cut the connection is often a failover, which takes a moment.</remarks>
-    private async Task<bool> CloseRunThatMayHaveStartedAsync(Guid runId, Guid flowId, string? manifestHash = null)
+    private async Task<bool> CloseRunThatMayHaveStartedAsync(ITriggerContext triggerContext, string? manifestHash = null)
     {
-        for (var tries = 0; ; tries++)
+        var runId = triggerContext.RunId;
+        var tries = 0;
+        for (var isKnown = false; !isKnown; tries += isKnown ? 0 : 1)
         {
             try
             {
-                if ((manifestHash is null || (await _pinStore!.GetRunPinAsync(runId).ConfigureAwait(false)).ManifestHash == manifestHash)
-                    && (await _runStore.GetRunAsync(runId).ConfigureAwait(false))?.FlowId == flowId
-                    && !await HasStartedWorkAsync(runId).ConfigureAwait(false))
+                if ((manifestHash is not null && (await _pinStore!.GetRunPinAsync(runId).ConfigureAwait(false)).ManifestHash != manifestHash)
+                    || (await _runStore.GetRunAsync(runId).ConfigureAwait(false))?.FlowId != triggerContext.Flow.Id
+                    || await HasStartedWorkAsync(runId).ConfigureAwait(false))
                 {
-                    await _runStore.CompleteRunIfActiveAsync(runId, StepStatus.Failed.ToString()).ConfigureAwait(false);
+                    // Not there, another run, or one that somebody has begun.
+                    return true;
                 }
 
-                return true;
+                isKnown = true;
             }
             // Any failure, a driver's own cancellation included: no token was passed, and it must not hide the failure of the trigger.
             catch (Exception ex) when (ex is not null)
@@ -823,6 +838,9 @@ internal sealed partial class FlowOrchestratorEngine
                 await Pause(StorageRetry.Pauses[tries]).ConfigureAwait(false);
             }
         }
+
+        // With the tries that are left. Closing it is not enough: a host that has started just now may have read it as open, and sends its first step.
+        return await AbandonUnstartedRunAsync(triggerContext, idempotencyKey: null, isLogged: false, tries).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
