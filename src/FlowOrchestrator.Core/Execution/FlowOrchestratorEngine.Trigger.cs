@@ -105,16 +105,19 @@ internal sealed partial class FlowOrchestratorEngine
             var hasRun = false;
             try
             {
+                // A run with an id of the caller and no key stays open when it cannot be started, as in the handler below.
+                var closesOnFailure = isOwnRunId || registeredIdempotencyKey;
+
                 // As the outputs repository stores it: recovery and a re-run take the payload from the record of the run.
                 var triggerDataJson = triggerContext.Trigger.Data is null or JsonElement ? SafeSerialize(triggerContext.Trigger.Data) : JsonSerializer.Serialize(triggerContext.Trigger.Data, WebJsonOptions);
 
                 if (pinned is null)
                 {
-                    await StartUnpinnedRunAsync(triggerContext, triggerDataJson, isLeftOpen).ConfigureAwait(false);
+                    await StartUnpinnedRunAsync(triggerContext, triggerDataJson, closesOnFailure, isLeftOpen).ConfigureAwait(false);
                 }
                 else
                 {
-                    await StartPinnedRunAsync(triggerContext, pinned, triggerDataJson, isLeftOpen).ConfigureAwait(false);
+                    await StartPinnedRunAsync(triggerContext, pinned, triggerDataJson, closesOnFailure, isLeftOpen).ConfigureAwait(false);
                 }
 
                 hasRun = true;
@@ -626,9 +629,14 @@ internal sealed partial class FlowOrchestratorEngine
     /// <remarks>
     /// A write that reports a failure may have gone through, and a runtime can deliver a trigger again whose run was created the first time. So the run is looked for before
     /// the write is made once more, and after that. No more reads than before when the write succeeds.
+    /// A read that fails says nothing about the run: then the write is made again, and at the end the run is closed. It must not end the trigger past that.
     /// </remarks>
+    /// <param name="triggerContext">The trigger.</param>
+    /// <param name="triggerDataJson">Its payload.</param>
+    /// <param name="closesOnFailure">Whether to close a run that is there although this fails.</param>
+    /// <param name="isLeftOpen">Set when such a run could not be closed.</param>
     /// <exception cref="InvalidOperationException">The id belongs to a run of another flow.</exception>
-    private async Task StartUnpinnedRunAsync(ITriggerContext triggerContext, string? triggerDataJson, StrongBox<bool> isLeftOpen)
+    private async Task StartUnpinnedRunAsync(ITriggerContext triggerContext, string? triggerDataJson, bool closesOnFailure, StrongBox<bool> isLeftOpen)
     {
         try
         {
@@ -655,7 +663,7 @@ internal sealed partial class FlowOrchestratorEngine
             // Rethrown unless the run is there.
             if (!await IsThereAsync().ConfigureAwait(false))
             {
-                isLeftOpen.Value = !await CloseRunThatMayHaveStartedAsync(triggerContext.RunId, triggerContext.Flow.Id).ConfigureAwait(false);
+                isLeftOpen.Value = closesOnFailure && !await CloseRunThatMayHaveStartedAsync(triggerContext.RunId, triggerContext.Flow.Id).ConfigureAwait(false);
                 throw;
             }
         }
@@ -672,11 +680,14 @@ internal sealed partial class FlowOrchestratorEngine
         async Task<bool> IsThereAsync()
         {
             FlowRunRecord? run;
+            var wasClosed = false;
             try
             {
                 run = await _runStore.GetRunAsync(triggerContext.RunId).ConfigureAwait(false);
+                wasClosed = run?.FlowId == triggerContext.Flow.Id && await WasClosedBeforeItBeganAsync(run).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            // Any failure, a driver's own cancellation included: no token was passed.
+            catch (Exception ex) when (ex is not null)
             {
                 EngineLog.RunStartTrackingFailed(_logger, ex);
                 return false;
@@ -687,37 +698,33 @@ internal sealed partial class FlowOrchestratorEngine
                 throw new InvalidOperationException($"Run {run.Id} exists already, and belongs to another flow. Nothing was started.");
             }
 
-            if (run is null)
-            {
-                return false;
-            }
-
-            await ThrowIfClosedBeforeItBeganAsync(run).ConfigureAwait(false);
-            return true;
+            return wasClosed ? throw ClosedBeforeItBegan(run!) : run is not null;
         }
     }
 
     /// <summary>
-    /// Refuses a trigger with a fixed id that a runtime delivers again, and whose run was closed when it failed the first time: nobody would look after the steps of a closed run.
+    /// Whether a run was closed when its trigger failed the first time. A runtime can deliver a trigger with a fixed id again, which is refused then: nobody would look after the steps of a closed run.
     /// </summary>
-    /// <exception cref="InvalidOperationException">The run was closed before it had begun.</exception>
-    private async Task ThrowIfClosedBeforeItBeganAsync(FlowRunRecord? run)
-    {
+    /// <remarks>One or two reads, each of which can fail.</remarks>
+    private async Task<bool> WasClosedBeforeItBeganAsync(FlowRunRecord run)
         // An abandoned run can still be Running, when it could be cancelled and not closed any more.
-        if (run is not null
-            && (await IsAbandonedAsync(run.Id).ConfigureAwait(false)
-                || (run.Status != nameof(StepStatus.Running) && !await HasStartedWorkAsync(run.Id).ConfigureAwait(false))))
-        {
-            throw new InvalidOperationException($"Run {run.Id} was closed as {run.Status} before it had begun. Nothing was started.");
-        }
-    }
+        => await IsAbandonedAsync(run.Id).ConfigureAwait(false)
+            || (run.Status != nameof(StepStatus.Running) && !await HasStartedWorkAsync(run.Id).ConfigureAwait(false));
+
+    private static InvalidOperationException ClosedBeforeItBegan(FlowRunRecord run)
+        => new($"Run {run.Id} was closed as {run.Status} before it had begun. Nothing was started.");
 
     /// <summary>Creates the run with its pin. A failure here fails the trigger: without its row, the run would have lost its pin.</summary>
     /// <remarks>
     /// A write that reports a failure may have gone through, so it is made once more: the store tells whether the run is there already.
     /// </remarks>
+    /// <param name="triggerContext">The trigger.</param>
+    /// <param name="view">The version.</param>
+    /// <param name="triggerDataJson">The payload.</param>
+    /// <param name="closesOnFailure">Whether to close a run that is there although this fails.</param>
+    /// <param name="isLeftOpen">Set when such a run could not be closed.</param>
     /// <exception cref="InvalidOperationException">The id belongs to another run.</exception>
-    private async Task StartPinnedRunAsync(ITriggerContext triggerContext, PinnedFlowDefinition view, string? triggerDataJson, StrongBox<bool> isLeftOpen)
+    private async Task StartPinnedRunAsync(ITriggerContext triggerContext, PinnedFlowDefinition view, string? triggerDataJson, bool closesOnFailure, StrongBox<bool> isLeftOpen)
     {
         var run = new PinnedRunStart
         {
@@ -747,7 +754,7 @@ internal sealed partial class FlowOrchestratorEngine
             catch (Exception)
             {
                 // Catch-and-rethrow: never swallowed.
-                isLeftOpen.Value = !await CloseRunThatMayHaveStartedAsync(run.RunId, run.FlowId, run.ManifestHash).ConfigureAwait(false);
+                isLeftOpen.Value = closesOnFailure && !await CloseRunThatMayHaveStartedAsync(run.RunId, run.FlowId, run.ManifestHash).ConfigureAwait(false);
                 throw;
             }
         }
@@ -755,18 +762,23 @@ internal sealed partial class FlowOrchestratorEngine
         if (result == PinnedRunStartResult.AlreadyStarted)
         {
             FlowRunRecord? existing;
+            bool wasClosed;
             try
             {
                 existing = await _runStore.GetRunAsync(run.RunId).ConfigureAwait(false);
+                wasClosed = existing is not null && await WasClosedBeforeItBeganAsync(existing).ConfigureAwait(false);
             }
             catch (Exception)
             {
                 // Catch-and-rethrow: never swallowed.
-                isLeftOpen.Value = !await CloseRunThatMayHaveStartedAsync(run.RunId, run.FlowId, run.ManifestHash).ConfigureAwait(false);
+                isLeftOpen.Value = closesOnFailure && !await CloseRunThatMayHaveStartedAsync(run.RunId, run.FlowId, run.ManifestHash).ConfigureAwait(false);
                 throw;
             }
 
-            await ThrowIfClosedBeforeItBeganAsync(existing).ConfigureAwait(false);
+            if (wasClosed)
+            {
+                throw ClosedBeforeItBegan(existing!);
+            }
         }
 
         if (result == PinnedRunStartResult.RunIdInUse)

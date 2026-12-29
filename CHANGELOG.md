@@ -70,6 +70,7 @@ the run of the repeated request, and with an empty payload if that had not been 
 
 - **`runTimeoutSeconds` in the payload did this every time when it was not a number:** `"60"` and `null` were answered with a `500`. Seconds may be given as text now, and anything that is not a positive whole number is ignored, as the documentation always said.
 - **Such a run is closed as `Failed` now, also without an idempotency key.** The engine tries for two seconds, so a trigger takes that much longer to fail while the database is away.
+  This includes a run whose write went through while the connection was cut: when the next read failed as well, the run stayed `Running` and no log line named it (in 2.3.0 and 2.3.1; found by the stress harness on PostgreSQL).
 - **A run that a host finds without its payload gets it from its own record** (EventId 5035), and is left for the next host when the storage does not answer. The record has no trigger headers: when the process ended before they were saved, they are lost.
 - **If you call `IFlowOrchestrator.TriggerAsync` yourself,** leave `TriggerContext.RunId` empty, and use the same context when you call again. A run with an id of yours is left open when the trigger fails, because the same trigger may be
   delivered again and goes on with it. With an idempotency key it is closed as before, and its id is refused from then on.
@@ -127,12 +128,14 @@ the override was changed on one host and removed on another, the schedule could 
 A queue `flow-cron-triggers` that you have created yourself should have duplicate detection, as the one that the runtime creates; see [Configuration](docs/articles/configuration.md).
 
 With `PersistOverrides = false`, the list of schedules shows the cron that a job really has, and pause and resume do not bring back an override from before the last restart.
+A new cron for a schedule that was paused before the restart, and that the restart has started again, now applies. The answer was 200, and the schedule went on with the old cron.
 
 ### Fixed — smaller things that did not do what the documentation says
 
 - **"Send signal" in the dashboard** used the name as it is written in the manifest. With an expression, or without a name, nobody waited for that. The new endpoint `GET /flows/api/runs/{runId}/signals` lists the signals that a run waits for.
 - **`IExecutionContext.PrincipalId`** is the user who has started or re-run a flow in the dashboard. It was always `null`. It is not stored with the run, so it is `null` again after a retry, a signal or a recovery.
 - **`AddFlowOrchestratorHealthChecks(failureStatus: …)`** was ignored.
+- **A schedule id with its GUID in upper case**, sent to `/flows/api/schedules/{jobId}/…`, means the same schedule. A new cron or a resume made a second schedule beside the first, and both fired.
 - **The payload of a signal** had no size limit. `WebhookSecurityOptions.MaxBodyBytes` (1 MiB) applies to it now, as to the payload of a trigger; a larger one gets `413`.
 - **A storage backend of your own without `IFlowSignalStore`** did not start in Development. Only `WaitForSignal` steps fail there now.
 - **PostgreSQL: a host whose account may not create tables** did not start, although the schema was complete. The [production checklist](docs/articles/production-checklist.md#owning-ddl-changes) has the rights that it needs.

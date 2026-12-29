@@ -1,5 +1,6 @@
 using System.Text.Json;
 using FlowOrchestrator.Core.Abstractions;
+using FlowOrchestrator.Core.Configuration;
 using FlowOrchestrator.Core.Execution;
 using FlowOrchestrator.Core.Storage;
 using static FlowOrchestrator.Core.Tests.Execution.ManifestDeployHarness;
@@ -541,6 +542,82 @@ public sealed class TriggerWhileTheStoreFailsTests
         Assert.Equal((false, Guid.Empty), (context.EntryStepsStarted, context.RunId));
     }
 
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData(Key, false)]
+    [InlineData(null, true)]
+    [InlineData(Key, true)]
+    public async Task AnyTwoCallsOfATriggerFail_NoRunIsLeftOpen_AndTheSameRequestRunsOnce(string? key, bool isPinned)
+    {
+        // Arrange - a connection that is cut again and again. The stress harness found a run that stayed Running without a step: its write had gone through, its row was read, and the read after that failed.
+        var problems = new List<string>();
+        var pairs = 0;
+
+        // Act - every two places at which a call can fail, before or after its effect, until there is no such place any more.
+        var reached = 2;
+        for (var first = 0; reached > 0; first++)
+        {
+            reached = 2;
+            for (var second = first + 1; reached == 2; second++)
+            {
+                (reached, var problem) = await TriggerWithFailuresAsync(key, isPinned, first, second);
+                pairs++;
+                if (problem is not null)
+                {
+                    problems.Add(problem);
+                }
+            }
+        }
+
+        // Assert
+        Assert.True(problems.Count == 0, $"{problems.Count} of {pairs}:{Environment.NewLine}{string.Join(Environment.NewLine, problems.Take(20))}");
+        Assert.InRange(pairs, 50, int.MaxValue);
+    }
+
+    /// <summary>Triggers a run while the calls at some places fail, and sends the request again if it was refused.</summary>
+    /// <returns>How many of the places the trigger came to, and what is wrong at the end.</returns>
+    private static async Task<(int Reached, string? Problem)> TriggerWithFailuresAsync(string? key, bool isPinned, params int[] places)
+    {
+        var flow = Flow(FlowId, "1", new StepCollection { ["a"] = Work() });
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false) { Pinning = isPinned ? new ManifestPinningOptions { Enabled = true }.PinAll() : new() };
+        await sim.StartReplicaAsync(0, flow, recover: false);
+        var failed = new List<string>();
+        var place = -1;
+        var isWritten = false;
+        sim.ShouldFail = (call, after) =>
+        {
+            if (call == nameof(IFlowRunStore.StartRunAsync))
+            {
+                if (!after && isWritten)
+                {
+                    return true;   // a database refuses the id the second time
+                }
+
+                isWritten |= after;
+            }
+
+            if (!places.Contains(++place))
+            {
+                return false;
+            }
+
+            failed.Add($"{call} {(after ? "after" : "before")}");
+            return true;
+        };
+        var error = await Record.ExceptionAsync(() => sim.TriggerDirectlyAsync(0, Context(flow, key: key)));
+        sim.ShouldFail = null;
+        sim.Drain(workers: 1);
+        var open = (await sim.Store.GetRunsAsync()).Count(r => r.Status == "Running");
+        if (error is not null)
+        {
+            await sim.TriggerDirectlyAsync(0, Context(flow, key: key));
+            sim.Drain(workers: 1);
+        }
+
+        var succeeded = (await sim.Store.GetRunsAsync()).Count(r => r.Status == "Succeeded");
+        return (failed.Count, (open, succeeded) == (0, 1) ? null : $"{string.Join(", ", failed)}: {open} open, {succeeded} succeeded");
+    }
+
     [Fact]
     public async Task ATriggerOfADisabledFlow_LeavesNoIdBehind()
     {
@@ -588,6 +665,36 @@ public sealed class TriggerWhileTheStoreFailsTests
 
         // Assert
         Assert.Equal((runId, "Succeeded"), (again.RunId, sim.RunStatus(runId)));
+        Assert.Single(sim.Executions);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARunWithAnIdOfTheCaller_IsLeftOpen_AlsoWhenNobodyHeardThatItWasRecorded(bool isPinned)
+    {
+        // Arrange - the write went through, and neither its answer nor a read came back.
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false) { Pinning = isPinned ? new ManifestPinningOptions { Enabled = true }.PinAll() : new() };
+        await sim.StartReplicaAsync(0, Flow(FlowId, "1", new StepCollection { ["a"] = Work() }), recover: false);
+        var runId = Guid.NewGuid();
+        var writes = 0;
+        var reads = 0;
+        sim.ShouldFail = (call, after) => call switch
+        {
+            nameof(IFlowRunStore.StartRunAsync) or nameof(IFlowManifestPinStore.StartPinnedRunAsync) => after || writes++ > 0,
+            nameof(IFlowRunStore.GetRunAsync) => !after && reads++ < 2,
+            _ => false
+        };
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, runId));
+        var left = sim.RunStatus(runId);
+        sim.ShouldFail = static (call, after) => call == nameof(IFlowRunStore.StartRunAsync) && !after;   // a database refuses the id the second time
+
+        // Act - the job is delivered again.
+        var again = await sim.TriggerDirectlyAsync(0, runId);
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.Equal(("Running", runId, "Succeeded"), (left, again.RunId, sim.RunStatus(runId)));
         Assert.Single(sim.Executions);
     }
 
