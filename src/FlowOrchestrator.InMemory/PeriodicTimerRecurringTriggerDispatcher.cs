@@ -36,6 +36,9 @@ internal sealed partial class PeriodicTimerRecurringTriggerDispatcher
 
     private PeriodicTimer? _timer;
     private Task? _loop;
+
+    // Cancelled when the host stops, and never disposed. A container disposes this object once for each service that it is
+    // registered as, and cancelling a disposed source throws. Without a timer or a wait handle there is nothing in it to free.
     private CancellationTokenSource? _cts;
 
     /// <summary>Initialises the dispatcher with required services. <paramref name="telemetry"/> is optional — when omitted, cron-lag metrics are not emitted.</summary>
@@ -76,11 +79,7 @@ internal sealed partial class PeriodicTimerRecurringTriggerDispatcher
     }
 
     /// <inheritdoc/>
-    public async ValueTask DisposeAsync()
-    {
-        await StopAsync(CancellationToken.None).ConfigureAwait(false);
-        _cts?.Dispose();
-    }
+    public ValueTask DisposeAsync() => new(StopAsync(CancellationToken.None));
 
     /// <inheritdoc/>
     public void Dispose()
@@ -89,7 +88,6 @@ internal sealed partial class PeriodicTimerRecurringTriggerDispatcher
         // Dispose path: any exception (incl. OCE) must not break shutdown.
         try { StopAsync(CancellationToken.None).GetAwaiter().GetResult(); }
         catch (Exception ex) when (ex is not null) { /* swallow on shutdown */ }
-        _cts?.Dispose();
     }
 
     private async Task RunLoopAsync(CancellationToken ct)

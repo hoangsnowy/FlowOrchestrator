@@ -138,6 +138,8 @@ A new cron for a schedule that was paused before the restart, and that the resta
 
 ### Fixed — smaller things that did not do what the documentation says
 
+- **A host on .NET 10 with `UseInMemoryRuntime()`** ended every clean stop with an unhandled `ObjectDisposedException` and an exit code that means failure. The container did not dispose the rest of its services then, so an exporter could lose its last
+  traces or logs. Hosts on .NET 11 stopped cleanly.
 - **"Send signal" in the dashboard** used the name as it is written in the manifest. With an expression, or without a name, nobody waited for that. The new endpoint `GET /flows/api/runs/{runId}/signals` lists the signals that a run waits for.
 - **`IExecutionContext.PrincipalId`** is the user who has started or re-run a flow in the dashboard. It was always `null`. It is not stored with the run, so it is `null` again after a retry, a signal or a recovery.
 - **`AddFlowOrchestratorHealthChecks(failureStatus: …)`** was ignored.
