@@ -257,6 +257,34 @@ public sealed class HmacSignatureVerifier : IWebhookSignatureVerifier
         return true;
     }
 
+    /// <summary>
+    /// Whether a signature over the URL and the form fields covers the body. The fields of a form are signed. For any other body, Twilio puts the hash of it into the URL as <c>bodySHA256</c>.
+    /// </summary>
+    /// <remarks>
+    /// A hash that is there is compared with any body, also with none and with a form: such a URL was signed for one body, and whoever has seen it could start runs with an empty one otherwise.
+    /// It may be there twice, and other parameters may follow it: Twilio has been seen to send both.
+    /// </remarks>
+    private static bool IsBodyCovered(string url, WebhookSignatureContext context)
+    {
+        // The signed text has no separators, so the fields of a signed form can be moved into the URL, with any body beside them. The text of a message
+        // can even have a hash in it, as its sender likes. Among the fields of a message or call is always the account: no URL has it like that.
+        if (url.AsSpan().HasDigitsAfter("AccountSidAC", 32))
+            return false;
+
+        var query = url.IndexOf('?', StringComparison.Ordinal);
+        if (query < 0 || !Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(url[query..]).TryGetValue("bodySHA256", out var hashes))
+        {
+            // The other way round, the hash of a signed URL can be moved into a form that gives the same text.
+            return context.FormFields is { Count: > 0 } fields
+                ? !Encoding.UTF8.GetString(SignedPayloadBuilder.UrlPlusSortedForm(url, fields)).AsSpan().HasDigitsAfter("bodySHA256=", 64)
+                : context.Body.IsEmpty;
+        }
+
+        // The caller knows both sides, so there is nothing that the time of the comparison could tell.
+        var hashOfBody = Convert.ToHexString(SHA256.HashData(context.Body.Span));
+        return hashes.Count > 0 && hashes.All(hash => string.Equals(hash, hashOfBody, StringComparison.OrdinalIgnoreCase));
+    }
+
     private bool TryBuildSignedPayload(
         WebhookSignatureContext context,
         WebhookSignatureSpec spec,
@@ -301,6 +329,11 @@ public sealed class HmacSignatureVerifier : IWebhookSignatureVerifier
                 if (string.IsNullOrEmpty(context.AbsoluteUrl))
                 {
                     failure = WebhookSignatureFailureReason.AbsoluteUrlRequired;
+                    return false;
+                }
+                if (!IsBodyCovered(context.AbsoluteUrl, context))
+                {
+                    failure = WebhookSignatureFailureReason.DigestMismatch;
                     return false;
                 }
                 payload = SignedPayloadBuilder.UrlPlusSortedForm(
@@ -386,5 +419,22 @@ public sealed class HmacSignatureVerifier : IWebhookSignatureVerifier
         {
             return false;
         }
+    }
+}
+
+/// <summary>Looks for the account or the hash of Twilio in a signed text.</summary>
+file static class SignedTextExtensions
+{
+    /// <summary>Whether the text has <paramref name="word"/> and that many hexadecimal digits after it, at any place. O(length of the text).</summary>
+    public static bool HasDigitsAfter(this ReadOnlySpan<char> text, string word, int digits)
+    {
+        for (var at = text.IndexOf(word, StringComparison.OrdinalIgnoreCase); at >= 0; at = text.IndexOf(word, StringComparison.OrdinalIgnoreCase))
+        {
+            text = text[(at + word.Length)..];
+            if (text.Length >= digits && !text[..digits].ContainsAnyExcept("0123456789abcdefABCDEF"))
+                return true;
+        }
+
+        return false;
     }
 }

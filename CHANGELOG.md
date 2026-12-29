@@ -36,6 +36,8 @@ A trigger with an input that is set twice in different spellings answers `500` i
 - Callers behind a proxy that appends the port in `X-Forwarded-For`, as Azure Application Gateway does. The rules were applied to the address of the proxy.
 - A `webhookSecret` or IP list in a manifest that was read from JSON, and a `webhookSecret` in another case or given as a number. All of them were ignored.
 - A blank `webhookHmacKey` or `webhookHmacKeyPrevious` beside a scheme. A signature made with that blank text was accepted.
+- The body of a webhook with the scheme `Twilio`, or `Custom` with the strategy `UrlPlusSortedForm`. For JSON, Twilio signs the URL, with the hash of the body in it, and nobody compared the hash. A body without `bodySHA256` in the URL is refused,
+  and so is any other body than the one of the hash. (Forms, as Twilio sends them for messages and calls, are answered with `400` by 1.x, as before. The page about webhook hardening said otherwise. 2.0 and later read them.)
 
 ### Security — viewers could read what the dashboard masks
 

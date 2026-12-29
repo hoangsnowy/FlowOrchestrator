@@ -195,15 +195,29 @@ Inputs = new Dictionary<string, object?>
 
 ### Twilio (`X-Twilio-Signature`)
 
-SHA-1 base64 over `{absoluteUrl}{sortedFormParams}`. Twilio sends
-`application/x-www-form-urlencoded`, not JSON — make sure your reverse
-proxy preserves the form body verbatim. Twilio and `GitHubLegacy` are the two
-built-in schemes that require `AllowLegacySha1 = true` (both sign with HMAC-SHA1).
+SHA-1 base64 over `{absoluteUrl}{sortedFormParams}`. Twilio and `GitHubLegacy`
+are the two built-in schemes that require `AllowLegacySha1 = true` (both sign
+with HMAC-SHA1).
+
+> [!IMPORTANT]
+> **The webhook endpoint of 1.x reads JSON only.** Twilio sends messages and calls as
+> `application/x-www-form-urlencoded`: such a delivery gets `400 Invalid JSON payload.`,
+> whatever its signature is. FlowOrchestrator 2.0 and later read forms.
+
+For a JSON body Twilio signs the URL, with the hash of the body in it (`bodySHA256`).
+Since 1.34.10 the verifier compares that hash with the body, and refuses a body when the
+URL has no hash. The same applies to a `Custom` scheme with the strategy `UrlPlusSortedForm`.
+Make sure that your reverse proxy passes on both the URL and the body as they came.
+
+Keep the header `X-Twilio-Signature` out of the logs of the proxy: whoever sees the signature of
+one delivery may be able to make another request that it fits, because Twilio does not separate
+the URL from the fields of a form when it signs them. FlowOrchestrator stores it with the other
+headers of a delivery; the dashboard shows it to operators and masks it for viewers.
 
 ```csharp
 Inputs = new Dictionary<string, object?>
 {
-    ["webhookSlug"] = "twilio-sms",
+    ["webhookSlug"] = "twilio-events",
     ["webhookHmacKey"] = "<Auth Token from Twilio console>",
     ["webhookSignatureScheme"] = "Twilio",
 }
@@ -213,9 +227,13 @@ Inputs = new Dictionary<string, object?>
 
 Same shape — set `webhookSignatureScheme` to the exact enum name
 (`"MicrosoftTeams"`, no space). Names are matched case-insensitively but must
-otherwise be exact: an unrecognised name resolves to no spec and the signature
-gate is skipped silently, with no error. See `PartnerSchemeRegistry` for the
+otherwise be exact: an unrecognised name is rejected as described above
+(`signature_scheme_unknown`). See `PartnerSchemeRegistry` for the
 exact spec each one resolves to.
+
+`MicrosoftTeams` cannot be verified by 1.x: the signature is in the `Authorization`
+header, which the endpoint removes before the check, so `Enforce` refuses every
+delivery. FlowOrchestrator 2.0 and later verify it.
 
 ### Mailgun (body-resident signature)
 
