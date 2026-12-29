@@ -217,7 +217,9 @@ public sealed class WebhookUncheckedKeyTests
         { 48151623, "48151623" },
         { JsonSerializer.Deserialize<JsonElement>("48151623"), "48151623" },
         { JsonSerializer.Deserialize<JsonElement>("12345678901234567890"), "12345678901234567890" },
+        { JsonSerializer.Deserialize<JsonElement>("123456789012345678901234567890"), "123456789012345678901234567890" },
         { JsonSerializer.Deserialize<JsonElement>("1.10"), "1.10" },
+        { JsonSerializer.Deserialize<JsonElement>("1e5"), "1e5" },
     };
 
     [Theory]
@@ -326,12 +328,14 @@ public sealed class WebhookUncheckedKeyTests
         Assert.Contains("webhookSignatureScheme", Assert.IsType<InvalidOperationException>(ex).Message, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public async Task KeyWithoutAValue_IsReportedOnce_HoweverManyDeliveriesCome()
+    [Theory]
+    [InlineData("webhookHmacKey")]
+    [InlineData("webhookNonceHeader")]
+    public async Task SchemeWithoutAKey_IsReportedOnce_HoweverManyDeliveriesCome(string beside)
     {
-        // Arrange - anybody can send deliveries, so they must not fill the log.
+        // Arrange - the key has no value, or is not there at all. Anybody can send deliveries, so they must not fill the log.
         var logs = new WebhookLogs();
-        var flow = WebhookFlow(("webhookSignatureScheme", "GitHub"), ("webhookHmacKey", ""));
+        var flow = WebhookFlow(("webhookSignatureScheme", "GitHub"), (beside, ""));
         using var server = ServerWith(WebhookEnforcementMode.Enforce, flow, logs);
 
         // Act
@@ -397,7 +401,7 @@ public sealed class WebhookUncheckedKeyTests
     }
 
     [Fact]
-    public void Host_WithItsGatesOff_Starts_AndSaysWhatNothingChecks()
+    public async Task Host_WithItsGatesOff_SaysWithTheFirstDelivery_WhatNothingChecks()
     {
         // Arrange - Off is the default of 1.x: a patch must not stop such a host, but its operator has to hear of it.
         (string Name, object? Value, int EventId)[] inputs =
@@ -411,58 +415,36 @@ public sealed class WebhookUncheckedKeyTests
         ];
 
         // Act
-        var logged = inputs.Select(input =>
+        var logged = new List<(int Id, string Text)[]>();
+        foreach (var (name, value, _) in inputs)
         {
             var logs = new WebhookLogs();
-            using var server = DashboardTestServer.WithServices(s =>
-            {
-                s.AddSingleton(Repository(WebhookFlow((input.Name, input.Value))));
-                s.AddSingleton<ILoggerProvider>(logs);
-                s.AddFlowDashboard();
-            });
-            return logs.Entries.ToArray();
-        }).ToArray();
+            using var server = ServerWith(WebhookEnforcementMode.Off, WebhookFlow((name, value)), logs);
+            for (var i = 0; i < 3; i++)
+                await DeliverAsync(server);
+            logged.Add(logs.Entries.Where(entry => entry.Id >= 4015).ToArray());
+        }
 
         // Assert
         Assert.Equal(inputs.Select(i => i.EventId), logged.Select(l => l.SingleOrDefault().Id));
         Assert.All(logged.SelectMany(l => l), entry => Assert.DoesNotContain(Key, entry.Text, StringComparison.Ordinal));
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void Host_WithItsGatesOff_Starts_WhenItsRepositoryCannotAnswerYet(bool throwsAtOnce)
+    [Fact]
+    public async Task Host_WithItsGatesOff_IsNotAskedForItsFlows_WhenItStarts()
     {
-        // Arrange - a repository of the host's own, whose table is made by a hosted service: nothing asked it for the flows here up to 1.34.9.
-        var repository = Substitute.For<IFlowRepository>();
-        var pending = new TaskCompletionSource<IReadOnlyList<IFlowDefinition>>();
-        repository.GetAllFlowsAsync().Returns(_ => throwsAtOnce ? throw new InvalidOperationException("no such table") : new ValueTask<IReadOnlyList<IFlowDefinition>>(pending.Task));
+        // Arrange - a repository of the host's own can need a hosted service that has not started yet, and a call too early can break it for good.
+        var repository = Repository(WebhookFlow(("webhookSecret", ""), ("WebhookSecret", "twice")));
 
         // Act
-        var ex = Record.Exception(() =>
+        using var server = DashboardTestServer.WithServices(s =>
         {
-            using var server = DashboardTestServer.WithServices(s =>
-            {
-                s.AddSingleton(repository);
-                s.AddFlowDashboard();
-            });
+            s.AddSingleton(repository);
+            s.AddFlowDashboard();
         });
 
         // Assert
-        Assert.Null(ex);
-    }
-
-    [Fact]
-    public void Host_WithItsGatesOff_Starts_WithAnInputThatIsSetTwice()
-    {
-        // Arrange
-        var flow = WebhookFlow(("webhookSecret", Key), ("WebhookSecret", "other"));
-
-        // Act
-        var ex = StartHostWith(WebhookEnforcementMode.Off, flow);
-
-        // Assert
-        Assert.Null(ex);
+        await repository.DidNotReceive().GetAllFlowsAsync();
     }
 
     // The README calls AddFlowDashboard optional. Without it there are no gates, and the endpoint only looks at webhookSecret.
@@ -512,7 +494,7 @@ public sealed class WebhookUncheckedKeyTests
         }
 
         // Act
-        var signed = await DeliverToAsync(WebhookEnforcementMode.Enforce, ("webhookHmacKey", Key), ("webhookSignatureScheme", "GitHub"));
+        var signed = await DeliverToAsync(WebhookEnforcementMode.Enforce, ("webhookSignatureScheme", new object()));
         var listed = await DeliverToAsync(WebhookEnforcementMode.Enforce, ("webhookIpAllowListPreset", "github"));
         var off = await DeliverToAsync(WebhookEnforcementMode.Off, ("webhookHmacKey", Key), ("webhookSignatureScheme", "GitHub"));
         var shared = await DeliverToAsync(WebhookEnforcementMode.Enforce, ("webhookSecret", Key));
@@ -526,6 +508,7 @@ public sealed class WebhookUncheckedKeyTests
         Assert.Equal((HttpStatusCode.Unauthorized, HttpStatusCode.OK), shared);
         Assert.Equal((HttpStatusCode.Unauthorized, HttpStatusCode.Unauthorized), blank);
         Assert.Equal((2, 3), (reported, logs.Entries.Count(entry => entry.Id == 4015)));   // once for each trigger, not for each delivery
+        Assert.Equal(2, logs.Entries.Count(entry => entry.Id == 4018));
     }
 
     [Theory]

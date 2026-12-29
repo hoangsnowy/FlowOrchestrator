@@ -223,7 +223,6 @@ ConflictingKeyFields          = 4011   // both webhookHmacKey and webhookSecret 
 SignatureSchemeUnknown        = 4012   // webhookSignatureScheme names a scheme nothing can verify — error
 TriggerMisconfigured          = 4015   // a key that nothing checks, or an IP list that cannot be read (1.34.10) — error
 GatesAreOff                   = 4018   // a trigger sets a scheme, an HMAC key or an IP list, and EnforcementMode is Off (1.34.10) — warning
-TriggersNotLookedAt           = 4019   // EnforcementMode is Off, and the host could not look for such triggers when it started (1.34.10) — warning
 ```
 
 The `flow.trigger` activity also receives a `flow.disabled = true` tag when the engine

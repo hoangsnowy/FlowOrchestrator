@@ -130,7 +130,7 @@ X-Webhook-Key: my-secret-key
 
 ### Enterprise hardening (v1.25)
 
-The dashboard webhook endpoint ships an opt-in security pipeline: HMAC signature verification → IP allow / deny → rate limit → replay protection. With the default `WebhookEnforcementMode.Off` the endpoint behaves exactly as in v1.24; flip to `Audit` for one release to dry-run, then `Enforce` to start rejecting.
+The dashboard webhook endpoint ships an opt-in security pipeline: HMAC signature verification → IP allow / deny → rate limit → replay protection. With the default `WebhookEnforcementMode.Off` the endpoint behaves as in v1.24, except that a trigger whose `webhookSecret` has no value refuses its deliveries (since 1.34.10); flip to `Audit` for one release to dry-run, then `Enforce` to start rejecting.
 
 Activate the pipeline in DI:
 
@@ -149,13 +149,13 @@ services.AddFlowDashboard(opts => opts.UseWebhookSecurity(sec =>
 *configure* what is enforced. `WebhookSecurityOptions.EnforcementMode` defaults to `Off`, and under
 `Off` the pipeline accepts the request before any gate runs, and records no violation. A flow can declare `webhookHmacKey`, `webhookReplayToleranceSeconds` and
 `webhookNonceHeader` and have a bad signature, a replayed nonce and a denied IP all sail through, with
-nothing in the response to say so; the host logs a warning for such a trigger when it starts (EventId 4018). Check `/flows/api/webhooks/stats`: if violation counters are
+nothing in the response to say so; the host logs a warning with the first delivery to such a trigger (EventId 4018). Check `/flows/api/webhooks/stats`: if violation counters are
 climbing while requests still return `200`, you are in `Audit`; if they are flat, you are in `Off`.
 
 Note the asymmetry with the legacy `webhookSecret` / `X-Webhook-Key` check, which runs *outside* the
 pipeline and therefore rejects with `401` whatever the enforcement mode is. `webhookSecret` secures an
 endpoint on its own; `webhookHmacKey` needs a `webhookSignatureScheme` beside it. A trigger with an HMAC key and no scheme,
-or with a `webhookSecret` that has no value, [stops the host from starting](webhook-hardening.md#a-key-that-nothing-checks) in `Enforce` and `Audit`.
+or with a `webhookSecret` that has no value and no HMAC key and scheme beside it, [stops the host from starting](webhook-hardening.md#a-key-that-nothing-checks) in `Enforce` and `Audit`.
 
 Configure per flow via manifest inputs. The full set of v1.25 fields:
 

@@ -103,7 +103,9 @@ internal static class WebhookTriggerInputs
         if (HasSecretWithoutValue(inputs, checksSignatures, hostVerifiers))
         {
             return $"sets {Secret} to nothing that can be a key: it is empty, or not a text. Is the setting that it is read from missing? "
-                + (NamesScheme(inputs)
+                + (NamesScheme(inputs) && !checksSignatures
+                    ? $"Signatures are not checked on this host, so without a value everybody could call this webhook. Give {Secret} a value, or set EnforcementMode to Enforce, put the key into {HmacKey} and leave {Secret} out"
+                    : NamesScheme(inputs)
                     ? $"The key of a signature belongs into {HmacKey}. Leave {Secret} out then: its value has to come as X-Webhook-Key with every delivery, a signed one too"
                     : "Leave the input out if everybody may call this webhook");
         }
@@ -135,8 +137,8 @@ internal static class WebhookTriggerInputs
     private static object? ToPlainValue(JsonElement json) => json.ValueKind switch
     {
         JsonValueKind.String => json.GetString(),
-        // A decimal keeps all digits, and the zeros at the end: a number can be a key.
-        JsonValueKind.Number => json.TryGetInt64(out var whole) ? whole : json.TryGetDecimal(out var number) ? number : json.GetDouble(),
+        // As it is written, when it is no whole number: it can be a key, and the limits are read from a text as well.
+        JsonValueKind.Number => json.TryGetInt64(out var whole) ? whole : json.GetRawText(),
         JsonValueKind.True => true,
         JsonValueKind.False => false,
         JsonValueKind.Array => json.EnumerateArray().Select(ToPlainValue).ToList(),
@@ -154,5 +156,7 @@ internal static class WebhookTriggerInputs
         => hostVerifiers is not null && GetText(inputs, Scheme) is { } scheme && hostVerifiers.Contains(scheme);
 
     private static bool NamesScheme(IReadOnlyDictionary<string, object?> inputs)
-        => GetText(inputs, Scheme) is { } scheme && !string.Equals(scheme.Trim(), nameof(WebhookSignatureScheme.None), StringComparison.OrdinalIgnoreCase);
+        // Not GetText: a value that is no text names no scheme that can be verified, and that is not "no scheme".
+        => inputs.GetValueOrDefault(Scheme)?.ToString() is { } scheme && !string.IsNullOrWhiteSpace(scheme)
+            && !string.Equals(scheme.Trim(), nameof(WebhookSignatureScheme.None), StringComparison.OrdinalIgnoreCase);
 }

@@ -252,10 +252,8 @@ public sealed class WebhookSecurityPipeline
             // (KMS, asymmetric, etc.) so they handle credential checks themselves.
             if (!customDispatch && string.IsNullOrEmpty(key))
             {
-                if (WebhookTriggerInputs.DescribeUncheckedKey(triggerInputs, checksSignatures: true, _customRegistry) is { } keyProblem)
-                    ReportMisconfigured(flowId, triggerKey, keyProblem);
-                else
-                    _logger?.LogWarning("Webhook signature scheme set on flow {FlowId} but no key configured.", flowId);
+                ReportMisconfigured(flowId, triggerKey, WebhookTriggerInputs.DescribeUncheckedKey(triggerInputs, checksSignatures: true, _customRegistry)
+                    ?? "names a webhookSignatureScheme and has no key for it. Set webhookHmacKey, or the scheme to 'None' if the requests of the sender are not signed");
                 return await PersistRejectSignatureAsync(flowId, triggerKey, "key_not_configured", clientIp, bodyBytes, headers, spec, stopwatch, ct).ConfigureAwait(false);
             }
 
@@ -705,7 +703,6 @@ public sealed class WebhookSecurityPipeline
             double d => d,
             int i => i,
             long l => l,
-            decimal m => (double)m,   // a number from a JSON manifest
             string s when double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var p) => p,
             _ => null,
         };

@@ -470,7 +470,7 @@ public static class DashboardServiceCollectionExtensions
         // - idOrSlug = flow GUID: use first Webhook trigger (only Webhook has external URL)
         // - idOrSlug = slug: lookup flow by webhookSlug in Webhook trigger Inputs
         // - If trigger has webhookSecret in Inputs, require X-Webhook-Key header to match
-        // What EventId 4015 was logged for on a host without the pipeline, which remembers it otherwise. Once each, because anybody can send deliveries. Bounded by the triggers of the host.
+        // What was logged about the triggers here. Once each, because anybody can send deliveries. Bounded by the triggers of the host.
         var reportedProblems = new System.Collections.Concurrent.ConcurrentDictionary<(Guid FlowId, string TriggerKey, string Problem), byte>();
         endpoints.MapPost($"{basePath}/api/webhook/{{idOrSlug}}", async (HttpContext http, IFlowRepository repo, IFlowStore store, string idOrSlug, IFlowOrchestrator engine, [Microsoft.AspNetCore.Mvc.FromServices] FlowOrchestratorTelemetry? telemetry) =>
         {
@@ -591,6 +591,13 @@ public static class DashboardServiceCollectionExtensions
                 http.Response.StatusCode = StatusCodes.Status401Unauthorized;
                 await WriteJsonAsync(http.Response, new { error = "Webhook rejected by security pipeline.", reason = WebhookTriggerInputs.GatesMissingReason });
                 return;
+            }
+
+            if (enforcementMode == WebhookEnforcementMode.Off && WebhookTriggerInputs.FindGateInput(triggerInputs) is { } unused
+                && reportedProblems.TryAdd((flow.Id, triggerKey, unused), 0)
+                && http.RequestServices.GetService<ILoggerFactory>()?.CreateLogger("FlowOrchestrator.Webhook") is { } offLogger)
+            {
+                WebhookLog.GatesAreOff(offLogger, flow.Id, triggerKey, unused);
             }
 
             // Backwards-compat shared-secret check (kept after the pipeline so flows
@@ -1756,19 +1763,14 @@ public static class DashboardServiceCollectionExtensions
     /// <param name="webhookSecurity">The host's webhook security options.</param>
     /// <exception cref="InvalidOperationException">A webhook trigger has such a key or list, and the gates are on.</exception>
     /// <remarks>
-    /// In <see cref="WebhookEnforcementMode.Off"/>, the default of 1.x, this only logs: a patch must not stop a host that never turned the
-    /// gates on. The endpoint refuses the deliveries for a <c>webhookSecret</c> without a value in that mode, too.
+    /// Not in <see cref="WebhookEnforcementMode.Off"/>, the default of 1.x: a patch must not stop a host that never turned the gates on, and not even
+    /// ask for its flows here, as nothing did so before. A repository of the host can need a hosted service that has not started yet. The endpoint
+    /// refuses the deliveries for a <c>webhookSecret</c> without a value in that mode, too, and logs with the first one what nothing checks.
     /// Where the flows come from: see <see cref="ValidateWebhookSignatureSchemes"/>.
     /// </remarks>
     private static void ValidateWebhookProtection(IServiceProvider services, WebhookSecurityOptions webhookSecurity)
     {
-        if (webhookSecurity.EnforcementMode == WebhookEnforcementMode.Off)
-        {
-            ReportUnprotectedWebhooks(services);
-            return;
-        }
-
-        if (services.GetService<IFlowRepository>() is not { } repository)
+        if (webhookSecurity.EnforcementMode == WebhookEnforcementMode.Off || services.GetService<IFlowRepository>() is not { } repository)
             return;
         var flows = repository.GetAllFlowsAsync().AsTask().GetAwaiter().GetResult() ?? [];
 
@@ -1786,41 +1788,6 @@ public static class DashboardServiceCollectionExtensions
                 if (problem is not null)
                     throw new InvalidOperationException($"Flow '{flow.GetType().Name}' ({flow.Id}), webhook trigger '{key}', {problem}.");
             }
-        }
-    }
-
-    /// <summary>Logs, for a host whose gates are off, which webhook triggers have a secret without a value, or settings that nothing checks.</summary>
-    /// <param name="services">The root service provider.</param>
-    /// <remarks>
-    /// Must not stop the host, nor hold it up: up to 1.34.9 nothing asked for the flows here in this mode. So only a repository that answers at once is
-    /// looked at, as that of the library does. One that asks a database can need a hosted service that has not started yet.
-    /// </remarks>
-    private static void ReportUnprotectedWebhooks(IServiceProvider services)
-    {
-        if (services.GetService<ILoggerFactory>()?.CreateLogger("FlowOrchestrator.Webhook") is not { } logger)
-            return;
-
-        try
-        {
-            if (services.GetService<IFlowRepository>()?.GetAllFlowsAsync() is not { } answer || !answer.IsCompletedSuccessfully)
-                return;
-
-            foreach (var flow in answer.Result ?? [])
-            {
-                foreach (var (key, trigger) in flow.Manifest.Triggers.Where(t => t.Value.Type == TriggerType.Webhook))
-                {
-                    var inputs = WebhookTriggerInputs.Read(flow.Id, key, trigger.Inputs);
-                    if (WebhookTriggerInputs.DescribeUncheckedKey(inputs, checksSignatures: false, hostVerifiers: null) is { } problem)
-                        WebhookLog.TriggerMisconfigured(logger, flow.Id, key, problem);
-                    if (WebhookTriggerInputs.FindGateInput(inputs) is { } unused)
-                        WebhookLog.GatesAreOff(logger, flow.Id, key, unused);
-                }
-            }
-        }
-        // Whatever a repository or a manifest of the host throws: this is only a look at them.
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            WebhookLog.TriggersNotLookedAt(logger, ex);
         }
     }
 

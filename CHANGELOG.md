@@ -13,20 +13,21 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **`webhookHmacKey` without `webhookSignatureScheme`.** No signature was checked, so everybody who knew the URL could start runs. The hardening checklist in `SECURITY.md` asked for the key and did not mention the scheme. Name the scheme of the
   sender, use `webhookSecret` if it sends a shared key, or set the scheme to `None` if its requests are not signed.
 - **`webhookSecret` or `webhookHmacKey` without a usable value,** most often because the setting that it is read from is missing, or because it is not a text (`GetSection("Key")` without `.Value`). An empty secret left the webhook open. Supply the
-  value, or leave the input out if everybody may call the webhook.
+  value, or leave the input out if everybody may call the webhook. (An empty `webhookSecret` beside a scheme and its `webhookHmacKey` does not stop the host: the signature protects that webhook.)
 - **An IP list that cannot be read:** an unknown preset (`githb`), an entry that is not an address in full (`203.0.113` means 203.0.0.113 to .NET), or an allow list without entries. Such entries were dropped, and an allow list with nothing left in
   it admitted everybody.
 - **An input that is set twice in different spellings** (`webhookSecret` and `WebhookSecret`).
 - **A scheme, an HMAC key or an IP list on a host that maps the dashboard without `AddFlowDashboard(...)`.** The gates come with that call, so nothing checked them.
 
 On a host that has not seen the flow at startup, `Enforce` refuses the deliveries instead: `401` with `signature_scheme_missing`, `key_not_configured`, `secret_not_configured` or `webhook_security_missing`, `403` with `ip_rules_invalid`. `Audit` records
-them and lets them through, except for `secret_not_configured`. EventId 4015 says once what is wrong.
+them and lets them through, except for `secret_not_configured`; for `webhook_security_missing` it records nothing. EventId 4015 says once what is wrong.
 
 **With `EnforcementMode = Off`, the default of 1.x, the host starts as before.** Signatures and IP lists are not checked in that mode, as documented, and that includes a trigger that names its scheme and key. Two things change:
 
-- **A `webhookSecret` without a value refuses every delivery** with `401`, whatever stands beside it (EventId 4015, also logged when the host starts). The webhook was open.
-- **The host logs a warning for each trigger with a scheme, an HMAC key or an IP list** (EventId 4018): nothing checks them. Set `EnforcementMode` to `Enforce`, or first to `Audit`. An `IFlowRepository` of your own that does not answer at once is not
-  looked at when the host starts.
+- **A `webhookSecret` without a value refuses every delivery** with `401`, whatever stands beside it (EventId 4015). The webhook was open.
+- **The host logs a warning with the first delivery to a trigger with a scheme, an HMAC key or an IP list** (EventId 4018): nothing checks them. Set `EnforcementMode` to `Enforce`, or first to `Audit`.
+
+A trigger with an input that is set twice in different spellings answers `500` in that mode. It did so before, except on a host without `AddFlowDashboard(...)`.
 
 **These protections now work where they did not, so requests that got through may be refused:**
 

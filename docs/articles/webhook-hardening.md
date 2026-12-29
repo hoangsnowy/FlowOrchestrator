@@ -115,12 +115,12 @@ and `Audit`), and a delivery to such a trigger is rejected with `401` /
 
 A trigger with a key was meant to be protected. When nothing would check that key, `MapFlowDashboard` throws for a
 registered flow in `Enforce` and `Audit`. On a host that has not seen the flow at startup, its deliveries are treated as the table says (EventId 4015).
-In `Off`, the default, the host starts and logs what is wrong:
+In `Off`, the default, the host starts, and logs with the first delivery what is wrong:
 
 | The trigger sets | Delivery | Do this |
 | --- | --- | --- |
 | `webhookHmacKey` without `webhookSignatureScheme` | `401` / `signature_scheme_missing` in `Enforce`, recorded in `Audit`, not looked at in `Off` | Name the scheme of the sender. If its requests are not signed, use `webhookSecret` instead, or set the scheme to `None`. |
-| `webhookSecret` without a value, for example because the setting is missing | `401` / `secret_not_configured` in every mode. Where signatures are checked, not when `webhookHmacKey` and its scheme stand beside it | Supply the value, or leave the input out if everybody may call the webhook. With a scheme, put the key into `webhookHmacKey` and leave this input out: its value has to come as `X-Webhook-Key` with every delivery, a signed one too. |
+| `webhookSecret` without a value, for example because the setting is missing | `401` / `secret_not_configured` in every mode. Where signatures are checked, not when `webhookHmacKey` and its scheme stand beside it | Supply the value, or leave the input out if everybody may call the webhook. With a scheme, set `EnforcementMode` to `Enforce`, put the key into `webhookHmacKey` and leave this input out: its value has to come as `X-Webhook-Key` with every delivery, a signed one too. In `Off` do not leave it out: nothing else protects the webhook there. |
 | `webhookSignatureScheme` and a `webhookHmacKey` without a value | `401` / `key_not_configured` in `Enforce`, recorded in `Audit`, not looked at in `Off` | Supply the value. |
 
 A blank text counts as no value, and so does anything that is not a text or a number, such as `configuration.GetSection("Key")`
@@ -129,7 +129,7 @@ without `.Value`. A verifier registered with `AddWebhookSignatureVerifier` needs
 Up to 1.34.9 the first two were accepted without a word, so everybody who knew the URL could start runs.
 
 **With the default `Off`, no signature and no IP list is checked,** also when the trigger names its scheme and key. The host logs a
-warning for each such trigger when it starts (EventId 4018). Only `webhookSecret` protects a webhook in that mode.
+warning with the first delivery to each such trigger (EventId 4018). Only `webhookSecret` protects a webhook in that mode.
 
 **The gates come with `AddFlowDashboard`.** On a host that maps the dashboard without calling it, only `webhookSecret` is checked. In `Enforce` and `Audit`
 such a host does not start with a trigger that sets a scheme, an HMAC key or an IP list; in `Enforce`, a delivery to one that it has not seen at startup is
@@ -471,7 +471,7 @@ Counters and histograms (see [Observability](observability.md#what-is-emitted)):
 - `webhook_body_bytes`
 - `webhook_processing_ms{flow,result}`
 
-EventIds 4000–4099 reserved; 4000–4012, 4015, 4018 and 4019 allocated today (4000, 4004 and 4009
+EventIds 4000–4099 reserved; 4000–4012, 4015 and 4018 allocated today (4000, 4004 and 4009
 are reserved but not currently emitted). Full list in
 [Observability — EventIds](observability.md#logger-scopes-and-eventids).
 

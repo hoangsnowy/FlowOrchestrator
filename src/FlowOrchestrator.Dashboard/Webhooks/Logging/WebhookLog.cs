@@ -53,7 +53,4 @@ internal static partial class WebhookLog
 
     [LoggerMessage(EventId = 4018, Level = LogLevel.Warning, Message = "Webhook flow {FlowId} ('{TriggerKey}') sets {Input}, but nothing checks it: WebhookSecurityOptions.EnforcementMode is Off, the default. Set it to Enforce, or first to Audit to see what would be refused.")]
     public static partial void GatesAreOff(ILogger logger, Guid flowId, string triggerKey, string input);
-
-    [LoggerMessage(EventId = 4019, Level = LogLevel.Warning, Message = "Could not look at the webhook triggers while the host starts, so it is not known whether they are protected. The host starts all the same; each delivery is checked.")]
-    public static partial void TriggersNotLookedAt(ILogger logger, Exception exception);
 }
