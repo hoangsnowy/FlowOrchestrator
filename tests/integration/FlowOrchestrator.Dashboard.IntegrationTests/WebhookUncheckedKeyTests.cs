@@ -7,6 +7,7 @@ using FlowOrchestrator.Core.Storage;
 using FlowOrchestrator.Dashboard.Webhooks;
 using FlowOrchestrator.Dashboard.Webhooks.Signature;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace FlowOrchestrator.Dashboard.Tests;
 
@@ -38,9 +39,14 @@ public sealed class WebhookUncheckedKeyTests
     }
 
     // The flow is registered after the dashboard is mapped, so the startup check has not seen it: only the request can refuse.
-    private static DashboardTestServer ServerWith(WebhookEnforcementMode mode, IFlowDefinition flow)
+    private static DashboardTestServer ServerWith(WebhookEnforcementMode mode, IFlowDefinition flow, WebhookLogs? logs = null)
     {
-        var server = DashboardTestServer.WithServices(s => s.AddFlowDashboard(o => o.UseWebhookSecurity(w => w.UseEnforcementMode(mode))));
+        var server = DashboardTestServer.WithServices(s =>
+        {
+            if (logs is not null)
+                s.AddSingleton<ILoggerProvider>(logs);
+            s.AddFlowDashboard(o => o.UseWebhookSecurity(w => w.UseEnforcementMode(mode)));
+        });
         var id = flow.Id;
         server.Flows = new FlowRegistry([flow]);
         server.FlowStore.GetByIdAsync(id).Returns(new FlowDefinitionRecord { Id = id, IsEnabled = true });
@@ -199,16 +205,25 @@ public sealed class WebhookUncheckedKeyTests
         Assert.Equal((HttpStatusCode.Unauthorized, HttpStatusCode.Unauthorized, HttpStatusCode.OK), (withoutKey, wrongKey, rightKey));
     }
 
-    [Fact]
-    public async Task Secret_ThatIsANumber_IsChecked()
+    public static TheoryData<object, string> NumericSecrets() => new()
+    {
+        { 48151623, "48151623" },
+        { JsonSerializer.Deserialize<JsonElement>("48151623"), "48151623" },
+        { JsonSerializer.Deserialize<JsonElement>("12345678901234567890"), "12345678901234567890" },
+        { JsonSerializer.Deserialize<JsonElement>("1.10"), "1.10" },
+    };
+
+    [Theory]
+    [MemberData(nameof(NumericSecrets))]
+    public async Task Secret_ThatIsANumber_IsChecked(object secret, string key)
     {
         // Arrange
-        var flow = WebhookFlow(("webhookSecret", 48151623));
+        var flow = WebhookFlow(("webhookSecret", secret));
         using var server = ServerWith(WebhookEnforcementMode.Enforce, flow);
 
         // Act
         var withoutKey = await DeliverAsync(server);
-        var rightKey = await DeliverAsync(server, "48151623");
+        var rightKey = await DeliverAsync(server, key);
 
         // Assert
         Assert.Equal((HttpStatusCode.Unauthorized, HttpStatusCode.OK), (withoutKey, rightKey));
@@ -271,8 +286,8 @@ public sealed class WebhookUncheckedKeyTests
     [Fact]
     public async Task Secret_ThatIsNotAText_IsNoSecret()
     {
-        // Arrange - config.GetSection("Key") without .Value, a byte array or a list: as a text each is the name of a .NET type, which everybody can guess.
-        object[] values = [new byte[] { 1, 2, 3 }, new[] { Key }, new object()];
+        // Arrange - config.GetSection("Key") without .Value, a byte array or a list: as a text each is the name of a .NET type, which everybody can guess. So is "False".
+        object[] values = [new byte[] { 1, 2, 3 }, new[] { Key }, new object(), false, JsonSerializer.SerializeToElement(false)];
 
         // Act
         var answers = new List<(HttpStatusCode Status, Exception? AtStartup)>();
@@ -288,6 +303,38 @@ public sealed class WebhookUncheckedKeyTests
             Assert.Equal(HttpStatusCode.Unauthorized, answer.Status);
             Assert.IsType<InvalidOperationException>(answer.AtStartup);
         });
+    }
+
+    [Theory]
+    [InlineData(WebhookEnforcementMode.Enforce)]
+    [InlineData(WebhookEnforcementMode.Audit)]
+    public void Scheme_ThatIsNotAText_StopsTheHost(WebhookEnforcementMode mode)
+    {
+        // Arrange - config.GetSection("Scheme") without .Value names no scheme, and is not "no scheme" either. The shared key makes it look protected.
+        var flow = WebhookFlow(("webhookSignatureScheme", new object()), ("webhookSecret", Key));
+
+        // Act
+        var ex = StartHostWith(mode, flow);
+
+        // Assert
+        Assert.Contains("webhookSignatureScheme", Assert.IsType<InvalidOperationException>(ex).Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task KeyWithoutAValue_IsReportedOnce_HoweverManyDeliveriesCome()
+    {
+        // Arrange - anybody can send deliveries, so they must not fill the log.
+        var logs = new WebhookLogs();
+        var flow = WebhookFlow(("webhookSignatureScheme", "GitHub"), ("webhookHmacKey", ""));
+        using var server = ServerWith(WebhookEnforcementMode.Enforce, flow, logs);
+
+        // Act
+        for (var i = 0; i < 3; i++)
+            await DeliverAsync(server);
+
+        // Assert
+        Assert.Single(logs.Entries, entry => entry.Id == 4015);
+        Assert.DoesNotContain(logs.Entries, entry => entry.Id == 0);
     }
 
     [Fact]
@@ -368,6 +415,25 @@ public sealed class WebhookUncheckedKeyTests
 
         // Assert
         Assert.Equal(expected, status);
+    }
+
+    /// <summary>What the webhook endpoint and its gates log.</summary>
+    private sealed class WebhookLogs : ILoggerProvider, ILogger
+    {
+        public System.Collections.Concurrent.ConcurrentQueue<(int Id, string Text)> Entries { get; } = new();
+
+        public ILogger CreateLogger(string categoryName) => (categoryName == "FlowOrchestrator.Webhook" || categoryName.EndsWith(nameof(WebhookSecurityPipeline), StringComparison.Ordinal)) ? this : Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => Entries.Enqueue((eventId.Id, formatter(state, exception)));
+
+        public void Dispose()
+        {
+        }
     }
 
     /// <summary>A verifier without a key, which gives the answer that the test wants.</summary>
