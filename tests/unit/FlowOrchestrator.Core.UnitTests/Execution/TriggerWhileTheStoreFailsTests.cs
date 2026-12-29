@@ -1121,9 +1121,11 @@ public sealed class TriggerWhileTheStoreFailsTests
     }
 
     [Theory]
-    [InlineData(Key)]
-    [InlineData(null)]
-    public async Task AContextThatIsSentAgainAndAgain_StartsInTheEnd_AndItsWorkIsDoneOnce(string? key)
+    [InlineData(Key, false)]
+    [InlineData(Key, true)]
+    [InlineData(null, false)]
+    [InlineData(null, true)]
+    public async Task AContextThatIsSentAgainAndAgain_StartsInTheEnd_AndItsWorkIsDoneOnce(string? key, bool flowStoreFailsToo)
     {
         // Arrange - a retry policy around the call. The id of a run that could not be closed stays with the context, and must not make it a trigger that nobody closes, or that is refused for ever.
         var flow = Flow(FlowId, "1", new StepCollection { ["a"] = Work() });
@@ -1133,7 +1135,7 @@ public sealed class TriggerWhileTheStoreFailsTests
         for (var seed = 0; seed < 1_000; seed++)
         {
             var random = new Random(seed);
-            var sim = new InterleavingSim(seed: 1, yieldInStores: false);
+            var sim = new InterleavingSim(seed: 1, yieldInStores: false) { FlowStoreIsRemote = flowStoreFailsToo };
             await sim.StartReplicaAsync(0, flow, recover: false);
             var places = 0;
             var context = Context(flow, key: key);
@@ -1161,6 +1163,51 @@ public sealed class TriggerWhileTheStoreFailsTests
             if (last is not null || (sim.Executions.Count, open) != (1, 0))
             {
                 problems.Add($"{seed}: done {sim.Executions.Count} times, {open} open, {last?.Message}");
+            }
+        }
+
+        // Assert
+        Assert.True(problems.Count == 0, $"{problems.Count}:{Environment.NewLine}{string.Join(Environment.NewLine, problems.Take(10))}");
+    }
+
+    [Theory]
+    [InlineData(Key)]
+    [InlineData(null)]
+    public async Task AnOutageOfAnyLength_WithTheSameContextSentAgain_TheWorkIsDoneOnce(string? key)
+    {
+        // Arrange - the outage can last into the next call, and end that one before it has asked for the run that the first one has left open.
+        var flow = Flow(FlowId, "1", new StepCollection { ["a"] = Work(), ["b"] = Work("a") });
+        var problems = new List<string>();
+        var isReached = true;
+
+        // Act - the store is away from every place on, for every number of calls.
+        for (var from = 0; isReached; from++)
+        {
+            for (var length = 1; length <= 24 && isReached; length++)
+            {
+                var sim = new InterleavingSim(seed: 1, yieldInStores: false) { FlowStoreIsRemote = true };
+                await sim.StartReplicaAsync(0, flow, recover: false);
+                var context = Context(flow, key: key);
+                var place = -1;
+                sim.ShouldFail = (call, after) => (++place >= from && place < from + length) || (call == nameof(IFlowRunStore.StartRunAsync) && !after && sim.RunStatus(context.RunId) is not null);
+                Exception? last = null;
+                for (var calls = 0; calls < 30 && (calls == 0 || last is not null); calls++)
+                {
+                    last = await Record.ExceptionAsync(() => sim.TriggerDirectlyAsync(0, context));
+                }
+
+                isReached = place >= from;
+                sim.ShouldFail = null;
+                sim.Drain(workers: 1);
+                await sim.StartReplicaAsync(1, flow, recover: true);
+                sim.Drain(workers: 1);
+                await sim.SweepUnsentAsync(0);
+                sim.Drain(workers: 1);
+                var open = (await sim.Store.GetRunsAsync()).Count(run => run.Status == "Running");
+                if (last is not null || (sim.Executions.Count, open) != (2, 0))
+                {
+                    problems.Add($"{length} from {from}: done {sim.Executions.Count / 2.0} times, {open} open, {last?.Message}");
+                }
             }
         }
 
