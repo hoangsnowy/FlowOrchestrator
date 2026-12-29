@@ -85,7 +85,8 @@ internal sealed partial class FlowOrchestratorEngine
                 catch (Exception)
                 {
                     // Catch-and-rethrow: never swallowed. The key may have been taken, and only the answer was lost.
-                    await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey, unlessStarted: true).ConfigureAwait(false);
+                    // While it may still be reserved for this id, the id stays: the next call with this context has the key already then, and need not wait until the reservation has expired.
+                    isLeftOpen.Value = !await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey, unlessStarted: true).ConfigureAwait(false);
                     throw;
                 }
 
@@ -104,6 +105,7 @@ internal sealed partial class FlowOrchestratorEngine
             var anyEntrySkipped = false;
             List<string>? skippedEntryKeys = null;
             var hasRun = false;
+            var hasTouchedSteps = false;
             try
             {
                 // A run with an id of the caller and no key stays open when it cannot be started, as in the handler below.
@@ -142,6 +144,7 @@ internal sealed partial class FlowOrchestratorEngine
                 // Before the first step: a worker can be done with it, and with the run, before this method goes on.
                 EngineLog.RunStarted(_logger, triggerContext.RunId, triggerContext.Flow.Id, triggerContext.Trigger.Key);
                 isLogged = true;
+                hasTouchedSteps = true;
                 foreach (var entry in entries)
                 {
                     var skipped = await EvaluateWhenAsync(triggerContext, triggerContext.Flow, entry.Key).ConfigureAwait(false) != WhenOutcome.Run;
@@ -176,14 +179,20 @@ internal sealed partial class FlowOrchestratorEngine
                 // A run with an id of the caller and no key stays as it is: the same trigger may be delivered
                 // again and goes on with it, which a closed run would refuse.
                 // Catch-and-rethrow: never swallowed.
-                if (hasRun)
+                if (hasTouchedSteps)
                 {
                     isLeftOpen.Value = !await AbandonUnstartedRunAsync(triggerContext, registeredIdempotencyKey ? idempotencyKey : null, isLogged).ConfigureAwait(false);
+                }
+                else if (hasRun)
+                {
+                    // This trigger has not come to the steps, so a step that is there is the work of a host that has started meanwhile and found the run.
+                    isLeftOpen.Value = !await CloseRunThatMayHaveStartedAsync(triggerContext, pinned?.ManifestHash, registeredIdempotencyKey ? idempotencyKey : null).ConfigureAwait(false);
                 }
                 else if (registeredIdempotencyKey && !isLeftOpen.Value)
                 {
                     // Not while the run may still be open: the next host that starts would run it beside that of the repeated request. The key stays with it, until its reservation has expired and the run is cancelled.
-                    await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey!).ConfigureAwait(false);
+                    // When that fails, the id stays with the key, as above.
+                    isLeftOpen.Value = !await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey!).ConfigureAwait(false);
                 }
 
                 throw;
@@ -495,7 +504,7 @@ internal sealed partial class FlowOrchestratorEngine
     /// </para>
     /// <para>
     /// What failed the trigger is often still there, so the writes are repeated for up to two seconds. A run
-    /// that cannot be closed by then is started by the next host that starts.
+    /// that cannot be closed by then can still be run: by the next host that starts, or by the sweep for steps that were not sent.
     /// </para>
     /// </remarks>
     private async Task<bool> AbandonUnstartedRunAsync(ITriggerContext triggerContext, string? idempotencyKey, bool isLogged, int tries = 0)
@@ -504,7 +513,7 @@ internal sealed partial class FlowOrchestratorEngine
         Exception? last = null;
         var isCancelled = false;
         var isClosed = false;
-        var isOurs = false;   // a worker that was faster has said itself how the run ended
+        var isOurs = false;   // a worker that was faster has ended the run, and logged how
         for (; !isCancelled || !isClosed; tries++)
         {
             isCancelled = isCancelled || await TryAsync(CancelAsync).ConfigureAwait(false);
@@ -536,8 +545,9 @@ internal sealed partial class FlowOrchestratorEngine
             return isCancelled;   // A cancelled run ends with the next sweep.
         }
 
-        if (idempotencyKey is not null)
+        if (idempotencyKey is not null && isOurs)
         {
+            // Not when somebody else has ended the run: it can have done its work, and the repeated request is a duplicate then. If it has not, that request frees the key itself, as the run is cancelled.
             await ReleaseIdempotencyKeyAsync(triggerContext, idempotencyKey).ConfigureAwait(false);
         }
 
@@ -582,7 +592,8 @@ internal sealed partial class FlowOrchestratorEngine
     /// <param name="triggerContext">The failed trigger; only a key that points at its run is released.</param>
     /// <param name="idempotencyKey">The key.</param>
     /// <param name="unlessStarted">Whether to look first if the run has begun, which it can have when a runtime delivers the same trigger again: then the key stays.</param>
-    private async Task ReleaseIdempotencyKeyAsync(ITriggerContext triggerContext, string idempotencyKey, bool unlessStarted = false)
+    /// <returns><see langword="false"/> when the key may still point at the run.</returns>
+    private async Task<bool> ReleaseIdempotencyKeyAsync(ITriggerContext triggerContext, string idempotencyKey, bool unlessStarted = false)
     {
         for (var isLast = false; ; isLast = true)
         {
@@ -595,14 +606,15 @@ internal sealed partial class FlowOrchestratorEngine
                         .ConfigureAwait(false);
                 }
 
-                return;
+                return true;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            // Any failure, a driver's own cancellation included: no token was passed, and it must not hide the failure of the trigger.
+            catch (Exception ex) when (ex is not null)
             {
                 EngineLog.IdempotencyKeyReleaseFailed(_logger, ex, triggerContext.RunId);
                 if (isLast)
                 {
-                    return;
+                    return false;
                 }
             }
         }
@@ -802,14 +814,15 @@ internal sealed partial class FlowOrchestratorEngine
     }
 
     /// <summary>
-    /// Cancels and fails a run whose creation was reported as failed twice, if it is there and nobody has begun it. Otherwise startup recovery would start it later, although
+    /// Cancels and fails the run of a trigger that failed before it came to the steps, if the run is there and nobody has begun it. Otherwise startup recovery would start it later, although
     /// the caller has heard that the trigger failed. Best-effort.
     /// </summary>
-    /// <param name="triggerContext">The trigger. Its idempotency key is not released here.</param>
+    /// <param name="triggerContext">The trigger.</param>
     /// <param name="manifestHash">The version the run has to be pinned to; <see langword="null"/> for a run that is not pinned.</param>
+    /// <param name="idempotencyKey">The key to release with the run; <see langword="null"/> when there is none, or the caller of this releases it.</param>
     /// <returns><see langword="false"/> when the run may still be open, or goes on.</returns>
     /// <remarks>Tries for two seconds: what cut the connection is often a failover, which takes a moment.</remarks>
-    private async Task<bool> CloseRunThatMayHaveStartedAsync(ITriggerContext triggerContext, string? manifestHash = null)
+    private async Task<bool> CloseRunThatMayHaveStartedAsync(ITriggerContext triggerContext, string? manifestHash = null, string? idempotencyKey = null)
     {
         var runId = triggerContext.RunId;
         var tries = 0;
@@ -846,7 +859,7 @@ internal sealed partial class FlowOrchestratorEngine
         }
 
         // With the tries that are left. Closing it is not enough: a host that has started just now may have read it as open, and sends its first step.
-        return await AbandonUnstartedRunAsync(triggerContext, idempotencyKey: null, isLogged: false, tries).ConfigureAwait(false);
+        return await AbandonUnstartedRunAsync(triggerContext, idempotencyKey, isLogged: false, tries).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>

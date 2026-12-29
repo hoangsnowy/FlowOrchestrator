@@ -141,7 +141,7 @@ internal static partial class EngineLog
     [LoggerMessage(EventId = 3032, Level = LogLevel.Warning, Message = "Could not pin the execution lease of loop step {StepKey} parked on its barrier; if this process stops before the loop settles, the loop step can be run again by another worker.")]
     public static partial void StepLeasePinFailed(ILogger logger, Exception ex, string stepKey);
 
-    [LoggerMessage(EventId = 1011, Level = LogLevel.Error, Message = "A trigger for run {RunId} failed before dispatching any step, and closing that run or releasing its idempotency key failed too. If the run is still open, the next host that starts runs it; a retry with the same key may be answered as its duplicate.")]
+    [LoggerMessage(EventId = 1011, Level = LogLevel.Error, Message = "A trigger for run {RunId} failed before dispatching any step, and closing that run or releasing its idempotency key failed too. If the run is still open, it can be run later, at the latest by the next host that starts; a retry with the same key may be answered as its duplicate.")]
     public static partial void IdempotencyKeyReleaseFailed(ILogger logger, Exception ex, Guid runId);
 
     [LoggerMessage(EventId = 1012, Level = LogLevel.Warning, Message = "Schedule rejected: flow {FlowId} declares no cron trigger '{TriggerKey}' (job {JobId}); no run started. Remove the orphaned recurring job.")]
@@ -156,7 +156,7 @@ internal static partial class EngineLog
     [LoggerMessage(EventId = 1010, Level = LogLevel.Warning, Message = "Trigger rejected: flow {FlowId} ('{TriggerKey}') is disabled.")]
     public static partial void TriggerRejectedDisabledFlow(ILogger logger, Guid flowId, string triggerKey);
 
-    [LoggerMessage(EventId = 1027, Level = LogLevel.Warning, Message = "Run {RunId} could not be started, and neither could be found out whether its row was written after all. If it was, the next host that starts runs it.")]
+    [LoggerMessage(EventId = 1027, Level = LogLevel.Warning, Message = "Run {RunId} could not be started, and neither could be found out whether its row was written after all. If it was, it can be run later, at the latest by the next host that starts.")]
     public static partial void UnstartedRunNotClosed(ILogger logger, Exception ex, Guid runId);
 
     [LoggerMessage(EventId = 3040, Level = LogLevel.Warning, Message = "Could not find out which manifest version run {RunId} is pinned to, or park its step {StepKey}. The step is delivered again in a few seconds.")]

@@ -267,7 +267,14 @@ internal sealed class InterleavingSim
         {
             Start(() => new FlowRunRecoveryHostedService(
                 _runStore, [_runtimeStore], registry, new FlowGraphPlanner(), _dispatcher, _outputs,
-                NullLogger<FlowRunRecoveryHostedService>.Instance, manifests: new RunManifestResolver(registry, _manifests[replica], _pinStore), pinStore: _pinStore, registration: registration) { Pause = static _ => Task.CompletedTask }.StartAsync(CancellationToken.None));
+                NullLogger<FlowRunRecoveryHostedService>.Instance, manifests: new RunManifestResolver(registry, _manifests[replica], _pinStore), pinStore: _pinStore, registration: registration)
+            {
+                Pause = length =>
+                {
+                    WaitedInRecovery.Add(length);
+                    return Task.CompletedTask;
+                }
+            }.StartAsync(CancellationToken.None));
         }
     }
 
@@ -300,6 +307,9 @@ internal sealed class InterleavingSim
 
     /// <summary>How long the engines would have waited between two tries.</summary>
     public List<TimeSpan> Waited { get; } = [];
+
+    /// <summary>How long the starts of the hosts would have waited between two tries.</summary>
+    public List<TimeSpan> WaitedInRecovery { get; } = [];
 
     /// <summary>Triggers a run with a context of the test, and waits for the answer.</summary>
     public async Task<FlowTriggerResult> TriggerDirectlyAsync(int replica, TriggerContext context)

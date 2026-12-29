@@ -2,6 +2,7 @@ using System.Text.Json;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Configuration;
 using FlowOrchestrator.Core.Execution;
+using FlowOrchestrator.Core.Execution.Internal;
 using FlowOrchestrator.Core.Storage;
 using static FlowOrchestrator.Core.Tests.Execution.ManifestDeployHarness;
 
@@ -169,6 +170,8 @@ public sealed class TriggerWhileTheStoreFailsTests
         // Assert
         Assert.Equal(isEndedByAWorker ? "Succeeded" : "Failed", sim.RunStatus(runId));
         Assert.Equal(isEndedByAWorker ? [1000] : [1000, 1001], log.Ids.Where(id => id is 1000 or 1001));
+        sim.ShouldFail = null;
+        Assert.Equal(isEndedByAWorker, (await sim.TriggerDirectlyAsync(0, Guid.NewGuid(), Key)).Duplicate);   // the work is done, or it is not
     }
 
     [Fact]
@@ -930,6 +933,7 @@ public sealed class TriggerWhileTheStoreFailsTests
     [Theory]
     [InlineData("""{"order":7}""", 7)]
     [InlineData(null, null)]
+    [InlineData("kept in a form of its own by a store of the host", null)]
     public async Task ARunWhoseTriggerDiedBeforeThePayloadWasSaved_StartsWithThePayloadOfItsRecord(string? recorded, int? order)
     {
         // Arrange - the process ended between the two writes. Startup recovery starts the run, and each step reads the payload from the store.
@@ -997,5 +1001,119 @@ public sealed class TriggerWhileTheStoreFailsTests
         // Assert - the next host to start tries again.
         Assert.Equal((0, 1), (executedMeanwhile, sim.Executions.Count));
         Assert.Equal("Succeeded", sim.RunStatus(runId));
+    }
+
+    [Theory]
+    [InlineData(nameof(IFlowRunControlStore.ConfigureRunAsync), Key, true)]
+    [InlineData(nameof(IFlowRunControlStore.ConfigureRunAsync), Key, false)]
+    [InlineData(nameof(IFlowRunControlStore.ConfigureRunAsync), null, false)]
+    [InlineData(nameof(IOutputsRepository.SaveTriggerDataAsync), Key, true)]
+    [InlineData(nameof(IOutputsRepository.SaveTriggerDataAsync), Key, false)]
+    [InlineData(nameof(IOutputsRepository.SaveTriggerDataAsync), null, false)]
+    public async Task ARunThatAStartingHostHasBegun_WhileItsTriggerHung_GoesOn_AndKeepsItsKey(string failing, string? key, bool isFinished)
+    {
+        // Arrange - the run is recorded, and the next call hangs until it fails. Meanwhile another host starts, finds the run open and runs it, in full or its first step.
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false) { OutputsAreRemote = true };
+        var flow = Flow(FlowId, "1", new StepCollection { ["a"] = Work(), ["b"] = Work("a") });
+        await sim.StartReplicaAsync(0, flow, recover: false);
+        var start = Task.CompletedTask;
+        var hasHung = false;
+        sim.ShouldFail = (call, after) =>
+        {
+            if (call != failing || after || hasHung)
+            {
+                return false;
+            }
+
+            hasHung = true;
+            start = sim.StartReplicaAsync(1, flow, recover: true);
+            if (isFinished)
+            {
+                sim.Drain(workers: 1);
+            }
+            else
+            {
+                sim.Step(workers: 1);
+            }
+
+            return true;
+        };
+
+        // Act
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, Guid.Empty, key));
+        await start;
+        var run = Assert.Single(await sim.Store.GetRunsAsync());
+        var again = key is null ? null : await sim.TriggerDirectlyAsync(0, Guid.Empty, key);
+        sim.Drain(workers: 1);
+
+        // Assert - cut off after its first step, the work would be done halfway, and once more by the repeated request.
+        Assert.Equal("Succeeded", sim.RunStatus(run.Id));
+        Assert.Equal(2, sim.Executions.Count);
+        Assert.True(again is null || (again.RunId, again.Duplicate) == (run.Id, true));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AContextWhoseKeyMayStillBeReserved_CanBeSentAgainAtOnce(bool isAnswerOfTheReservationLost)
+    {
+        // Arrange - the key was taken, or could not be freed, and nobody heard of it. With a new id the next call would wait until the reservation has expired.
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false);
+        var flow = Flow(FlowId, "1", new StepCollection { ["a"] = Work() });
+        await sim.StartReplicaAsync(0, flow, recover: false);
+        var context = Context(flow, key: Key);
+        var isAway = false;
+        sim.ShouldFail = (call, after) => isAnswerOfTheReservationLost
+            ? isAway |= call == nameof(IFlowRunControlStore.TryRegisterIdempotencyKeyAsync) && after
+            : !after && call is nameof(IFlowRunStore.StartRunAsync) or nameof(IFlowRunControlStore.ReleaseIdempotencyKeyAsync);
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, context));
+        sim.ShouldFail = null;
+        sim.Waited.Clear();
+
+        // Act
+        var again = await sim.TriggerDirectlyAsync(0, context);
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.False(again.Duplicate);
+        Assert.Empty(sim.Waited);
+        Assert.Equal("Succeeded", sim.RunStatus(again.RunId!.Value));
+        Assert.Single(sim.Executions);
+    }
+
+    [Fact]
+    public async Task ACancellationOfTheDriver_WhileTheKeyIsFreed_DoesNotHideTheOutage()
+    {
+        // Arrange - an endpoint answers the outage with 503. No token was passed, so the cancellation is a failure like any other.
+        var sim = await StartAsync();
+        sim.FailureOf = static call => call == nameof(IFlowRunControlStore.ReleaseIdempotencyKeyAsync) ? new TaskCanceledException() : new SimulatedOutage(call);
+        sim.ShouldFail = static (call, after) => !after && call is nameof(IFlowRunStore.StartRunAsync) or nameof(IFlowRunControlStore.ReleaseIdempotencyKeyAsync);
+
+        // Act
+        var error = await Record.ExceptionAsync(() => sim.TriggerDirectlyAsync(0, Guid.Empty, Key));
+
+        // Assert
+        Assert.IsType<SimulatedOutage>(error);
+    }
+
+    [Fact]
+    public async Task AStartWithManyRuns_WhosePayloadsCannotBeRead_WaitsOnce()
+    {
+        // Arrange - the runs can be read and their payloads cannot, as when these are in another store. Two seconds for each run would hold up the start of the host.
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false) { OutputsAreRemote = true };
+        for (var i = 0; i < 20; i++)
+        {
+            await sim.Store.StartRunAsync(FlowId, "Flow", Guid.NewGuid(), "manual", """{"order":7}""", null);
+        }
+
+        sim.ShouldFail = static (call, after) => call == nameof(IOutputsRepository.GetTriggerDataAsync) && !after;
+
+        // Act
+        await sim.StartReplicaAsync(0, Flow(FlowId, "1", new StepCollection { ["a"] = Work() }), recover: true);
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.Equal(StorageRetry.Pauses, sim.WaitedInRecovery);
+        Assert.Empty(sim.Executions);
     }
 }

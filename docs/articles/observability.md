@@ -229,7 +229,7 @@ IdempotencyKeyReleaseFailed            = 1011   // error: a trigger failed, and 
 StaleScheduleRejected                  = 1012   // warning: a schedule fired for a cron trigger that the flow no longer has; no run was started
 IdempotencyReservationTakenOver        = 1013   // warning: a retry took over the key of a trigger that died before its run started
 StaleReservationRunCompletionFailed    = 1014   // warning: the abandoned run of that key could not be closed
-UnstartedRunNotClosed                  = 1027   // warning: a trigger failed, and nobody knows whether its run was recorded; if it was, the next host that starts runs it
+UnstartedRunNotClosed                  = 1027   // warning: a trigger failed, and nobody knows whether its run was recorded; if it was, it can be run later, at the latest by the next host that starts
 
 // Steps
 StepStarted                            = 2000   // debug: a handler is about to run
