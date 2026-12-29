@@ -31,18 +31,30 @@ internal sealed class CidrMatcher
     /// <summary>Parses a sequence of CIDR / range / wildcard / single-IP strings; invalid entries are dropped.</summary>
     /// <param name="entries">Raw entry strings.</param>
     public CidrMatcher(IEnumerable<string> entries)
+        : this(entries, unreadable: null)
     {
-        _entries = (entries ?? Array.Empty<string>())
-            .Select(raw => TryParse(raw, out var entry) ? (Success: true, Entry: entry) : (Success: false, Entry: default))
-            .Where(parsed => parsed.Success)
-            .Select(parsed => parsed.Entry)
-            .ToArray();
     }
 
-    /// <summary>Whether an entry can be read. The constructor drops one that cannot, so whoever configures a list asks this first.</summary>
-    /// <param name="entry">The entry as written.</param>
-    /// <returns><see langword="true"/> for one of the forms listed on this type.</returns>
-    public static bool IsValid(string entry) => TryParse(entry, out _);
+    /// <summary>Parses entries as the other constructor does, and says which of them were dropped.</summary>
+    /// <param name="entries">Raw entry strings.</param>
+    /// <param name="unreadable">Gets the entries that are none of the forms listed on this type.</param>
+    internal CidrMatcher(IEnumerable<string> entries, ICollection<string>? unreadable)
+    {
+        var parsed = new List<Entry>();
+        foreach (var raw in entries ?? Array.Empty<string>())
+        {
+            if (TryParse(raw, out var entry))
+            {
+                parsed.Add(entry);
+            }
+            else
+            {
+                unreadable?.Add(raw);
+            }
+        }
+
+        _entries = [.. parsed];
+    }
 
     /// <summary>Returns <see langword="true"/> when <paramref name="address"/> falls inside any registered entry.</summary>
     /// <param name="address">Address to test; <see langword="null"/> always returns <see langword="false"/>.</param>
@@ -159,8 +171,17 @@ internal sealed class CidrMatcher
     /// think: <c>203.0.113</c> is 203.0.0.113, and <c>010</c> is 8.
     /// </summary>
     private static bool TryParseAddress(string text, [NotNullWhen(true)] out IPAddress? address)
-        => IPAddress.TryParse(text, out address)
-            && (address.AddressFamily != AddressFamily.InterNetwork || string.Equals(address.ToString(), text, StringComparison.Ordinal));
+    {
+        if (!IPAddress.TryParse(text, out address))
+        {
+            return false;
+        }
+
+        // Written back into a buffer: this runs for each entry of a list with each delivery.
+        Span<char> written = stackalloc char[15];
+        return address.AddressFamily != AddressFamily.InterNetwork
+            || (address.TryFormat(written, out var length) && text.AsSpan().SequenceEqual(written[..length]));
+    }
 
     private static bool TryParseIPv4Wildcard(string raw, out Entry entry)
     {

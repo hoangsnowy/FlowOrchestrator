@@ -135,7 +135,7 @@ internal static class ManifestSecretRedactor
             return null;
         var masked = new Dictionary<string, string>(headers.Count, StringComparer.OrdinalIgnoreCase);
         foreach (var (name, value) in headers)
-            masked[name] = IsSecretName(name) ? Mask : value;
+            masked[name] = IsSecretName(name) ? Mask : RedactText(value);
         return masked;
     }
 
@@ -286,7 +286,8 @@ internal static class ManifestSecretRedactor
             || text.Contains("\\n   at ", StringComparison.Ordinal);
 
     /// <summary>Whether a text made of stored values may hold one that is masked, or the text of an exception. In doubt it does.</summary>
-    private static bool HoldsHiddenText(string text) => MayContainSecretName(text) || IsExceptionText(text);
+    private static bool HoldsHiddenText(string text)
+        => MayContainSecretName(text) || IsExceptionText(text) || text.Contains("Failed to deserialize inputs for step ", StringComparison.Ordinal);
 
     // The name of a type as Exception.ToString() writes it, nested ones included.
     private static readonly System.Buffers.SearchValues<char> TypeNameCharacters =
@@ -342,15 +343,20 @@ internal static class ManifestSecretRedactor
                         array[i] = redacted;
                 }
                 break;
-            case JsonValue value when value.TryGetValue<string>(out var text) && MayHoldJson(text) && MayContainSecretName(text):
-                // A step that calls an API often keeps the body as one string. Each level of nesting escapes the quotes of
-                // the one inside, so the text of a level is much shorter than that around it and the depth is small.
-                // What cannot be read cannot be shown safely either: JSON that is cut off, or that follows other text ("HTTP 200: {…}").
-                return JsonValue.Create(RedactJson(text) ?? Mask);
+            case JsonValue value when value.TryGetValue<string>(out var text) && RedactText(text) is var shown && !ReferenceEquals(shown, text):
+                return JsonValue.Create(shown);
         }
 
         return node;
     }
+
+    /// <summary>Masks a text that holds JSON: the body of an answer that a step kept as one string, or the value of a header.</summary>
+    /// <returns>The same instance when there is nothing to mask.</returns>
+    /// <remarks>
+    /// Each level of nesting escapes the quotes of the one inside, so the text of a level is much shorter than that around it and the depth is small.
+    /// What cannot be read cannot be shown safely either: JSON that is cut off, or that follows other text ("HTTP 200: {…}").
+    /// </remarks>
+    private static string RedactText(string text) => MayHoldJson(text) && MayContainSecretName(text) ? RedactJson(text) ?? Mask : text;
 
     private static bool MayHoldJson(string text) => text.Contains('{') || text.AsSpan().TrimStart() is ['[' or '"', ..];
 

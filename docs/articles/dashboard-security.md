@@ -232,6 +232,7 @@ side. The demo realm is for local use only.
   repeat values that are masked elsewhere, and name hosts and paths. A reason that a handler returns itself
   (`StepResult.FailedReason`) is shown to viewers, unless it speaks of something that looks like a secret. The values that a `When`
   clause read are hidden when they hold a secret or an error. Viewers cannot search step payloads (`deep=true`) either.
+  What a step writes into its own output is not looked at for exceptions: one that keeps the error of another step there shows it to viewers.
 - **Reverse proxies.** Over plain HTTP browsers send no `Sec-Fetch-Site`, so the dashboard compares
   `Origin` with `Host`. If your proxy rewrites `Host` (and ForwardedHeaders middleware does not restore it),
   list the public origin in `FlowDashboard:TrustedOrigins` (e.g. `["http://flows.corp"]`) or the

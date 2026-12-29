@@ -178,4 +178,38 @@ public sealed class ViewerErrorTextTests
         // Assert
         Assert.Equal($$"""{"log":"{{ManifestSecretRedactor.Mask}}"}""", shown);
     }
+
+    [Fact]
+    public void ErrorOfInputsThatCannotBeRead_IsHiddenInAWhenClause_AsOnItsStep()
+    {
+        // Arrange - the converter of a type can put the value into its message, and "@steps('pay').error" reads the whole reason.
+        const string error = "Failed to deserialize inputs for step 'pay' (type 'Pay') to 'Shop.PayInput': 'val-1' is not a currency.";
+        var trace = System.Text.Json.JsonSerializer.Serialize(new { expression = "@steps('pay').error == null", resolved = $"{error} == null", result = false });
+
+        // Act
+        string?[] shown = [ManifestSecretRedactor.RedactError(error), ManifestSecretRedactor.RedactError($"When clause '@steps('pay').error == null' evaluated to false ({error} == null)."), ManifestSecretRedactor.RedactEvaluationTrace(trace)];
+
+        // Assert
+        Assert.All(shown, text => Assert.DoesNotContain("val-1", text, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void HeaderThatHoldsJson_IsMaskedLikeJson()
+    {
+        // Arrange - a proxy for sign-in passes on what it knows of the user.
+        var headers = new Dictionary<string, string>
+        {
+            ["X-Userinfo"] = """{"name":"Ann","access_token":"val-1"}""",
+            ["X-Cut-Off"] = """{"access_token":"val-1""",
+            ["User-Agent"] = "curl/8.0 (token-less)",
+        };
+
+        // Act
+        var shown = ManifestSecretRedactor.MaskHeaders(headers)!;
+
+        // Assert
+        Assert.All(shown.Values, value => Assert.DoesNotContain("val-1", value, StringComparison.Ordinal));
+        Assert.Contains("Ann", shown["X-Userinfo"], StringComparison.Ordinal);
+        Assert.Equal(headers["User-Agent"], shown["User-Agent"]);
+    }
 }

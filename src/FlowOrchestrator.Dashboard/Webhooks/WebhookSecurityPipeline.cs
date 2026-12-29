@@ -371,7 +371,10 @@ internal sealed class WebhookSecurityPipeline
             // (KMS, asymmetric, etc.) so they handle credential checks themselves.
             if (!customDispatch && string.IsNullOrEmpty(key))
             {
-                _logger?.LogWarning("Webhook signature scheme set on flow {FlowId} but no key configured.", flowId);
+                if (WebhookTriggerInputs.DescribeUncheckedKey(triggerInputs, checksSignatures: true, _customRegistry) is { } keyProblem)
+                    ReportMisconfigured(flowId, triggerKey, keyProblem);
+                else
+                    _logger?.LogWarning("Webhook signature scheme set on flow {FlowId} but no key configured.", flowId);
                 return objection ?? await PersistRejectSignatureAsync(flowId, triggerKey, "key_not_configured", clientIp, bodyBytes, headers, spec, stopwatch, ct).ConfigureAwait(false);
             }
 

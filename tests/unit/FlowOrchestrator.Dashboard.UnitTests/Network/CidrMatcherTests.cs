@@ -234,12 +234,12 @@ public sealed class CidrMatcherTests
     [InlineData("10.0.0.0/33", false)]
     [InlineData("github", false)]
     [InlineData("", false)]
-    public void IsValid_accepts_the_documented_forms_only(string entry, bool expected)
+    public void Entries_are_read_in_the_documented_forms_only(string entry, bool expected)
     {
         // Arrange
 
         // Act
-        var result = CidrMatcher.IsValid(entry);
+        var result = !new CidrMatcher([entry]).IsEmpty;
 
         // Assert
         Assert.Equal(expected, result);
@@ -276,7 +276,7 @@ public sealed class CidrMatcherTests
         // Arrange - .NET reads 203.0.113 as 203.0.0.113, and 010 as 8.
 
         // Act
-        var result = CidrMatcher.IsValid(entry);
+        var result = !new CidrMatcher([entry]).IsEmpty;
 
         // Assert
         Assert.False(result);
@@ -289,7 +289,7 @@ public sealed class CidrMatcherTests
         var entries = KnownPublisherCidrs.All.Concat(["private", "localhost"]).SelectMany(name => KnownPublisherCidrs.TryGet(name)!).ToList();
 
         // Act
-        var unreadable = entries.Where(entry => !CidrMatcher.IsValid(entry)).ToList();
+        var unreadable = entries.Where(entry => new CidrMatcher([entry]).IsEmpty).ToList();
 
         // Assert
         Assert.NotEmpty(entries);

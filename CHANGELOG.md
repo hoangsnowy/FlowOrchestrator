@@ -21,7 +21,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   value was ignored, and the endpoint had no such protection. A blank text still counts as not set. Not checked with `EnforcementMode = Off`.
 - **`MapFlowDashboard()` without `AddFlowDashboard(...)`.** The dashboard came up, but webhooks skipped their gates and Basic Auth was not read from the configuration.
 
-On a host that has not seen the flow at startup, the deliveries are refused instead: `401` with `signature_scheme_missing`, `key_not_configured` or `secret_not_configured`, `403` with `ip_rules_invalid`. For a limit that cannot be read, the
+On a host that has not seen the flow at startup, `Enforce`, the default, refuses the deliveries instead: `401` with `signature_scheme_missing`, `key_not_configured` or `secret_not_configured`, `403` with `ip_rules_invalid`. `Audit` records them and lets them through, except for `secret_not_configured`. For a limit that cannot be read, the
 value of the host applies. EventId 4015 says once what is wrong.
 
 **These protections now work where they did not, so requests that got through may be refused:**
@@ -41,7 +41,7 @@ This concerns callers with the role `flow-viewer`, and everybody on a dashboard 
 - **Errors.** The message and stack trace of an exception were shown in run detail, the timeline and the event stream. Viewers see its type now. A reason that your handler returns in `StepResult.FailedReason` stays visible, unless it speaks of something
   that looks like a secret.
 - **Why a step was skipped.** The evaluation of a `When` clause showed the values that it read, such as a whole output with a token in it, or the error of another step.
-- **JSON in a string,** such as the body that a step received from an API, was not masked.
+- **JSON in a string,** such as the body that a step received from an API, or the value of a header, was not masked.
 
 ### Fixed — webhook settings that did not do what the documentation says
 
