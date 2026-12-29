@@ -6,6 +6,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [2.3.2] - 2026-12-30
+
+Security release. **Every host with a webhook, or with users who may only view the dashboard, should upgrade.** It also fixes triggers that fail while the database is away, in 2.3.0 and 2.3.1. No API and no schema change.
+
+It fixes [GHSA-hxf6-462w-pv7c](https://github.com/hoangsnowy/FlowOrchestrator/security/advisories/GHSA-hxf6-462w-pv7c) (webhook keys that nothing checked), [GHSA-vv79-5q8p-4252](https://github.com/hoangsnowy/FlowOrchestrator/security/advisories/GHSA-vv79-5q8p-4252) (IP lists),
+[GHSA-wqjj-fmvh-3rq2](https://github.com/hoangsnowy/FlowOrchestrator/security/advisories/GHSA-wqjj-fmvh-3rq2) (the body of Twilio webhooks) and
+[GHSA-pj34-264c-vgx8](https://github.com/hoangsnowy/FlowOrchestrator/security/advisories/GHSA-pj34-264c-vgx8) (what viewers of the dashboard could read).
+
 ### Security — a webhook could be open although it had a key
 
 **Read this before you upgrade: a host with one of these settings no longer starts.** The message names the flow, the trigger and what to change.
