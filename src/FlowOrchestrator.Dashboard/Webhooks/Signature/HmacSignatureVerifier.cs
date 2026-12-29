@@ -286,20 +286,27 @@ internal sealed class HmacSignatureVerifier : IWebhookSignatureVerifier
     /// </summary>
     /// <remarks>
     /// A hash that is there is compared with any body, also with none and with a form: such a URL was signed for one body, and whoever has seen it could start runs with an empty one otherwise.
+    /// It may be there twice, and other parameters may follow it: Twilio has been seen to send both.
     /// </remarks>
     private static bool IsBodyCovered(string url, WebhookSignatureContext context)
     {
+        // The signed text has no separators, so the fields of a signed form can be moved into the URL, with any body beside them. The text of a message
+        // can even have a hash in it, as its sender likes. Among the fields of a message or call is always the account: no URL has it like that.
+        if (url.AsSpan().HasDigitsAfter("AccountSidAC", 32))
+            return false;
+
         var query = url.IndexOf('?', StringComparison.Ordinal);
         if (query < 0 || !Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(url[query..]).TryGetValue("bodySHA256", out var hashes))
         {
-            // The signed text has no separators: the hash of a signed URL can be moved into a form that gives the same text.
-            return context.FormFields is { } fields
-                ? !SignedPayloadBuilder.UrlPlusSortedForm(url, fields).AsSpan().ContainsHashOfBody()
+            // The other way round, the hash of a signed URL can be moved into a form that gives the same text.
+            return context.FormFields is { Count: > 0 } fields
+                ? !Encoding.UTF8.GetString(SignedPayloadBuilder.UrlPlusSortedForm(url, fields)).AsSpan().HasDigitsAfter("bodySHA256=", 64)
                 : context.Body.IsEmpty;
         }
 
-        return hashes is [{ Length: 64 } hash]
-            && CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(hash.ToLowerInvariant()), Encoding.ASCII.GetBytes(Convert.ToHexStringLower(SHA256.HashData(context.Body.Span))));
+        // The caller knows both sides, so there is nothing that the time of the comparison could tell.
+        var hashOfBody = Convert.ToHexString(SHA256.HashData(context.Body.Span));
+        return hashes.Count > 0 && hashes.All(hash => string.Equals(hash, hashOfBody, StringComparison.OrdinalIgnoreCase));
     }
 
     private bool TryBuildSignedPayload(
@@ -484,19 +491,16 @@ internal sealed class HmacSignatureVerifier : IWebhookSignatureVerifier
     }
 }
 
-/// <summary>Looks for the hash of a body in a signed text.</summary>
+/// <summary>Looks for the account or the hash of Twilio in a signed text.</summary>
 file static class SignedTextExtensions
 {
-    private const int HexLength = 64;
-
-    /// <summary>Whether the text has <c>bodySHA256=</c> and 64 hexadecimal digits after it, at any place.</summary>
-    public static bool ContainsHashOfBody(this Span<byte> text)
+    /// <summary>Whether the text has <paramref name="word"/> and that many hexadecimal digits after it, at any place. O(length of the text).</summary>
+    public static bool HasDigitsAfter(this ReadOnlySpan<char> text, string word, int digits)
     {
-        var rest = Encoding.UTF8.GetString(text).AsSpan();
-        for (var at = rest.IndexOf("bodySHA256=", StringComparison.OrdinalIgnoreCase); at >= 0; at = rest.IndexOf("bodySHA256=", StringComparison.OrdinalIgnoreCase))
+        for (var at = text.IndexOf(word, StringComparison.OrdinalIgnoreCase); at >= 0; at = text.IndexOf(word, StringComparison.OrdinalIgnoreCase))
         {
-            rest = rest[(at + "bodySHA256=".Length)..];
-            if (rest.Length >= HexLength && !rest[..HexLength].ContainsAnyExcept("0123456789abcdefABCDEF"))
+            text = text[(at + word.Length)..];
+            if (text.Length >= digits && !text[..digits].ContainsAnyExcept("0123456789abcdefABCDEF"))
                 return true;
         }
 

@@ -440,11 +440,47 @@ public sealed class WebhookDocumentedGateTests
         var emptyForm = await SendSignedAsync($"?bodySHA256={hash}", "&", "application/x-www-form-urlencoded", signedFields: "");
         // The hash moved from the signed URL into a form: the signed text is the same.
         var moved = await SendSignedAsync("", $"%3FbodySHA256%3D={hash}", "application/x-www-form-urlencoded", signedFields: $"?bodySHA256={hash}");
-        var twice = await SendSignedAsync($"?bodySHA256={hash}&bodySHA256={hash}", body);
+        // Twilio has been seen to send the hash twice, with parameters after it: github.com/twilio/twilio-php/issues/861.
+        var twice = await SendSignedAsync($"?bodySHA256={hash}&bodySHA256={hash}&AccountSid=AC{hash[..32]}&Status=pending-review", body);
+        var twoHashes = await SendSignedAsync($"?bodySHA256={hash}&bodySHA256={new string('0', 64)}", body);
+        // The signature of a message, whose fields are signed without separators, with the fields moved into the URL. The sender of the message chose its text.
+        var otherHash = Convert.ToHexStringLower(SHA256.HashData("{}"u8));
+        var movedFields = await SendSignedAsync($"?tenant=7AccountSidAC{hash[..32]}Body&bodySHA256={otherHash}&From+15551234567", "{}");
+        var movedFieldsAlone = await SendSignedAsync($"?tenant=7AccountSidAC{hash[..32]}BodyHelloFrom+15551234567", "");
+        var movedInPart = await SendSignedAsync($"?tenant=7AccountSidAC{hash[..32]}", "a=b", "application/x-www-form-urlencoded");
+        // JSON is read out of any body, so its type must not decide whether the hash is compared.
+        var otherType = await SendSignedAsync($"?bodySHA256={hash}", "{}", "text/plain", signedFields: "");
 
         // Assert
-        Assert.Equal((HttpStatusCode.OK, HttpStatusCode.OK, HttpStatusCode.OK), (genuine, form, formWithQuery));
-        Assert.All([otherBody, withoutHash, otherQuery, nothing, emptyForm, moved, twice], status => Assert.Equal(HttpStatusCode.Unauthorized, status));
+        Assert.Equal((HttpStatusCode.OK, HttpStatusCode.OK, HttpStatusCode.OK, HttpStatusCode.OK), (genuine, form, formWithQuery, twice));
+        Assert.All([otherBody, withoutHash, otherQuery, nothing, emptyForm, moved, movedFields, movedFieldsAlone, movedInPart, twoHashes, otherType], status => Assert.Equal(HttpStatusCode.Unauthorized, status));
+    }
+
+    [Fact]
+    public async Task Custom_scheme_that_signs_URL_and_form_compares_the_hash_of_the_body_too()
+    {
+        // Arrange - nothing in it is as Twilio has it, except what is signed.
+        const string body = """{"status":"delivered"}""";
+        using var server = Server(
+            Flow(("webhookHmacKey", Key), ("webhookSignatureScheme", "Custom"), ("webhookSignatureHeader", "X-Sig"), ("webhookSignedPayloadStrategy", "UrlPlusSortedForm")),
+            WebhookEnforcementMode.Enforce);
+        var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(body)));
+        async Task<HttpStatusCode> SendSignedAsync(string query, string content)
+        {
+            var path = "/flows/api/webhook/orders" + query;
+            using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = new StringContent(content, Encoding.UTF8, "application/json") };
+            request.Headers.Add("X-Sig", Hex(server.Client.BaseAddress!.ToString().TrimEnd('/') + path));
+            using var response = await server.Client.SendAsync(request);
+            return response.StatusCode;
+        }
+
+        // Act
+        var genuine = await SendSignedAsync($"?bodySHA256={hash}", body);
+        var otherBody = await SendSignedAsync($"?bodySHA256={hash}", "{}");
+        var withoutHash = await SendSignedAsync("", body);
+
+        // Assert
+        Assert.Equal((HttpStatusCode.OK, HttpStatusCode.Unauthorized, HttpStatusCode.Unauthorized), (genuine, otherBody, withoutHash));
     }
 
     private static readonly byte[] _svixKey = Encoding.UTF8.GetBytes("0123456789abcdef01234567");
