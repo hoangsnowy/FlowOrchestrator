@@ -674,6 +674,7 @@ internal sealed partial class FlowOrchestratorEngine
                 if (StorageOutage.IsTransient(first) && !StorageOutage.IsTransient(second))
                 {
                     // When the first write has gone through, a database refuses the id. The caller has to hear of the outage, not of that: an endpoint answers it with 503.
+                    EngineLog.RunStartTrackingFailed(_logger, second);
                     ExceptionDispatchInfo.Throw(first);
                 }
 
@@ -801,12 +802,12 @@ internal sealed partial class FlowOrchestratorEngine
     }
 
     /// <summary>
-    /// Cancels and fails a run whose creation was reported as failed twice, if it is there and has not begun. Otherwise startup recovery would start it later, although
+    /// Cancels and fails a run whose creation was reported as failed twice, if it is there and nobody has begun it. Otherwise startup recovery would start it later, although
     /// the caller has heard that the trigger failed. Best-effort.
     /// </summary>
     /// <param name="triggerContext">The trigger. Its idempotency key is not released here.</param>
     /// <param name="manifestHash">The version the run has to be pinned to; <see langword="null"/> for a run that is not pinned.</param>
-    /// <returns><see langword="false"/> when the run may still be open.</returns>
+    /// <returns><see langword="false"/> when the run may still be open, or goes on.</returns>
     /// <remarks>Tries for two seconds: what cut the connection is often a failover, which takes a moment.</remarks>
     private async Task<bool> CloseRunThatMayHaveStartedAsync(ITriggerContext triggerContext, string? manifestHash = null)
     {
@@ -817,11 +818,16 @@ internal sealed partial class FlowOrchestratorEngine
             try
             {
                 if ((manifestHash is not null && (await _pinStore!.GetRunPinAsync(runId).ConfigureAwait(false)).ManifestHash != manifestHash)
-                    || (await _runStore.GetRunAsync(runId).ConfigureAwait(false))?.FlowId != triggerContext.Flow.Id
-                    || await HasStartedWorkAsync(runId).ConfigureAwait(false))
+                    || (await _runStore.GetRunAsync(runId).ConfigureAwait(false))?.FlowId != triggerContext.Flow.Id)
                 {
-                    // Not there, another run, or one that somebody has begun.
+                    // Not there, or another run.
                     return true;
+                }
+
+                if (await HasStartedWorkAsync(runId).ConfigureAwait(false))
+                {
+                    // A host that has started just now has begun it. It goes on, and so its idempotency key stays: the repeated request is a duplicate of it.
+                    return false;
                 }
 
                 isKnown = true;

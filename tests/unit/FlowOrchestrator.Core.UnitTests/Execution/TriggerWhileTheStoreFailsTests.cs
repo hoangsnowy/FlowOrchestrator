@@ -767,6 +767,54 @@ public sealed class TriggerWhileTheStoreFailsTests
         Assert.Equal("Failed", sim.RunStatus(closed.Id));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARunThatAStartingHostHasBegunMeanwhile_GoesOn_AndTheRepeatedRequestIsItsDuplicate(bool isPinned)
+    {
+        // Arrange - the write of the run went through, and only its answer was lost. A host that starts just now finds the run open and sends its first step.
+        var sim = new InterleavingSim(seed: 1, yieldInStores: false) { Pinning = isPinned ? new ManifestPinningOptions { Enabled = true }.PinAll() : new() };
+        await sim.StartReplicaAsync(0, Flow(FlowId, "1", new StepCollection { ["a"] = Work() }), recover: false);
+        var isWritten = false;
+        var reads = 0;
+        var begin = Task.CompletedTask;
+        sim.ShouldFail = (call, after) =>
+        {
+            if (call is nameof(IFlowRunStore.StartRunAsync) or nameof(IFlowManifestPinStore.StartPinnedRunAsync))
+            {
+                isWritten |= after;
+                return isWritten;
+            }
+
+            if (call != nameof(IFlowRunStore.GetRunAsync) || after || ++reads > 2)
+            {
+                return false;
+            }
+
+            begin = reads == 2 ? BeginAsync() : begin;
+            return true;
+        };
+        await Assert.ThrowsAsync<SimulatedOutage>(() => sim.TriggerDirectlyAsync(0, Guid.Empty, Key));
+        await begin;
+        var run = Assert.Single(await sim.Store.GetRunsAsync());
+
+        // Act
+        var again = await sim.TriggerDirectlyAsync(0, Guid.Empty, Key);
+        sim.Drain(workers: 1);
+
+        // Assert
+        Assert.Equal((run.Id, true), (again.RunId, again.Duplicate));
+        Assert.Equal("Succeeded", sim.RunStatus(run.Id));
+        Assert.Single(sim.Executions);
+
+        async Task BeginAsync()
+        {
+            var id = (await sim.Store.GetRunsAsync())[0].Id;
+            await sim.Store.TryRecordDispatchAsync(id, "a");
+            await sim.Dispatcher.EnqueueStepAsync(Context(sim.Flow(0), id), sim.Flow(0), new StepInstance("a", "Work") { RunId = id });
+        }
+    }
+
     [Fact]
     public async Task ACallerHearsOfTheOutage_NotOfTheIdThatTheSecondWriteFindsTaken()
     {
