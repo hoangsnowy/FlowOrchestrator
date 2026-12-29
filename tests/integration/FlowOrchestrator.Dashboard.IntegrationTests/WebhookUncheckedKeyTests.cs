@@ -46,9 +46,14 @@ public sealed class WebhookUncheckedKeyTests
     }
 
     // The flow is registered after the dashboard is mapped, so the startup check has not seen it: only the request can refuse.
-    private static DashboardTestServer ServerWith(WebhookEnforcementMode mode, IFlowDefinition flow)
+    private static DashboardTestServer ServerWith(WebhookEnforcementMode mode, IFlowDefinition flow, WebhookLogs? logs = null)
     {
-        var server = DashboardTestServer.WithServices(s => s.AddFlowDashboard(o => o.UseWebhookSecurity(w => w.UseEnforcementMode(mode))));
+        var server = DashboardTestServer.WithServices(s =>
+        {
+            if (logs is not null)
+                s.AddSingleton<ILoggerProvider>(logs);
+            s.AddFlowDashboard(o => o.UseWebhookSecurity(w => w.UseEnforcementMode(mode)));
+        });
         var id = flow.Id;
         server.FlowRepository.GetAllFlowsAsync().Returns(new[] { flow });
         server.FlowStore.GetByIdAsync(id).Returns(new FlowDefinitionRecord { Id = id, IsEnabled = true });
@@ -167,12 +172,12 @@ public sealed class WebhookUncheckedKeyTests
     }
 
     [Theory]
-    [InlineData(WebhookEnforcementMode.Off, HttpStatusCode.OK)]
+    [InlineData(WebhookEnforcementMode.Off, HttpStatusCode.Unauthorized)]
     [InlineData(WebhookEnforcementMode.Audit, HttpStatusCode.OK)]
     [InlineData(WebhookEnforcementMode.Enforce, HttpStatusCode.Unauthorized)]
-    public async Task HmacKey_WithItsScheme_FollowsTheMode_WhateverAnEmptySecretBesideIt(WebhookEnforcementMode mode, HttpStatusCode expected)
+    public async Task HmacKey_WithItsScheme_BesideAnEmptySecret_FollowsTheMode_ExceptInOff(WebhookEnforcementMode mode, HttpStatusCode expected)
     {
-        // Arrange
+        // Arrange - in Off, the default of 1.x, nothing checks the signature. The secret would be the only protection, and has no value.
         using var server = ServerWith(mode, WebhookFlow(("webhookHmacKey", Key), ("webhookSignatureScheme", "GitHub"), ("webhookSecret", null)));
 
         // Act - without a signature
@@ -207,16 +212,25 @@ public sealed class WebhookUncheckedKeyTests
         Assert.Equal((HttpStatusCode.Unauthorized, HttpStatusCode.Unauthorized, HttpStatusCode.OK), (withoutKey, wrongKey, rightKey));
     }
 
-    [Fact]
-    public async Task Secret_ThatIsANumber_IsChecked()
+    public static TheoryData<object, string> NumericSecrets() => new()
+    {
+        { 48151623, "48151623" },
+        { JsonSerializer.Deserialize<JsonElement>("48151623"), "48151623" },
+        { JsonSerializer.Deserialize<JsonElement>("12345678901234567890"), "12345678901234567890" },
+        { JsonSerializer.Deserialize<JsonElement>("1.10"), "1.10" },
+    };
+
+    [Theory]
+    [MemberData(nameof(NumericSecrets))]
+    public async Task Secret_ThatIsANumber_IsChecked(object secret, string key)
     {
         // Arrange
-        var flow = WebhookFlow(("webhookSecret", 48151623));
+        var flow = WebhookFlow(("webhookSecret", secret));
         using var server = ServerWith(WebhookEnforcementMode.Enforce, flow);
 
         // Act
         var withoutKey = await DeliverAsync(server);
-        var rightKey = await DeliverAsync(server, "48151623");
+        var rightKey = await DeliverAsync(server, key);
 
         // Assert
         Assert.Equal((HttpStatusCode.Unauthorized, HttpStatusCode.OK), (withoutKey, rightKey));
@@ -278,8 +292,8 @@ public sealed class WebhookUncheckedKeyTests
     [Fact]
     public async Task Secret_ThatIsNotAText_IsNoSecret()
     {
-        // Arrange - config.GetSection("Key") without .Value, a byte array or a list: as a text each is the name of a .NET type, which everybody can guess.
-        object[] values = [new byte[] { 1, 2, 3 }, new[] { Key }, new object()];
+        // Arrange - config.GetSection("Key") without .Value, a byte array or a list: as a text each is the name of a .NET type, which everybody can guess. So is "False".
+        object[] values = [new byte[] { 1, 2, 3 }, new[] { Key }, new object(), false, JsonSerializer.SerializeToElement(false)];
 
         // Act
         var answers = new List<(HttpStatusCode Status, Exception? AtStartup)>();
@@ -295,6 +309,38 @@ public sealed class WebhookUncheckedKeyTests
             Assert.Equal(HttpStatusCode.Unauthorized, answer.Status);
             Assert.IsType<InvalidOperationException>(answer.AtStartup);
         });
+    }
+
+    [Theory]
+    [InlineData(WebhookEnforcementMode.Enforce)]
+    [InlineData(WebhookEnforcementMode.Audit)]
+    public void Scheme_ThatIsNotAText_StopsTheHost(WebhookEnforcementMode mode)
+    {
+        // Arrange - config.GetSection("Scheme") without .Value names no scheme, and is not "no scheme" either. The shared key makes it look protected.
+        var flow = WebhookFlow(("webhookSignatureScheme", new object()), ("webhookSecret", Key));
+
+        // Act
+        var ex = StartHostWith(mode, flow);
+
+        // Assert
+        Assert.Contains("webhookSignatureScheme", Assert.IsType<InvalidOperationException>(ex).Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task KeyWithoutAValue_IsReportedOnce_HoweverManyDeliveriesCome()
+    {
+        // Arrange - anybody can send deliveries, so they must not fill the log.
+        var logs = new WebhookLogs();
+        var flow = WebhookFlow(("webhookSignatureScheme", "GitHub"), ("webhookHmacKey", ""));
+        using var server = ServerWith(WebhookEnforcementMode.Enforce, flow, logs);
+
+        // Act
+        for (var i = 0; i < 3; i++)
+            await DeliverAsync(server);
+
+        // Assert
+        Assert.Single(logs.Entries, entry => entry.Id == 4015);
+        Assert.DoesNotContain(logs.Entries, entry => entry.Id == 0);
     }
 
     [Fact]
@@ -382,10 +428,49 @@ public sealed class WebhookUncheckedKeyTests
         Assert.All(logged.SelectMany(l => l), entry => Assert.DoesNotContain(Key, entry.Text, StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Host_WithItsGatesOff_Starts_WhenItsRepositoryCannotAnswerYet(bool throwsAtOnce)
+    {
+        // Arrange - a repository of the host's own, whose table is made by a hosted service: nothing asked it for the flows here up to 1.34.9.
+        var repository = Substitute.For<IFlowRepository>();
+        var pending = new TaskCompletionSource<IReadOnlyList<IFlowDefinition>>();
+        repository.GetAllFlowsAsync().Returns(_ => throwsAtOnce ? throw new InvalidOperationException("no such table") : new ValueTask<IReadOnlyList<IFlowDefinition>>(pending.Task));
+
+        // Act
+        var ex = Record.Exception(() =>
+        {
+            using var server = DashboardTestServer.WithServices(s =>
+            {
+                s.AddSingleton(repository);
+                s.AddFlowDashboard();
+            });
+        });
+
+        // Assert
+        Assert.Null(ex);
+    }
+
+    [Fact]
+    public void Host_WithItsGatesOff_Starts_WithAnInputThatIsSetTwice()
+    {
+        // Arrange
+        var flow = WebhookFlow(("webhookSecret", Key), ("WebhookSecret", "other"));
+
+        // Act
+        var ex = StartHostWith(WebhookEnforcementMode.Off, flow);
+
+        // Assert
+        Assert.Null(ex);
+    }
+
     // The README calls AddFlowDashboard optional. Without it there are no gates, and the endpoint only looks at webhookSecret.
-    private static DashboardTestServer HostWithoutGates(IFlowDefinition atStartup, WebhookEnforcementMode mode = WebhookEnforcementMode.Enforce)
+    private static DashboardTestServer HostWithoutGates(IFlowDefinition atStartup, WebhookEnforcementMode mode = WebhookEnforcementMode.Enforce, WebhookLogs? logs = null)
         => DashboardTestServer.WithServices(s =>
         {
+            if (logs is not null)
+                s.AddSingleton<ILoggerProvider>(logs);
             s.AddSingleton(Repository(atStartup));
             s.Configure<FlowDashboardOptions>(o => o.WebhookSecurity.EnforcementMode = mode);
         });
@@ -415,9 +500,10 @@ public sealed class WebhookUncheckedKeyTests
     public async Task HostWithoutGates_RefusesADeliveryThatNeedsThem_AndGoesOnCheckingASharedSecret()
     {
         // Arrange - the flows come after the start, so only the request can refuse.
+        var logs = new WebhookLogs();
         async Task<(HttpStatusCode, HttpStatusCode)> DeliverToAsync(WebhookEnforcementMode mode, params (string, object?)[] inputs)
         {
-            using var server = HostWithoutGates(WebhookFlow(), mode);
+            using var server = HostWithoutGates(WebhookFlow(), mode, logs);
             var late = Repository(WebhookFlow(inputs));
             var repository = server.Services.GetRequiredService<IFlowRepository>();
             var flows = await late.GetAllFlowsAsync();
@@ -430,19 +516,23 @@ public sealed class WebhookUncheckedKeyTests
         var listed = await DeliverToAsync(WebhookEnforcementMode.Enforce, ("webhookIpAllowListPreset", "github"));
         var off = await DeliverToAsync(WebhookEnforcementMode.Off, ("webhookHmacKey", Key), ("webhookSignatureScheme", "GitHub"));
         var shared = await DeliverToAsync(WebhookEnforcementMode.Enforce, ("webhookSecret", Key));
+        var reported = logs.Entries.Count(entry => entry.Id == 4015);
+        var blank = await DeliverToAsync(WebhookEnforcementMode.Off, ("webhookSecret", ""), ("webhookHmacKey", Key), ("webhookSignatureScheme", "GitHub"));
 
         // Assert
         Assert.Equal((HttpStatusCode.Unauthorized, HttpStatusCode.Unauthorized), signed);
         Assert.Equal((HttpStatusCode.Unauthorized, HttpStatusCode.Unauthorized), listed);
         Assert.Equal((HttpStatusCode.OK, HttpStatusCode.OK), off);
         Assert.Equal((HttpStatusCode.Unauthorized, HttpStatusCode.OK), shared);
+        Assert.Equal((HttpStatusCode.Unauthorized, HttpStatusCode.Unauthorized), blank);
+        Assert.Equal((2, 3), (reported, logs.Entries.Count(entry => entry.Id == 4015)));   // once for each trigger, not for each delivery
     }
 
     [Theory]
     [InlineData(WebhookEnforcementMode.Enforce, true, HttpStatusCode.OK)]
     [InlineData(WebhookEnforcementMode.Enforce, false, HttpStatusCode.Unauthorized)]
     [InlineData(WebhookEnforcementMode.Audit, false, HttpStatusCode.OK)]
-    [InlineData(WebhookEnforcementMode.Off, false, HttpStatusCode.OK)]
+    [InlineData(WebhookEnforcementMode.Off, false, HttpStatusCode.Unauthorized)]   // nobody asks it then
     public async Task VerifierOfTheHost_NeedsNoKeyInTheInputs(WebhookEnforcementMode mode, bool accepts, HttpStatusCode expected)
     {
         // Arrange - such a verifier can ask a key vault, or use a public key. The flow is there at startup.
@@ -470,7 +560,7 @@ public sealed class WebhookUncheckedKeyTests
     {
         public System.Collections.Concurrent.ConcurrentQueue<(int Id, string Text)> Entries { get; } = new();
 
-        public ILogger CreateLogger(string categoryName) => categoryName == "FlowOrchestrator.Webhook" ? this : Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+        public ILogger CreateLogger(string categoryName) => (categoryName == "FlowOrchestrator.Webhook" || categoryName.EndsWith(nameof(WebhookSecurityPipeline), StringComparison.Ordinal)) ? this : Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
 
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
 

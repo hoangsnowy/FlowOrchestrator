@@ -7,7 +7,8 @@ namespace FlowOrchestrator.Dashboard.Webhooks;
 /// Root configuration for the webhook hardening pipeline. Lives under
 /// <see cref="FlowDashboardOptions.WebhookSecurity"/> and is opt-in: with the
 /// default <see cref="WebhookEnforcementMode.Off"/> the dashboard webhook
-/// endpoint behaves exactly as it did before v1.25.0.
+/// endpoint behaves as it did before v1.25.0. Since 1.34.10 it refuses the deliveries of a trigger whose
+/// <c>webhookSecret</c> has no value.
 /// </summary>
 public sealed class WebhookSecurityOptions
 {

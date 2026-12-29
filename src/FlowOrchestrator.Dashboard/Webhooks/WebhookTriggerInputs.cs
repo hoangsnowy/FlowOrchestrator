@@ -52,14 +52,13 @@ internal static class WebhookTriggerInputs
     /// <returns>The text; <see langword="null"/> when the input is not set, has a blank value, or one that is not a text, a number or the like.</returns>
     /// <remarks>
     /// A configuration section, a byte array or a list is no text: what .NET makes of it is the name of its type, and as a key
-    /// that would be known to everybody.
+    /// that would be known to everybody. So would "False".
     /// </remarks>
     public static string? GetText(IReadOnlyDictionary<string, object?> inputs, string name)
     {
         var text = inputs.GetValueOrDefault(name) switch
         {
             string value => value,
-            bool flag => flag.ToString(),
             IFormattable value => value.ToString(null, CultureInfo.InvariantCulture),
             _ => null,
         };
@@ -71,19 +70,16 @@ internal static class WebhookTriggerInputs
     /// Such a trigger was meant to be protected, and there is nothing to compare a caller's key with.
     /// </summary>
     /// <param name="inputs">What <see cref="Read"/> returned.</param>
+    /// <param name="gatesRun">Whether signatures are checked at all: not in <see cref="WebhookEnforcementMode.Off"/>, and not on a host without <c>AddFlowDashboard</c>.</param>
     /// <param name="hostVerifiers">The schemes that a verifier of the host checks, if there are any.</param>
     /// <returns>
-    /// <see langword="false"/> also for a trigger that does not need the secret: it has a <c>webhookHmacKey</c> and its scheme, or a
-    /// verifier of the host, which can do without a key in the inputs (KMS, asymmetric keys).
+    /// Where the gates run, <see langword="false"/> also for a trigger that does not need the secret: it has a <c>webhookHmacKey</c> and its
+    /// scheme, or a verifier of the host, which can do without a key in the inputs (KMS, asymmetric keys).
     /// </returns>
-    /// <remarks>
-    /// With a scheme and no other key, the secret is the key of the signatures. A delivery whose signature was not verified, which
-    /// is any delivery in Audit and Off, has to send it as its key then; without a value, nobody can.
-    /// </remarks>
-    public static bool HasSecretWithoutValue(IReadOnlyDictionary<string, object?> inputs, WebhookCustomVerifierRegistry? hostVerifiers)
+    /// <remarks>Where they do not run, the secret is the only thing that protects a webhook, whatever stands beside it.</remarks>
+    public static bool HasSecretWithoutValue(IReadOnlyDictionary<string, object?> inputs, bool gatesRun, WebhookCustomVerifierRegistry? hostVerifiers)
         => inputs.ContainsKey(Secret) && GetText(inputs, Secret) is null
-            && !(NamesScheme(inputs) && GetText(inputs, HmacKey) is not null)
-            && !IsCheckedByHost(inputs, hostVerifiers);
+            && !(gatesRun && ((NamesScheme(inputs) && GetText(inputs, HmacKey) is not null) || IsCheckedByHost(inputs, hostVerifiers)));
 
     /// <summary>
     /// Whether the trigger has a key that is only used to check signatures, and no scheme that says how. No signature is
@@ -99,15 +95,17 @@ internal static class WebhookTriggerInputs
 
     /// <summary>Says what is wrong with the keys of a trigger.</summary>
     /// <param name="inputs">What <see cref="Read"/> returned.</param>
-    /// <param name="checksSignatures">Whether signatures are checked at all: not in <see cref="WebhookEnforcementMode.Off"/>.</param>
+    /// <param name="checksSignatures">Whether signatures are checked at all: not in <see cref="WebhookEnforcementMode.Off"/>, and not on a host without <c>AddFlowDashboard</c>.</param>
     /// <param name="hostVerifiers">The schemes that a verifier of the host checks, if there are any.</param>
     /// <returns>The end of a sentence that starts with the trigger, without any key in it; <see langword="null"/> when all is well.</returns>
     public static string? DescribeUncheckedKey(IReadOnlyDictionary<string, object?> inputs, bool checksSignatures, WebhookCustomVerifierRegistry? hostVerifiers)
     {
-        if (HasSecretWithoutValue(inputs, hostVerifiers))
+        if (HasSecretWithoutValue(inputs, checksSignatures, hostVerifiers))
         {
             return $"sets {Secret} to nothing that can be a key: it is empty, or not a text. Is the setting that it is read from missing? "
-                + "Leave the input out if everybody may call this webhook";
+                + (NamesScheme(inputs)
+                    ? $"The key of a signature belongs into {HmacKey}. Leave {Secret} out then: its value has to come as X-Webhook-Key with every delivery, a signed one too"
+                    : "Leave the input out if everybody may call this webhook");
         }
 
         if (checksSignatures && NamesScheme(inputs) && inputs.ContainsKey(HmacKey) && GetText(inputs, HmacKey) is null
@@ -137,7 +135,8 @@ internal static class WebhookTriggerInputs
     private static object? ToPlainValue(JsonElement json) => json.ValueKind switch
     {
         JsonValueKind.String => json.GetString(),
-        JsonValueKind.Number => json.TryGetInt64(out var whole) ? whole : json.GetDouble(),
+        // A decimal keeps all digits, and the zeros at the end: a number can be a key.
+        JsonValueKind.Number => json.TryGetInt64(out var whole) ? whole : json.TryGetDecimal(out var number) ? number : json.GetDouble(),
         JsonValueKind.True => true,
         JsonValueKind.False => false,
         JsonValueKind.Array => json.EnumerateArray().Select(ToPlainValue).ToList(),

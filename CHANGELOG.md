@@ -16,16 +16,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   value, or leave the input out if everybody may call the webhook.
 - **An IP list that cannot be read:** an unknown preset (`githb`), an entry that is not an address in full (`203.0.113` means 203.0.0.113 to .NET), or an allow list without entries. Such entries were dropped, and an allow list with nothing left in
   it admitted everybody.
-- **An input that is set twice in different spellings** (`webhookSecret` and `WebhookSecret`). This one stops the host in every mode.
+- **An input that is set twice in different spellings** (`webhookSecret` and `WebhookSecret`).
 - **A scheme, an HMAC key or an IP list on a host that maps the dashboard without `AddFlowDashboard(...)`.** The gates come with that call, so nothing checked them.
 
-On a host that has not seen the flow at startup, the deliveries are refused instead: `401` with `signature_scheme_missing`, `key_not_configured`, `secret_not_configured` or `webhook_security_missing`, `403` with `ip_rules_invalid`. EventId 4015
-says once what is wrong.
+On a host that has not seen the flow at startup, `Enforce` refuses the deliveries instead: `401` with `signature_scheme_missing`, `key_not_configured`, `secret_not_configured` or `webhook_security_missing`, `403` with `ip_rules_invalid`. `Audit` records
+them and lets them through, except for `secret_not_configured`. EventId 4015 says once what is wrong.
 
 **With `EnforcementMode = Off`, the default of 1.x, the host starts as before.** Signatures and IP lists are not checked in that mode, as documented, and that includes a trigger that names its scheme and key. Two things change:
 
-- **A `webhookSecret` without a value refuses every delivery** with `401` (EventId 4015, also logged when the host starts). The webhook was open.
-- **The host logs a warning for each trigger with a scheme, an HMAC key or an IP list** (EventId 4018): nothing checks them. Set `EnforcementMode` to `Enforce`, or first to `Audit`.
+- **A `webhookSecret` without a value refuses every delivery** with `401`, whatever stands beside it (EventId 4015, also logged when the host starts). The webhook was open.
+- **The host logs a warning for each trigger with a scheme, an HMAC key or an IP list** (EventId 4018): nothing checks them. Set `EnforcementMode` to `Enforce`, or first to `Audit`. An `IFlowRepository` of your own that does not answer at once is not
+  looked at when the host starts.
 
 **These protections now work where they did not, so requests that got through may be refused:**
 
@@ -43,7 +44,7 @@ This concerns callers with the role `flow-viewer`, and everybody on a dashboard 
 - **Errors.** The message and stack trace of an exception were shown in run detail, the timeline and the event stream. Viewers see its type now. A reason that your handler returns in `StepResult.FailedReason` stays visible, unless it speaks of something
   that looks like a secret.
 - **Why a step was skipped.** The evaluation of a `When` clause showed the values that it read, such as a whole output with a token in it, or the error of another step.
-- **JSON in a string,** such as the body that a step received from an API, was not masked.
+- **JSON in a string,** such as the body that a step received from an API, or the value of a header, was not masked.
 
 ## [1.34.9] - 2026-12-19
 

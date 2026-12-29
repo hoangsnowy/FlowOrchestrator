@@ -51,7 +51,7 @@ internal sealed class WebhookIpRules
         }
 
         var problems = new List<string>();
-        var allow = ReadEntries(inputs, AllowList, problems);
+        var allow = ReadTexts(inputs, AllowList, problems);
         foreach (var input in (string[])[AllowPreset, AllowPresets])
         {
             foreach (var name in ReadTexts(inputs, input, problems))
@@ -74,10 +74,13 @@ internal sealed class WebhookIpRules
             problems.Add($"sets {string.Join(" and ", set)} without an address. Is the setting that it is read from missing? Leave the input out if every address may call this webhook");
         }
 
-        var deny = ReadEntries(inputs, DenyList, problems);
+        // The entries of the presets can be read, so one that cannot is from the list of the trigger.
+        var allowed = hasAllowList ? ReadEntries(allow, AllowList, problems) : null;
+        var deny = ReadTexts(inputs, DenyList, problems);
+        var denied = deny.Count > 0 ? ReadEntries(deny, DenyList, problems) : null;
         return problems.Count > 0
             ? new WebhookIpRules(allow: null, deny: null, string.Join("; it also ", problems))
-            : new WebhookIpRules(hasAllowList ? new CidrMatcher(allow) : null, deny.Count > 0 ? new CidrMatcher(deny) : null, problem: null);
+            : new WebhookIpRules(allowed, denied, problem: null);
     }
 
     /// <summary>Applies the lists to a caller.</summary>
@@ -89,15 +92,16 @@ internal sealed class WebhookIpRules
             : _deny?.Matches(client) == true ? "denylist_hit"
             : null;
 
-    private static List<string> ReadEntries(IReadOnlyDictionary<string, object?> inputs, string name, List<string> problems)
+    private static CidrMatcher ReadEntries(List<string> entries, string name, List<string> problems)
     {
-        var entries = ReadTexts(inputs, name, problems);
-        foreach (var entry in entries.Where(entry => !CidrMatcher.IsValid(entry)))
+        var unreadable = new List<string>();
+        var matcher = new CidrMatcher(entries, unreadable);
+        foreach (var entry in unreadable)
         {
             problems.Add($"has the entry '{entry}' in {name}, which is not an address with all its parts, a CIDR block, a range or a wildcard");
         }
 
-        return entries;
+        return matcher;
     }
 
     /// <summary>The entries of a list that is written as one comma-delimited text or as a collection; blank ones are left out.</summary>
