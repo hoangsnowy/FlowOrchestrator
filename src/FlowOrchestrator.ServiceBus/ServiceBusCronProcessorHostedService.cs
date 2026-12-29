@@ -454,7 +454,7 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
     /// <see cref="FlowSchedulerOptions.PersistOverrides"/> — the dashboard's pause state and cron override.
     /// </summary>
     /// <param name="services">The scope to resolve the stores from.</param>
-    /// <param name="jobId">The job.</param>
+    /// <param name="jobId">The job, as the message names it; for the log.</param>
     /// <param name="flowId">Its flow.</param>
     /// <param name="triggerKey">Its cron trigger.</param>
     /// <returns>
@@ -500,7 +500,8 @@ internal sealed partial class ServiceBusCronProcessorHostedService : BackgroundS
                 return new Schedule(disabled ? ScheduleAuthority.Muted : ScheduleAuthority.Unknown);
             }
 
-            return Judge(record, await stateStore.GetAsync(jobId).ConfigureAwait(false), triggerKey, ownCron);
+            // Not by the id in the message: up to 2.3 an id with an upper-case GUID made a chain of its own, and the pause is stored under the right one.
+            return Judge(record, await stateStore.GetAsync(RecurringTriggerJobId.Create(flowId, triggerKey)).ConfigureAwait(false), triggerKey, ownCron);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

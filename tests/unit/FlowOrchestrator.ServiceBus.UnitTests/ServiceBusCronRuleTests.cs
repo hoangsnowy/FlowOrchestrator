@@ -177,6 +177,24 @@ public sealed class ServiceBusCronRuleTests
     }
 
     [Fact]
+    public async Task Chain_whose_id_is_in_upper_case_follows_the_pause_of_the_schedule()
+    {
+        // Arrange - up to 2.3 the dashboard made one for such an id. A store that compares ids by character does not find the pause under it.
+        var replica = await StartAsync();
+        var before = _queue.Count;
+        await PutOnQueueAsync(EveryMinute, At(12, 16), epoch: At(12, 15, 1), $"flow-{_flowId.ToString("D").ToUpperInvariant()}-tick");
+        var isQueued = _queue.Count == before + 1;
+        await SaveAsync(new() { IsPaused = true }, At(12, 15, 40));
+
+        // Act
+        await RunUntilAsync(At(12, 20, 30), replica);
+
+        // Assert
+        Assert.True(isQueued);
+        Assert.Empty(_fires);
+    }
+
+    [Fact]
     public async Task Tick_that_this_host_does_not_hold_waits_until_the_state_can_be_read()
     {
         // Arrange - paused and resumed, the second time on another host: this one has forgotten the job.
@@ -319,9 +337,9 @@ public sealed class ServiceBusCronRuleTests
         return _state.SaveAsync(state, at);
     }
 
-    private Task PutOnQueueAsync(string cron, DateTimeOffset scheduledFor, DateTimeOffset epoch)
+    private Task PutOnQueueAsync(string cron, DateTimeOffset scheduledFor, DateTimeOffset epoch, string? jobId = null)
         => _queue.CreateClient().CreateSender("flow-cron-triggers").ScheduleMessageAsync(
-            ServiceBusRecurringTriggerHub.BuildCronMessage(_jobId, _flowId, "tick", cron, scheduledFor, _clock.Now, epoch), scheduledFor, TestContext.Current.CancellationToken);
+            ServiceBusRecurringTriggerHub.BuildCronMessage(jobId ?? _jobId, _flowId, "tick", cron, scheduledFor, _clock.Now, epoch), scheduledFor, TestContext.Current.CancellationToken);
 
     private FlowDefinitionRecord Record(Guid id) => new()
     {
