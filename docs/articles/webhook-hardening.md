@@ -255,7 +255,7 @@ proxy preserves the form body verbatim. Twilio and `GitHubLegacy` sign with HMAC
 which is refused (`AlgorithmNotAllowed`) until the host allows it with `sec.AllowLegacySha1()`.
 
 For a JSON body Twilio signs the URL, with the hash of the body in it (`bodySHA256`). The verifier compares that hash with the
-body, and refuses a body that is no form when the URL has no hash.
+body, whatever the body is, and refuses a body that is no form when the URL has no hash.
 
 The webhook endpoint accepts form-encoded bodies for every webhook trigger. The
 decoded fields are handed to the verifier, and the run's trigger body is a JSON

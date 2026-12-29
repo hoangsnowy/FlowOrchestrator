@@ -151,15 +151,16 @@ internal sealed class WebhookSecurityPipeline
         }
     }
 
-    /// <summary>Logs, once per problem, that a trigger is not protected as it says and its deliveries are refused (EventId 4015).</summary>
+    /// <summary>Logs, once per problem, that a trigger is not protected as it says (EventId 4015).</summary>
     /// <param name="flowId">The flow.</param>
     /// <param name="triggerKey">The trigger.</param>
     /// <param name="problem">What is wrong, as the end of a sentence that starts with the trigger.</param>
+    /// <param name="consequence">What becomes of its deliveries.</param>
     /// <remarks>Once, because anybody can send deliveries. Each of them has its row in the delivery log.</remarks>
-    internal void ReportMisconfigured(Guid flowId, string triggerKey, string problem)
+    internal void ReportMisconfigured(Guid flowId, string triggerKey, string problem, string consequence = "Its deliveries are refused; in Audit mode, those with an unchecked HMAC key or an unreadable IP list are only recorded")
     {
         if (_logger is not null && _reportedProblems.TryAdd((flowId, triggerKey, problem), 0))
-            WebhookLog.TriggerMisconfigured(_logger, flowId, triggerKey, problem);
+            WebhookLog.TriggerMisconfigured(_logger, flowId, triggerKey, problem, consequence);
     }
 
     // Bounded: registered flows, times the two reasons.
@@ -287,7 +288,7 @@ internal sealed class WebhookSecurityPipeline
             ReportMisconfigured(flowId, triggerKey, ipProblem);
         // On a host that has not checked it at startup. The value of the host applies then.
         if (DescribeUnreadableLimit(triggerInputs) is { } limitProblem)
-            ReportMisconfigured(flowId, triggerKey, limitProblem);
+            ReportMisconfigured(flowId, triggerKey, limitProblem, "Until that is corrected, the value of the host applies");
 
         // In Audit, a delivery that a gate objects to goes on to the signature if the trigger has a shared key: the endpoint asks for that key when the signature was not verified.
         var needsSignature = WebhookTriggerInputs.GetText(triggerInputs, "webhookSecret") is not null;
@@ -390,10 +391,10 @@ internal sealed class WebhookSecurityPipeline
             WebhookSignatureResult sigResult;
             if (customDispatch)
             {
-                using var scope = _scopeFactory!.CreateScope();
-                var customVerifier = scope.ServiceProvider.GetRequiredKeyedService<IWebhookSignatureVerifier>(_customRegistry!.NameOf(schemeName)!);
                 try
                 {
+                    using var scope = _scopeFactory!.CreateScope();
+                    var customVerifier = scope.ServiceProvider.GetRequiredKeyedService<IWebhookSignatureVerifier>(_customRegistry!.NameOf(schemeName)!);
                     sigResult = customVerifier.Verify(sigCtx);
                 }
                 catch (Exception ex) when (objection is not null && ex is not OutOfMemoryException)
@@ -908,6 +909,8 @@ internal sealed class WebhookSecurityPipeline
         var rate = TryGetDouble(inputs, "webhookRateLimitPermitsPerSecond") is { } own && !double.IsNaN(own) ? own : (double?)null;
         var burst = (int?)TryGetDouble(inputs, "webhookRateLimitBurstSize");
         var perIp = ToFlag(inputs.GetValueOrDefault("webhookRateLimitPerIp"));
+        // Without a rate, a burst below 1 was never used. "Rate 0, burst 0" is how some write "off".
+        burst = rate is null && burst < 1 ? null : burst;
         if (rate is null && burst is null && perIp is null)
             return _options.RateLimit;
 

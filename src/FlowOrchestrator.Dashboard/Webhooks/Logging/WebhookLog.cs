@@ -54,8 +54,8 @@ internal static partial class WebhookLog
     [LoggerMessage(EventId = 4014, Level = LogLevel.Information, Message = "Webhook flow {FlowId} ('{TriggerKey}'): delivery failed before its run started; its replay key was released so the publisher's retry is processed.")]
     public static partial void ReplayKeyReleased(ILogger logger, Guid flowId, string triggerKey);
 
-    [LoggerMessage(EventId = 4015, Level = LogLevel.Error, Message = "Webhook flow {FlowId} ('{TriggerKey}') {Problem}. Its deliveries are refused; in Audit mode, those with an unchecked HMAC key or an unreadable IP list are only recorded.")]
-    public static partial void TriggerMisconfigured(ILogger logger, Guid flowId, string triggerKey, string problem);
+    [LoggerMessage(EventId = 4015, Level = LogLevel.Error, Message = "Webhook flow {FlowId} ('{TriggerKey}') {Problem}. {Consequence}.")]
+    public static partial void TriggerMisconfigured(ILogger logger, Guid flowId, string triggerKey, string problem, string consequence);
 
     [LoggerMessage(EventId = 4016, Level = LogLevel.Warning, Message = "Webhook refused: flow {FlowId} ('{TriggerKey}') is disabled. Logged once a minute at the most.")]
     public static partial void FlowDisabled(ILogger logger, Guid flowId, string triggerKey);
