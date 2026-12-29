@@ -6,6 +6,63 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Security — a webhook could be open although it had a key
+
+**Read this before you upgrade: a host with one of these settings no longer starts.** The message names the flow, the trigger and what to change.
+
+- **`webhookHmacKey` without `webhookSignatureScheme`.** No signature was checked, so everybody who knew the URL could start runs. The hardening checklist in `SECURITY.md` asked for the key and did not mention the scheme. Name the scheme of the
+  sender, use `webhookSecret` if it sends a shared key, or set the scheme to `None` if its requests are not signed.
+- **`webhookSecret` or `webhookHmacKey` without a usable value,** most often because the setting that it is read from is missing, or because it is not a text (`GetSection("Key")` without `.Value`). An empty secret left the webhook open. Supply the
+  value, or leave the input out if everybody may call the webhook.
+- **An IP list that cannot be read:** an unknown preset (`githb`), an entry that is not an address in full (`203.0.113` means 203.0.0.113 to .NET), or an allow list without entries. Such entries were dropped, and an allow list with nothing left in
+  it admitted everybody.
+- **An input that is set twice in different spellings** (`webhookSecret` and `WebhookSecret`).
+- **A limit that cannot be read:** `webhookReplayToleranceSeconds = "5m"`, a `TimeSpan` or a negative number, a rate or burst that is not a number, a burst below 1 beside a rate, a `webhookRateLimitPerIp` that is neither true nor false. Such a
+  value was ignored, and the endpoint had no such protection. A blank text still counts as not set. Not checked with `EnforcementMode = Off`.
+- **`MapFlowDashboard()` without `AddFlowDashboard(...)`.** The dashboard came up, but webhooks skipped their gates and Basic Auth was not read from the configuration.
+
+On a host that has not seen the flow at startup, `Enforce`, the default, refuses the deliveries instead: `401` with `signature_scheme_missing`, `key_not_configured` or `secret_not_configured`, `403` with `ip_rules_invalid`. `Audit` records them and lets them through, except for `secret_not_configured`. For a limit that cannot be read, the
+value of the host applies. EventId 4015 says once what is wrong.
+
+**These protections now work where they did not, so requests that got through may be refused:**
+
+- IPv4 entries on a listener for both address families (`http://*:8080`, the default in containers), which reports callers as `::ffff:203.0.113.7`. A deny list blocked nobody there, and an allow list everybody. Entries in that notation
+  apply to IPv4 callers as well.
+- Callers behind a proxy that appends the port in `X-Forwarded-For`, as Azure Application Gateway does. The rules were applied to the address of the proxy.
+- A `webhookSecret` or IP list in a manifest that was read from JSON, and a `webhookSecret` in another case or given as a number. All of them were ignored.
+- A blank `webhookHmacKey` or `webhookHmacKeyPrevious` beside a scheme. A signature made with that blank text was accepted.
+- The body of a Twilio webhook that is no form. Twilio signs the URL then, with the hash of the body in it, and nobody compared the hash. A JSON body without `bodySHA256` in the URL is refused, and so is any other body than the one of the hash.
+
+### Security — viewers could read what the dashboard masks
+
+This concerns callers with the role `flow-viewer`, and everybody on a dashboard without authentication outside Development. Operators see what they saw before.
+
+- **Search.** `GET /flows/api/runs?deep=true` told whether a masked value contains a text, and so gave it away piece by piece. `deep` is ignored for viewers now, and the page does not offer it to them.
+- **Errors.** The message and stack trace of an exception were shown in run detail, the timeline and the event stream. Viewers see its type now. A reason that your handler returns in `StepResult.FailedReason` stays visible, unless it speaks of something
+  that looks like a secret.
+- **Why a step was skipped.** The evaluation of a `When` clause showed the values that it read, such as a whole output with a token in it, or the error of another step.
+- **JSON in a string,** such as the body that a step received from an API, or the value of a header, was not masked.
+
+### Fixed — webhook settings that did not do what the documentation says
+
+- **Audit mode refused genuine deliveries** with `401` if the key is in `webhookSecret` and the IP, rate or replay gate objected to them. It records the objection and lets them through, as it always did with the key in `webhookHmacKey`.
+- **`webhookSignatureScheme = "Custom"` with a signed timestamp** read `webhookTimestampHeader` only when `webhookRequireTimestamp` was set, and refused every delivery otherwise.
+- **A verifier of your own** (`AddWebhookSignatureVerifier`) that the manifest names in another case answered `500`.
+- **IP presets refused genuine deliveries.** `github`, `stripe`, `shopify`, `atlassian` and `bitbucket` were out of date, `shopify` entirely, and have the lists that the publishers show on 2026-12-29. `twilio`, `square`, `slack`, `mailgun` and
+  `zoom` are unchanged: there is no such list, or it was not compared. Do not rely on them, and verify the signature.
+- **The rate limit did not keep the rate that was set.** A rate below one per second was rounded up to one, and a burst below the rate capped it: 10 per second with a burst of 1 let one delivery through. If you set a small burst to get a lower rate,
+  lower the rate instead.
+- **A burst or `webhookRateLimitPerIp` on a trigger without a rate** was ignored. They change the limit of the host now.
+- **With `perIp`, the limiter kept a bucket and a timer for every address** until the process ended. It has no timers now and drops the buckets of callers that are gone.
+- **`webhookRateLimitPerIp` given as a text**, as `appsettings.json` gives it, was ignored, as were a rate or tolerance of the type `decimal` or `float`.
+- **Deliveries to a disabled flow (`403`) and bodies over the limit (`413`)** left no trace. They are logged (EventId 4016 and 4004, once a minute at the most) and counted in `webhook_received_total` and `webhook_rejected_total`, with the reasons `flow_disabled` and
+  `payload_too_large`. They still get no row in the delivery log.
+- **A row of the delivery log that could not be written** for an accepted delivery was lost without a word. It is logged (EventId 4008).
+- **`webhookAcceptedVersions`** in a manifest read from JSON was ignored.
+
+The page about [webhook hardening](docs/articles/webhook-hardening.md) has been compared with the code line by line. Three corrections matter if you followed it: Svix, Clerk and Resend send `svix-*` headers, which the `StandardWebhooks` scheme does not read,
+and Lemon Squeezy uses neither; the page has the settings for them now. An address on the deny list is refused also when it is on the allow list. `webhookNonceHeader` has no effect on a signed delivery.
+
 ### Fixed — a trigger that failed could start its run later, without the payload
 
 When a trigger failed after its run had been recorded, and before the first step was sent, the caller was told so, but the run stayed `Running` without a step. The next host that started then ran it, often beside

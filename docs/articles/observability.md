@@ -259,9 +259,9 @@ ReplayStoreFailed             = 4009   // reserved
 RotationUsedPreviousKey       = 4010   // accepted with rotated-out key — info
 ConflictingKeyFields          = 4011   // both webhookHmacKey and webhookSecret configured — warning
 SignatureSchemeUnknown        = 4012   // webhookSignatureScheme names a scheme nothing can verify — error
-TriggerMisconfigured          = 4015   // a key that nothing checks, or an IP list or limit that cannot be read (2.4) — error
-FlowDisabled                  = 4016   // delivery to a disabled flow, once a minute at the most (2.4) — warning
-HostVerifierFailed            = 4017   // Audit: your own verifier threw after another gate had objected (2.4) — warning
+TriggerMisconfigured          = 4015   // a key that nothing checks, or an IP list or limit that cannot be read (2.3.2) — error
+FlowDisabled                  = 4016   // delivery to a disabled flow, once a minute at the most (2.3.2) — warning
+HostVerifierFailed            = 4017   // Audit: your own verifier threw after another gate had objected (2.3.2) — warning
 
 // Dashboard API storage events (4200–4299 reserved, 2.0.1+), emitted by the internal DashboardStorageLog.
 ParksNotWoken                 = 4210   // a cancelled run's parked steps could not be made due at once; it ends a little later (2.2) — warning
