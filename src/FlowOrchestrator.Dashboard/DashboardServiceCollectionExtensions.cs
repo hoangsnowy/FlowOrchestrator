@@ -1555,6 +1555,7 @@ public static partial class DashboardServiceCollectionExtensions
 
         group.MapPost("/api/schedules/{jobId}/pause", async (HttpContext http, IRecurringTriggerDispatcher triggerDispatcher, IFlowStore store, IFlowScheduleStateStore scheduleStateStore, string jobId) =>
         {
+            var sentId = jobId;
             if (!TryParseJobId(ref jobId, out var flowId, out var triggerKey))
             {
                 http.Response.StatusCode = StatusCodes.Status400BadRequest;
@@ -1578,6 +1579,12 @@ public static partial class DashboardServiceCollectionExtensions
             });
             // When the runtime fails here, the schedule stays stored as paused. It can have removed the job all the same, and the page shows a schedule without a job only when it is paused.
             triggerDispatcher.Remove(jobId);
+            if (!string.Equals(sentId, jobId, StringComparison.Ordinal))
+            {
+                // Up to 2.3 an id in upper case made a job of its own, which Hangfire keeps. The page still lists it, and this is how to stop it.
+                triggerDispatcher.Remove(sentId);
+            }
+
             await WriteJsonAsync(http.Response,new { success = true, message = $"Job '{jobId}' paused." });
         });
 

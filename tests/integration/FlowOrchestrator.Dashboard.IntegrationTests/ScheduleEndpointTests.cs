@@ -435,8 +435,25 @@ public sealed class ScheduleEndpointTests : IDisposable
 
         // Assert
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal(jobId, Assert.Single(_server.TriggerDispatcher.ReceivedCalls()).GetArguments()[0]);
+        Assert.Equal(jobId, _server.TriggerDispatcher.ReceivedCalls().First().GetArguments()[0]);
+        Assert.Equal(action == "pause" ? 2 : 1, _server.TriggerDispatcher.ReceivedCalls().Count());   // pausing also removes a job that has the id as it was sent
         await _server.ScheduleStateStore.Received(action == "trigger" ? 0 : 1).SaveAsync(Arg.Is<FlowScheduleState>(s => s.JobId == jobId));
+    }
+
+    [Fact]
+    public async Task Pausing_a_schedule_under_an_id_in_upper_case_also_stops_a_job_that_was_made_with_that_id()
+    {
+        // Arrange - an earlier version made a second job for such an id, and the page still lists it under that id.
+        var (flowId, jobId) = FlowWithCron(ManifestCron, null);
+        var sent = $"flow-{flowId.ToString("D").ToUpperInvariant()}-cron";
+
+        // Act
+        var response = await _client.PostAsync($"/flows/api/schedules/{sent}/pause", null);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        _server.TriggerDispatcher.Received(1).Remove(jobId);
+        _server.TriggerDispatcher.Received(1).Remove(sent);
     }
 
     [Fact]
