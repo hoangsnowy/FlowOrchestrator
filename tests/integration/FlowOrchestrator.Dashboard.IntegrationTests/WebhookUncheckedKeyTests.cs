@@ -165,12 +165,12 @@ public sealed class WebhookUncheckedKeyTests
     }
 
     [Theory]
-    [InlineData(WebhookEnforcementMode.Off, HttpStatusCode.OK)]
+    [InlineData(WebhookEnforcementMode.Off, HttpStatusCode.Unauthorized)]
     [InlineData(WebhookEnforcementMode.Audit, HttpStatusCode.OK)]
     [InlineData(WebhookEnforcementMode.Enforce, HttpStatusCode.Unauthorized)]
-    public async Task HmacKey_WithItsScheme_FollowsTheMode_WhateverAnEmptySecretBesideIt(WebhookEnforcementMode mode, HttpStatusCode expected)
+    public async Task HmacKey_WithItsScheme_BesideAnEmptySecret_FollowsTheMode_ExceptInOff(WebhookEnforcementMode mode, HttpStatusCode expected)
     {
-        // Arrange
+        // Arrange - in Off nothing checks the signature. The secret would be the only protection, and has no value.
         using var server = ServerWith(mode, WebhookFlow(("webhookHmacKey", Key), ("webhookSignatureScheme", "GitHub"), ("webhookSecret", null)));
 
         // Act - without a signature
@@ -210,7 +210,9 @@ public sealed class WebhookUncheckedKeyTests
         { 48151623, "48151623" },
         { JsonSerializer.Deserialize<JsonElement>("48151623"), "48151623" },
         { JsonSerializer.Deserialize<JsonElement>("12345678901234567890"), "12345678901234567890" },
+        { JsonSerializer.Deserialize<JsonElement>("123456789012345678901234567890"), "123456789012345678901234567890" },
         { JsonSerializer.Deserialize<JsonElement>("1.10"), "1.10" },
+        { JsonSerializer.Deserialize<JsonElement>("1e5"), "1e5" },
     };
 
     [Theory]
@@ -320,12 +322,14 @@ public sealed class WebhookUncheckedKeyTests
         Assert.Contains("webhookSignatureScheme", Assert.IsType<InvalidOperationException>(ex).Message, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public async Task KeyWithoutAValue_IsReportedOnce_HoweverManyDeliveriesCome()
+    [Theory]
+    [InlineData("webhookHmacKey")]
+    [InlineData("webhookNonceHeader")]
+    public async Task SchemeWithoutAKey_IsReportedOnce_HoweverManyDeliveriesCome(string beside)
     {
-        // Arrange - anybody can send deliveries, so they must not fill the log.
+        // Arrange - the key has no value, or is not there at all. Anybody can send deliveries, so they must not fill the log.
         var logs = new WebhookLogs();
-        var flow = WebhookFlow(("webhookSignatureScheme", "GitHub"), ("webhookHmacKey", ""));
+        var flow = WebhookFlow(("webhookSignatureScheme", "GitHub"), (beside, ""));
         using var server = ServerWith(WebhookEnforcementMode.Enforce, flow, logs);
 
         // Act
@@ -394,7 +398,6 @@ public sealed class WebhookUncheckedKeyTests
     [InlineData(WebhookEnforcementMode.Enforce, true, HttpStatusCode.OK)]
     [InlineData(WebhookEnforcementMode.Enforce, false, HttpStatusCode.Unauthorized)]
     [InlineData(WebhookEnforcementMode.Audit, false, HttpStatusCode.OK)]
-    [InlineData(WebhookEnforcementMode.Off, false, HttpStatusCode.OK)]
     public async Task VerifierOfTheHost_NeedsNoKeyInTheInputs(WebhookEnforcementMode mode, bool accepts, HttpStatusCode expected)
     {
         // Arrange - such a verifier can ask a key vault, or use a public key. The flow is there at startup.
