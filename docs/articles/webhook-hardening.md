@@ -109,7 +109,31 @@ or `Custom` with a signed-payload strategy that was never registered with
 `MapFlowDashboard` throws for a registered flow that names one (in `Enforce`
 and `Audit`), and a delivery to such a trigger is rejected with `401` /
 `signature_scheme_unknown` (`Audit` records it and lets it through; EventId
-4012). Leave the input out, or set it to `None`, for an unsigned trigger.
+4012). For a trigger whose requests are not signed, set it to `None`, or leave it out together with the HMAC key.
+
+### A key that nothing checks
+
+A trigger with a key was meant to be protected. When nothing would check that key, `MapFlowDashboard` throws for a
+registered flow in `Enforce` and `Audit`, and a delivery on a host that has not seen the flow at startup is refused (EventId 4015).
+In `Off`, the default, the host starts and logs what is wrong:
+
+| The trigger sets | Delivery | Do this |
+| --- | --- | --- |
+| `webhookHmacKey` without `webhookSignatureScheme` | `401` / `signature_scheme_missing` in `Enforce`, recorded in `Audit`, not looked at in `Off` | Name the scheme of the sender. If its requests are not signed, use `webhookSecret` instead, or set the scheme to `None`. |
+| `webhookSecret` without a value, for example because the setting is missing | `401` / `secret_not_configured` in every mode | Supply the value, or leave the input out if everybody may call the webhook. |
+| `webhookSignatureScheme` and a `webhookHmacKey` without a value | `401` / `key_not_configured` in `Enforce`, recorded in `Audit`, not looked at in `Off` | Supply the value. |
+
+A blank text counts as no value, and so does anything that is not a text or a number, such as `configuration.GetSection("Key")`
+without `.Value`. A verifier registered with `AddWebhookSignatureVerifier` needs no key in the inputs.
+
+Up to 1.34.9 the first two were accepted without a word, so everybody who knew the URL could start runs.
+
+**With the default `Off`, no signature and no IP list is checked,** also when the trigger names its scheme and key. The host logs a
+warning for each such trigger when it starts (EventId 4018). Only `webhookSecret` protects a webhook in that mode.
+
+**The gates come with `AddFlowDashboard`.** On a host that maps the dashboard without calling it, only `webhookSecret` is checked. In `Enforce` and `Audit`
+such a host does not start with a trigger that sets a scheme, an HMAC key or an IP list; in `Enforce`, a delivery to one that it has not seen at startup is
+refused with `401` / `webhook_security_missing`.
 
 ### GitHub (`X-Hub-Signature-256`)
 
@@ -332,6 +356,17 @@ list AND not match the deny list to pass. If only the allow list is set the
 request must match it; if only the deny list is set every non-matching IP
 passes.
 
+**A list that cannot be read is an error, not "no list".** In `Enforce` and `Audit`, `MapFlowDashboard` throws for an entry that is none of the forms
+above (an IPv4 address needs all four parts), for an unknown preset, and for an allow list that is set but empty. On a host that has not seen the flow at startup
+its deliveries are refused with `403` / `ip_rules_invalid` (`Audit` records them). Up to 1.34.9 such entries were dropped, and a
+misspelled preset admitted everybody.
+
+A listener on both address families (`http://*:8080`, the default in containers) reports an IPv4 caller as
+`::ffff:203.0.113.7`. IPv4 entries apply to it, and an entry in that notation applies to IPv4 callers.
+
+A deny list without entries blocks nobody, and neither does any deny list when the address of the caller is not known, as on a
+Unix socket without `UseForwardedHeaders`. An allow list admits nobody then.
+
 ### Curated publisher presets (`KnownPublisherCidrs`)
 
 For known publishers, name a preset instead of pasting CIDRs into every flow:
@@ -393,6 +428,8 @@ from the right — is the caller. Anything further left came in the caller's
 own header and is ignored. This is the same rule as ASP.NET Core's
 `ForwardedHeadersMiddleware` with `ForwardLimit = N`.
 
+An entry may carry a port (`203.0.113.7:51234`, as Azure Application Gateway writes it); it is ignored.
+
 - `0` (default) — ignore the header; use `HttpContext.Connection.RemoteIpAddress`.
 - `1` — one proxy (e.g. nginx with `$proxy_add_x_forwarded_for`): the **last**
   entry is the caller. `X-Forwarded-For: 192.30.252.10, 203.0.113.50` resolves
@@ -434,7 +471,7 @@ Counters and histograms (see [Observability](observability.md#what-is-emitted)):
 - `webhook_body_bytes`
 - `webhook_processing_ms{flow,result}`
 
-EventIds 4000–4099 reserved; 4000–4012 allocated today (4000, 4004 and 4009
+EventIds 4000–4099 reserved; 4000–4012, 4015 and 4018 allocated today (4000, 4004 and 4009
 are reserved but not currently emitted). Full list in
 [Observability — EventIds](observability.md#logger-scopes-and-eventids).
 

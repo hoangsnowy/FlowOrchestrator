@@ -27,13 +27,17 @@ internal sealed record RunListRequest(
     /// <param name="query">The request query collection.</param>
     /// <param name="options">Dashboard options, for <see cref="FlowDashboardOptions.RunSearchWindow"/>.</param>
     /// <param name="now">Current time, the upper end of a defaulted window.</param>
+    /// <param name="mayReadStepPayloads">
+    /// Whether the caller sees step payloads and errors as stored. For anybody else <c>deep</c> is ignored: whether a run is found
+    /// by a part of a masked value would tell them that value.
+    /// </param>
     /// <returns>The resolved request.</returns>
     /// <remarks>
     /// Query parameters: <c>flowId</c>, <c>status</c>, <c>search</c>, <c>skip</c>, <c>take</c>,
     /// <c>includeTotal</c>, <c>from</c>, <c>to</c>, and <c>deep</c> — <c>deep=true|1</c> opts in to
     /// matching step key / error / output JSON. Step payloads are not searched by default.
     /// </remarks>
-    public static RunListRequest Parse(IQueryCollection query, FlowDashboardOptions options, DateTimeOffset now)
+    public static RunListRequest Parse(IQueryCollection query, FlowDashboardOptions options, DateTimeOffset now, bool mayReadStepPayloads)
     {
         Guid? flowId = query.TryGetValue("flowId", out var flowIdValues) && Guid.TryParse(flowIdValues, out var fid) ? fid : null;
         string? status = query.TryGetValue("status", out var statusValues) ? statusValues.ToString() : null;
@@ -51,7 +55,7 @@ internal sealed record RunListRequest(
             && DateTimeOffset.TryParse(toValues, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var toParsed)
             ? toParsed.ToUniversalTime() : null;
         var deepRaw = query.TryGetValue("deep", out var deepValues) ? deepValues.ToString() : null;
-        bool deep = string.Equals(deepRaw, "true", StringComparison.OrdinalIgnoreCase) || deepRaw == "1";
+        bool deep = mayReadStepPayloads && (string.Equals(deepRaw, "true", StringComparison.OrdinalIgnoreCase) || deepRaw == "1");
 
         var term = RunSearchTerm.Parse(search, hasExplicitStatus: status is not null, includeStepPayloads: deep);
 

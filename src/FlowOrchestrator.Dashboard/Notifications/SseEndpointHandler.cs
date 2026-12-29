@@ -42,10 +42,24 @@ public static class SseEndpointHandler
     /// <param name="broadcaster">The shared broadcaster to subscribe against.</param>
     /// <param name="runIdFilter">Optional run-id filter parsed from the query string.</param>
     /// <param name="heartbeatInterval">Override for tests; production should use the default.</param>
-    public static async Task HandleAsync(
+    public static Task HandleAsync(
         HttpContext http,
         SseFlowEventBroadcaster broadcaster,
         Guid? runIdFilter,
+        TimeSpan? heartbeatInterval = null)
+        => HandleAsync(http, broadcaster, runIdFilter, view: null, heartbeatInterval);
+
+    /// <summary>Runs the SSE response lifecycle for a caller who may not see every event as it is.</summary>
+    /// <param name="http">The HTTP context for the SSE request.</param>
+    /// <param name="broadcaster">The shared broadcaster to subscribe against.</param>
+    /// <param name="runIdFilter">Optional run-id filter parsed from the query string.</param>
+    /// <param name="view">Turns an event into what this caller may see, or <see langword="null"/> to send it as it is.</param>
+    /// <param name="heartbeatInterval">Override for tests; production should use the default.</param>
+    internal static async Task HandleAsync(
+        HttpContext http,
+        SseFlowEventBroadcaster broadcaster,
+        Guid? runIdFilter,
+        Func<FlowLifecycleEvent, FlowLifecycleEvent>? view,
         TimeSpan? heartbeatInterval = null)
     {
         ArgumentNullException.ThrowIfNull(http);
@@ -78,7 +92,7 @@ public static class SseEndpointHandler
             // comments. Whichever completes (cancellation, channel closed, write failure) ends the
             // request.
             var heartbeatTask = HeartbeatLoopAsync(response, heartbeat, ct);
-            var readerTask = ReaderLoopAsync(response, connection, ct);
+            var readerTask = ReaderLoopAsync(response, connection, view, ct);
 
             await Task.WhenAny(heartbeatTask, readerTask).ConfigureAwait(false);
         }
@@ -101,11 +115,11 @@ public static class SseEndpointHandler
         }
     }
 
-    private static async Task ReaderLoopAsync(HttpResponse response, SseConnection connection, CancellationToken ct)
+    private static async Task ReaderLoopAsync(HttpResponse response, SseConnection connection, Func<FlowLifecycleEvent, FlowLifecycleEvent>? view, CancellationToken ct)
     {
         await foreach (var evt in connection.Reader.ReadAllAsync(ct).ConfigureAwait(false))
         {
-            await WriteEventAsync(response, evt, ct).ConfigureAwait(false);
+            await WriteEventAsync(response, view is null ? evt : view(evt), ct).ConfigureAwait(false);
         }
     }
 

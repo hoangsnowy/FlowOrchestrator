@@ -47,4 +47,10 @@ internal static partial class WebhookLog
 
     [LoggerMessage(EventId = 4012, Level = LogLevel.Error, Message = "Webhook flow {FlowId} ('{TriggerKey}') sets webhookSignatureScheme to {Problem}. Its deliveries cannot be verified: rejected in Enforce, recorded and let through in Audit (reason signature_scheme_unknown).")]
     public static partial void SignatureSchemeUnknown(ILogger logger, Guid flowId, string triggerKey, string problem);
+
+    [LoggerMessage(EventId = 4015, Level = LogLevel.Error, Message = "Webhook flow {FlowId} ('{TriggerKey}') {Problem}. Its deliveries are refused; in Audit mode, those with an unchecked HMAC key or an unreadable IP list are only recorded.")]
+    public static partial void TriggerMisconfigured(ILogger logger, Guid flowId, string triggerKey, string problem);
+
+    [LoggerMessage(EventId = 4018, Level = LogLevel.Warning, Message = "Webhook flow {FlowId} ('{TriggerKey}') sets {Input}, but nothing checks it: WebhookSecurityOptions.EnforcementMode is Off, the default. Set it to Enforce, or first to Audit to see what would be refused.")]
+    public static partial void GatesAreOff(ILogger logger, Guid flowId, string triggerKey, string input);
 }

@@ -807,4 +807,5 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px soli
 .fo-readonly [onclick*="sendSignal("],
 .fo-readonly [onclick*="triggerScheduledJob("],
 .fo-readonly [onclick*="pauseScheduledJob("],
-.fo-readonly [onclick*="resumeScheduledJob("]{display:none}
+.fo-readonly [onclick*="resumeScheduledJob("],
+.fo-readonly .runs-deep-toggle{display:none}

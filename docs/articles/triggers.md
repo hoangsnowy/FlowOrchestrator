@@ -147,15 +147,15 @@ services.AddFlowDashboard(opts => opts.UseWebhookSecurity(sec =>
 
 **Both halves are required.** The DI call above turns enforcement on; the manifest inputs below only
 *configure* what is enforced. `WebhookSecurityOptions.EnforcementMode` defaults to `Off`, and under
-`Off` the pipeline still evaluates every gate and records violations — but accepts the request
-regardless. A flow can declare `webhookHmacKey`, `webhookReplayToleranceSeconds` and
+`Off` the pipeline accepts the request before any gate runs, and records nothing. A flow can declare `webhookHmacKey`, `webhookReplayToleranceSeconds` and
 `webhookNonceHeader` and have a bad signature, a replayed nonce and a denied IP all sail through, with
-nothing in the response to say so. Check `/flows/api/webhooks/stats`: if violation counters are
+nothing in the response to say so; the host logs a warning for such a trigger when it starts (EventId 4018). Check `/flows/api/webhooks/stats`: if violation counters are
 climbing while requests still return `200`, you are in `Audit`; if they are flat, you are in `Off`.
 
 Note the asymmetry with the legacy `webhookSecret` / `X-Webhook-Key` check, which runs *outside* the
 pipeline and therefore rejects with `401` whatever the enforcement mode is. `webhookSecret` secures an
-endpoint on its own; `webhookHmacKey` does not.
+endpoint on its own; `webhookHmacKey` needs a `webhookSignatureScheme` beside it. A trigger with an HMAC key and no scheme,
+or with a `webhookSecret` that has no value, [stops the host from starting](webhook-hardening.md#a-key-that-nothing-checks) in `Enforce` and `Audit`.
 
 Configure per flow via manifest inputs. The full set of v1.25 fields:
 

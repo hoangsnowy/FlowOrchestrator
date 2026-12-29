@@ -1640,7 +1640,7 @@ function renderFilterChips() {
   }
   if (status) chips.push({ key: 'status', label: 'Status: ' + (status === 'Skipped' ? 'Blocked' : status) });
   if (q) chips.push({ key: 'q', label: 'Search: "' + (q.length > 24 ? q.slice(0, 23) + '…' : q) + '"' });
-  if (q && params.deep === '1') chips.push({ key: 'deep', label: 'Incl. step output / errors' });
+  if (q && params.deep === '1' && dashboardAccess.canOperate) chips.push({ key: 'deep', label: 'Incl. step output / errors' });
   if (chips.length === 0) { container.innerHTML = ''; return; }
   container.innerHTML = chips.map(c =>
     '<span class="filter-chip">' + esc(c.label)

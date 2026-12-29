@@ -182,7 +182,8 @@ Idempotency-Key: {unique-key}    (optional — prevents duplicate runs)
 
 **Step payloads are searched only on request.** `?deep=true` (or `1`; the SPA's *Search step output /
 errors* checkbox) also matches the run's current step rows — step key, error message, output JSON.
-Superseded retry *attempt* history is never searched. `deep` defaults to `false`.
+Superseded retry *attempt* history is never searched. `deep` defaults to `false`, and is ignored for callers who may
+only view (`search.stepPayloads` in the response is `false` then): finding a run by part of a masked value would give that value away.
 
 **Start-time window.** A text search without `?from=` is bounded to the last
 `FlowDashboardOptions.RunSearchWindow` (7 days by default; anchored on `?to=` when only `to` is given).
