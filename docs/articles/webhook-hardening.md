@@ -255,7 +255,12 @@ proxy preserves the form body verbatim. Twilio and `GitHubLegacy` sign with HMAC
 which is refused (`AlgorithmNotAllowed`) until the host allows it with `sec.AllowLegacySha1()`.
 
 For a JSON body Twilio signs the URL, with the hash of the body in it (`bodySHA256`). The verifier compares that hash with the
-body, whatever the body is, and refuses a body that is no form when the URL has no hash.
+body, whatever the body is, and refuses a body that is no form when the URL has no hash. The same applies to a `Custom` scheme
+with the strategy `UrlPlusSortedForm`.
+
+Keep the header `X-Twilio-Signature` out of the logs of your proxy: whoever sees the signature of one delivery may be able to
+make another request that it fits, because Twilio does not separate the URL from the fields of a form when it signs them.
+FlowOrchestrator stores it with the other headers of a delivery; the dashboard shows it to operators and masks it for viewers.
 
 The webhook endpoint accepts form-encoded bodies for every webhook trigger. The
 decoded fields are handed to the verifier, and the run's trigger body is a JSON
