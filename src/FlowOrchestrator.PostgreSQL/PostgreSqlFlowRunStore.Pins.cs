@@ -191,7 +191,7 @@ internal sealed partial class PostgreSqlFlowRunStore : IFlowManifestPinStore
                 park.PrincipalId,
                 CurrentParkId = park.ParkId,
                 Reason = (short)park.Reason,
-                park.Detail,
+                Detail = PostgreSqlText.Storable(park.Detail),
                 FirstDelaySeconds = Math.Max(0d, park.FirstDelay.TotalSeconds),
                 Marker = ParkedLedgerMarker
             },

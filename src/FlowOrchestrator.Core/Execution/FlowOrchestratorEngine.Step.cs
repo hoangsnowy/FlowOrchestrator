@@ -260,6 +260,12 @@ internal sealed partial class FlowOrchestratorEngine
                     return null;
                 }
 
+                if (result.Status == StepStatus.Running && flow.Manifest.Steps.FindStep(step.Key) is not IScopedStep)
+                {
+                    // Only its iterations end a step that says so. Nothing would end this one, and neither a cancel nor a timeout could close the run.
+                    result = new StepResult { Key = step.Key, Status = StepStatus.Failed, Result = result.Result, FailedReason = RunningIsForLoops };
+                }
+
                 if (!await TrySaveOutputAsync(ctx, flow, step, result, lease).ConfigureAwait(false))
                 {
                     // The handler has done its work, and the storage is away: that is no reason to fail the step and skip what follows. As when the completion below cannot
@@ -318,17 +324,7 @@ internal sealed partial class FlowOrchestratorEngine
                 var recorded = true;
                 try
                 {
-                    var outputJson = SafeSerialize(result.Result);
-                    if (lease is not null)
-                    {
-                        recorded = await _runtimeStore.TryRecordLeasedStepCompleteAsync(lease, result.Status.ToString(), outputJson, result.FailedReason)
-                            .ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        await _runStore.RecordStepCompleteAsync(ctx.RunId, step.Key, result.Status.ToString(), outputJson, result.FailedReason)
-                            .ConfigureAwait(false);
-                    }
+                    recorded = await RecordCompletionAsync(ctx.RunId, step.Key, lease, result).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -340,9 +336,19 @@ internal sealed partial class FlowOrchestratorEngine
                     // Nothing may follow from an outcome that is not recorded: the attempt that runs the step again would find
                     // loops settled and steps skipped on account of this one. Unless only the answer was lost: ask. When that
                     // fails as well, the message is delivered again and ContinueAfterRedeliveryAsync asks.
-                    if (lease is not null && !IsInFlight(result.Status) && !await IsRecordedTerminalAsync(ctx.RunId, step.Key).ConfigureAwait(false))
+                    var isNoOutage = !StorageOutage.IsTransient(ex);
+                    if ((lease is not null || isNoOutage) && !IsInFlight(result.Status) && !await IsRecordedTerminalAsync(ctx.RunId, step.Key).ConfigureAwait(false))
                     {
-                        return null;
+                        // No outage: the same write would be refused each time that the step runs again.
+                        var instead = isNoOutage ? await RecordRefusedCompletionAsync(ctx.RunId, step.Key, lease, result, activity).ConfigureAwait(false) : null;
+                        if (instead is not null)
+                        {
+                            (result, recorded) = instead.Value;
+                        }
+                        else if (lease is not null)
+                        {
+                            return null;
+                        }
                     }
                 }
 
@@ -1065,6 +1071,80 @@ internal sealed partial class FlowOrchestratorEngine
     /// </summary>
     private bool IsSweptUpAfter(StepLease? lease)
         => lease is { Fence: > 1 } && _runControlOptions.UnsentDispatchTimeout > TimeSpan.Zero;
+
+    /// <summary>Why a step fails whose handler has returned <see cref="StepStatus.Running"/>.</summary>
+    private const string RunningIsForLoops =
+        "The handler returned StepStatus.Running, which only a ForEach may: nothing would end the step. Return StepStatus.Pending with DelayNextStep when the work is not finished yet.";
+
+    /// <summary>Writes the end of a step, or of one attempt of it.</summary>
+    /// <returns><see langword="false"/> when another worker has taken the step over.</returns>
+    private Task<bool> RecordCompletionAsync(Guid runId, string stepKey, StepLease? lease, IStepResult result)
+    {
+        // Runs once for each step: with a lease, the task of the store is passed on as it is.
+        var outputJson = SafeSerialize(result.Result);
+        return lease is not null
+            ? _runtimeStore.TryRecordLeasedStepCompleteAsync(lease, result.Status.ToString(), outputJson, result.FailedReason)
+            : WithoutLeaseAsync();
+
+        async Task<bool> WithoutLeaseAsync()
+        {
+            await _runStore.RecordStepCompleteAsync(runId, stepKey, result.Status.ToString(), outputJson, result.FailedReason).ConfigureAwait(false);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Goes on after the end of a step could not be written although the storage did not report an outage: a value that it refuses, or an output that cannot be written as JSON.
+    /// </summary>
+    /// <returns>
+    /// What is recorded now, and whether this worker still had the step: the result, when a later try went through, or else a failure that says why.
+    /// <see langword="null"/> when nothing can be recorded.
+    /// </returns>
+    /// <remarks>
+    /// A store of the host may report an outage with an exception of its own, so the write is tried again for two seconds first, and the step only fails when the storage answers a read after
+    /// that. On this failure path only.
+    /// </remarks>
+    private async Task<(IStepResult Result, bool IsRecorded)?> RecordRefusedCompletionAsync(Guid runId, string stepKey, StepLease? lease, IStepResult result, Activity? activity)
+    {
+        Exception? refusal = null;
+        foreach (var length in StorageRetry.Pauses)
+        {
+            await Pause(length).ConfigureAwait(false);
+            try
+            {
+                return (result, await RecordCompletionAsync(runId, stepKey, lease, result).ConfigureAwait(false));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                refusal = ex;
+            }
+        }
+
+        try
+        {
+            if (await IsRecordedTerminalAsync(runId, stepKey).ConfigureAwait(false))
+            {
+                return (result, true);
+            }
+
+            var failure = new StepResult
+            {
+                Key = stepKey,
+                Status = StepStatus.Failed,
+                // Whoever retries the step has to know that its work may be done.
+                FailedReason = $"The storage refused the result of the step, which had ended as {result.Status}: {refusal!.Message}"
+            };
+            var isRecorded = await RecordCompletionAsync(runId, stepKey, lease, failure).ConfigureAwait(false);
+            EngineLog.StepReturnedFailure(_logger, stepKey, failure.FailedReason);
+            activity?.SetStatus(ActivityStatusCode.Error, failure.FailedReason);
+            return (failure, isRecorded);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            EngineLog.StepCompletionTrackingFailed(_logger, ex);
+            return null;
+        }
+    }
 
     /// <summary>Stores what the handler returned, and again when the storage fails for the moment.</summary>
     /// <returns>

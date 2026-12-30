@@ -133,7 +133,7 @@ return new StepResult<OrderResult>
 | `Pending` | Run this step again after `DelayNextStep` (10 seconds when it is not set). See [Polling Steps](polling.md). |
 
 > [!IMPORTANT]
-> Never return `StepStatus.Running`. It is reserved for `ForEach`: the step would not end, and the run would stay `Running`. Return `Pending` when the work is not finished yet.
+> Never return `StepStatus.Running`. It is reserved for `ForEach`, and the step is recorded as `Failed` (since 2.4.1; before, the step did not end, and the run stayed `Running`). Return `Pending` when the work is not finished yet.
 
 ## Errors and Retries
 
