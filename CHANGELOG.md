@@ -6,6 +6,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [2.4.1] - 2026-12-30
+
+Texts and results that nobody can use kept a run open, or made a handler run again and again. A payload with half an emoji could do that, whoever sent it. No API and no schema change.
+
 ### Fixed — odd texts and results that kept a run open
 
 Each of these left a run that stayed `Running`, or a handler that ran again and again.
