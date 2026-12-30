@@ -28,6 +28,21 @@ public class StepEnvelopeEdgeCaseTests
     };
 
     [Fact]
+    public void From_HalfAnEmojiInTheTriggerData_IsSentAndReplaced()
+    {
+        // Arrange - the payload of a trigger from .NET, or of an older run that is run again. It threw after the run had been recorded, and nobody went on with it.
+        var ctx = MakeCtx();
+        ctx.TriggerData = JsonDocument.Parse("""{"\ud83d":1,"status":"open \ud83d"}""").RootElement.Clone();
+
+        // Act
+        var json = JsonSerializer.Serialize(StepEnvelope.From(ctx, MakeFlow().Id, new StepInstance("s", "T") { RunId = ctx.RunId }));
+        var restored = JsonSerializer.Deserialize<StepEnvelope>(json)!;
+
+        // Assert
+        Assert.Equal("open \uFFFD", restored.TriggerData!.Value.GetProperty("status").GetString());
+    }
+
+    [Fact]
     public void From_NullInputValue_RoundTripsAsJsonNull()
     {
         // Arrange

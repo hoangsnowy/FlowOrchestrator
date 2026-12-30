@@ -240,6 +240,26 @@ public sealed class ScheduleEndpointTests : IDisposable
             .SaveAsync(Arg.Is<FlowScheduleState>(s => s!.CronOverride == newCron));
     }
 
+    [Theory]
+    [InlineData("{not json")]
+    [InlineData("[]")]
+    [InlineData("""{"cronExpression":5}""")]
+    [InlineData("""{"cronExpression":"0 6 * * * \ud83d"}""")]
+    [InlineData("""{"cronExpression":"0 6 * * *\u0000"}""")]
+    public async Task PUT_schedules_cron_with_a_body_that_it_cannot_use_is_400_and_stores_nothing(string json)
+    {
+        // Arrange - each of them was a 500, the last one on PostgreSQL.
+        var jobId = JobId(Guid.NewGuid(), "cron");
+        _server.FlowStore.GetByIdAsync(Arg.Any<Guid>()).Returns(new FlowDefinitionRecord { Name = "F", IsEnabled = true, ManifestJson = """{"triggers":{"cron":{"inputs":{"cronExpression":"0 * * * *"}}}}""" });
+
+        // Act
+        using var response = await _client.PutAsync($"/flows/api/schedules/{jobId}/cron", new StringContent(json, System.Text.Encoding.UTF8, "application/json"));
+
+        // Assert
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        await _server.ScheduleStateStore.DidNotReceiveWithAnyArgs().SaveAsync(default!);
+    }
+
     [Fact]
     public async Task PUT_schedules_cron_saves_override_without_registering_when_paused()
     {

@@ -22,6 +22,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- One definition for all packages, which do not share internals. -->
+    <Compile Include="..\FlowOrchestrator.Core\Serialization\JsonHalves.cs" Link="JsonHalves.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
       <_Parameter1>FlowOrchestrator.ServiceBus.UnitTests</_Parameter1>
     </AssemblyAttribute>

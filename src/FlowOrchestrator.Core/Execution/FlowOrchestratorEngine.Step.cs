@@ -109,6 +109,12 @@ public sealed partial class FlowOrchestratorEngine
             try
             {
                 result = await _stepExecutor.ExecuteAsync(ctx, flow, step).ConfigureAwait(false);
+                if (result.Status == StepStatus.Running && _runtimeStore is not null && flow.Manifest.Steps.FindStep(step.Key) is not IScopedStep)
+                {
+                    // Only its iterations end a step that says so. Nothing would end this one, and neither a cancel nor a timeout could close the run.
+                    result = new StepResult { Key = step.Key, Status = StepStatus.Failed, Result = result.Result, FailedReason = RunningIsForLoops };
+                }
+
                 await _outputsRepository.SaveStepOutputAsync(ctx, flow, step, result).ConfigureAwait(false);
             }
             // Handler boundary: any exception (including OperationCanceledException) is captured
@@ -395,6 +401,10 @@ public sealed partial class FlowOrchestratorEngine
             _contextAccessor.CurrentContext = null;
         }
     }
+
+    /// <summary>Why a step fails whose handler has returned <see cref="StepStatus.Running"/>.</summary>
+    private const string RunningIsForLoops =
+        "The handler returned StepStatus.Running, which only a ForEach may: nothing would end the step. Return StepStatus.Pending with DelayNextStep when the work is not finished yet.";
 
     /// <summary>
     /// Returns <see langword="true"/> when <paramref name="stepKey"/> is a dynamic loop

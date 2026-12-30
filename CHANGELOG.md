@@ -6,6 +6,27 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed — odd texts and results that kept a run open
+
+Each of these left a run that stayed `Running`.
+
+- **PostgreSQL: an error text with half an emoji or a NUL.** The first is left when a message is cut (`message[..500]`), the second is what messages of native libraries can end with. PostgreSQL refuses both, so the failure of the step was not recorded, nothing after it ran, and neither a cancel nor a timeout could close the run.
+  They are replaced by U+FFFD now, in errors as well as in the reason of a cancel and in the events of a run.
+- **Half an emoji in a payload that a `When` clause reads.** JSON can escape it (`"\ud83d"`), and .NET throws when it reads such a text. The step before the clause had ended by then, and nobody went on with the run. It is replaced by U+FFFD where a payload comes in, and
+  in the outputs that an expression reads. The signature of a webhook is still checked against the bytes as they came.
+- **On Service Bus, half an emoji anywhere in the payload.** The webhook was answered `500` after its run had been recorded, and no message was sent for it.
+- **A handler that returns `StepStatus.Running`,** which only a `ForEach` may: the step fails and says so. It locked its run, and neither a cancel nor a timeout could close it. Return `Pending` with `DelayNextStep` when the work is not finished yet.
+
+**Before you upgrade, look for runs that have been `Running` for too long, and cancel in the dashboard those that stopped at a `When` clause.** Each start of a host goes on with such a run, and 1.x sends the next step then without a look at its clause, so the step runs even if its condition is false. That is not new.
+A run that stopped on Service Bus can be cancelled too. One that is locked by a step in `Running` stays as it is.
+
+### Fixed — requests that were answered `500`
+
+- **A cancel** whose reason has half an emoji did not cancel the run. It does now. A body that is no JSON is `400`.
+- **A webhook** whose body has half an emoji in the name of a property, or, on Service Bus, anywhere. A body that is no UTF-8 is `400` now, and one that the `Mailgun` scheme cannot read is `401`.
+- **On PostgreSQL, a search for a NUL** (`?search=%00`).
+- **A new cron for a schedule** (`PUT …/cron`) in a body that is no JSON or has no text for it, or with a NUL or half an emoji in it. The answer is `400` now.
+
 ## [1.34.10] - 2026-12-30
 
 Security release for the 1.34 line (.NET 8 / 9 / 10). Every host with a webhook, or with users who may only view the dashboard, should upgrade. No API change and no manual migration step.

@@ -9,6 +9,7 @@ using FlowOrchestrator.Core.Diagnostics;
 using FlowOrchestrator.Core.Execution;
 using FlowOrchestrator.Core.Notifications;
 using FlowOrchestrator.Core.Observability;
+using FlowOrchestrator.Core.Serialization;
 using FlowOrchestrator.Core.Storage;
 using FlowOrchestrator.Dashboard.Notifications;
 using FlowOrchestrator.Dashboard.Webhooks;
@@ -978,15 +979,22 @@ public static class DashboardServiceCollectionExtensions
             if (http.Request.ContentLength is > 0)
             {
                 var maxBodyBytes = ResolveMaxBodyBytes(http);
-                if (http.Request.ContentLength > maxBodyBytes)
+                var (bodyStatus, body) = await TryReadJsonBodyAsync(http.Request, maxBodyBytes);
+                if (bodyStatus == ReadBodyStatus.TooLarge)
                 {
                     http.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
                     await WriteJsonAsync(http.Response,new { error = $"Request body exceeds the configured cap of {maxBodyBytes} bytes." });
                     return;
                 }
 
-                var payload = await JsonSerializer.DeserializeAsync<JsonElement>(http.Request.Body);
-                if (payload.ValueKind == JsonValueKind.Object
+                if (bodyStatus == ReadBodyStatus.InvalidJson)
+                {
+                    http.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    await WriteJsonAsync(http.Response, new { error = "Invalid JSON payload." });
+                    return;
+                }
+
+                if (body is JsonElement { ValueKind: JsonValueKind.Object } payload
                     && payload.TryGetProperty("reason", out var reasonProp)
                     && reasonProp.ValueKind == JsonValueKind.String)
                 {
@@ -1081,8 +1089,12 @@ public static class DashboardServiceCollectionExtensions
             }
 
             string body;
-            using (var reader = new StreamReader(http.Request.Body, Encoding.UTF8))
+            using (var content = new MemoryStream())
             {
+                await http.Request.Body.CopyToAsync(content);
+                JsonHalves.Replace(content.GetBuffer().AsSpan(0, (int)content.Length));
+                content.Position = 0;
+                using var reader = new StreamReader(content, Encoding.UTF8);
                 body = await reader.ReadToEndAsync();
             }
             if (string.IsNullOrWhiteSpace(body))
@@ -1401,21 +1413,33 @@ public static class DashboardServiceCollectionExtensions
             }
 
             var maxBodyBytes = ResolveMaxBodyBytes(http);
-            if (http.Request.ContentLength > maxBodyBytes)
+            var (bodyStatus, parsed) = await TryReadJsonBodyAsync(http.Request, maxBodyBytes);
+            if (bodyStatus == ReadBodyStatus.TooLarge)
             {
                 http.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
                 await WriteJsonAsync(http.Response,new { error = $"Request body exceeds the configured cap of {maxBodyBytes} bytes." });
                 return;
             }
 
-            var body = await JsonSerializer.DeserializeAsync<JsonElement>(http.Request.Body);
-            if (!body.TryGetProperty("cronExpression", out var cronProp) || string.IsNullOrWhiteSpace(cronProp.GetString()))
+            var newCron = parsed is JsonElement { ValueKind: JsonValueKind.Object } body
+                && body.TryGetProperty("cronExpression", out var cronProp)
+                && cronProp.ValueKind == JsonValueKind.String
+                    ? cronProp.GetString()
+                    : null;
+            if (string.IsNullOrWhiteSpace(newCron))
             {
                 http.Response.StatusCode = StatusCodes.Status400BadRequest;
-                await WriteJsonAsync(http.Response,new { error = "cronExpression is required." });
+                await WriteJsonAsync(http.Response,new { error = bodyStatus == ReadBodyStatus.InvalidJson ? "Invalid JSON payload." : "cronExpression is required." });
                 return;
             }
-            var newCron = cronProp.GetString()!;
+
+            // PostgreSQL refuses a NUL, and U+FFFD stands for half an emoji: neither can be part of an expression.
+            if (newCron.AsSpan().ContainsAny('\0', '\uFFFD'))
+            {
+                http.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await WriteJsonAsync(http.Response, new { error = "cronExpression is not a valid cron expression." });
+                return;
+            }
 
             var flow = await store.GetByIdAsync(flowId);
             if (flow?.ManifestJson is null)
@@ -1683,6 +1707,14 @@ public static class DashboardServiceCollectionExtensions
                 return (ReadBodyStatus.Ok, null);
             }
 
+            // System.Text.Json accepts invalid UTF-8 inside a JSON string and only fails when the string is
+            // transcoded — later, in the engine, as a 500. Reject it here as the malformed body it is.
+            if (!System.Text.Unicode.Utf8.IsValid(buffered.GetBuffer().AsSpan(0, (int)buffered.Length)))
+            {
+                return (ReadBodyStatus.InvalidJson, null);
+            }
+
+            JsonHalves.Replace(buffered.GetBuffer().AsSpan(0, (int)buffered.Length));
             buffered.Position = 0;
             var body = await JsonSerializer.DeserializeAsync<object>(buffered).ConfigureAwait(false);
             return (ReadBodyStatus.Ok, body);

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using FlowOrchestrator.Core.Execution;
+using FlowOrchestrator.Core.Serialization;
 
 namespace FlowOrchestrator.ServiceBus;
 
@@ -74,7 +75,13 @@ internal sealed class StepEnvelope
             FlowId = flowId,
             RunId = ctx.RunId,
             PrincipalId = ctx.PrincipalId,
-            TriggerData = ctx.TriggerData is null ? null : JsonSerializer.SerializeToElement(ctx.TriggerData),
+            // Half an emoji in the payload cannot be serialised. The run has been recorded by now, and without this message nobody would go on with it.
+            TriggerData = ctx.TriggerData switch
+            {
+                null => null,
+                JsonElement json => JsonSerializer.SerializeToElement(JsonHalves.Clean(json)),
+                var data => JsonSerializer.SerializeToElement(data)
+            },
             TriggerHeaders = ctx.TriggerHeaders is null
                 ? null
                 : new Dictionary<string, string>(ctx.TriggerHeaders, StringComparer.OrdinalIgnoreCase),

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Execution;
+using FlowOrchestrator.Core.Serialization;
 using FlowOrchestrator.Core.Storage;
 
 namespace FlowOrchestrator.Core.Expressions;
@@ -68,6 +69,9 @@ public sealed class WhenClauseEvaluator
     {
         var stepResolver = new StepOutputResolver(_outputsRepository, _runStore, ctx.RunId, flow.Manifest.Steps);
 
+        // The dashboard has cleaned the payload of a request. That of a trigger from .NET, or of a run from before that, is as it came.
+        var triggerData = ctx.TriggerData is JsonElement element ? JsonHalves.Clean(element) : ctx.TriggerData;
+
         return async (lhs) =>
         {
             if (StepOutputResolver.IsStepExpression(lhs))
@@ -75,7 +79,7 @@ public sealed class WhenClauseEvaluator
                 return await stepResolver.ResolveAsync(lhs).ConfigureAwait(false);
             }
 
-            if (TriggerExpressionResolver.TryResolveTriggerBodyExpression(lhs, ctx.TriggerData, out var bodyValue))
+            if (TriggerExpressionResolver.TryResolveTriggerBodyExpression(lhs, triggerData, out var bodyValue))
             {
                 return bodyValue;
             }

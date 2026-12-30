@@ -19,6 +19,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- One definition for both packages, which do not share internals. -->
+    <Compile Include="..\FlowOrchestrator.Core\Serialization\JsonHalves.cs" Link="JsonHalves.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- Exposes internal seams (e.g. WebhookSecurityPipeline.ResolveClientIp) to the test suite. -->
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
       <_Parameter1>FlowOrchestrator.Dashboard.IntegrationTests</_Parameter1>

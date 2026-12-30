@@ -118,7 +118,7 @@ public sealed class PostgreSqlOutputsRepository : IOutputsRepository, IFlowEvent
                 Timestamp = evt.Timestamp,
                 evt.Type,
                 StepKey = evt.StepKey ?? step.Key,
-                evt.Message
+                Message = PostgreSqlText.Storable(evt.Message)
             }).ConfigureAwait(false);
     }
 

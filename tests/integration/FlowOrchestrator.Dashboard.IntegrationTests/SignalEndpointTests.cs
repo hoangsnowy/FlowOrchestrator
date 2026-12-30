@@ -53,6 +53,26 @@ public sealed class SignalEndpointTests : IDisposable
     }
 
     [Fact]
+    public async Task POST_signal_replaces_half_an_emoji_in_the_payload()
+    {
+        // Arrange - the payload is the output of the step, which the next When clause reads.
+        var runId = Guid.NewGuid();
+        _server.FlowRunStore.GetRunDetailAsync(runId)
+            .Returns(new FlowRunRecord { Id = runId, FlowId = Guid.NewGuid(), Status = "Running" });
+        _server.SignalDispatcher
+            .DispatchAsync(runId, "approval", Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(new SignalDeliveryResult(SignalDeliveryStatus.Delivered, "wait_for_approval", DateTimeOffset.UtcNow));
+        using var content = new StringContent("""{"comment":"fine \ud83d"}""", Encoding.UTF8, "application/json");
+
+        // Act
+        using var response = await _client.PostAsync($"/flows/api/runs/{runId}/signals/approval", content);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        await _server.SignalDispatcher.Received(1).DispatchAsync(runId, "approval", """{"comment":"fine \ufffd"}""", Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
     public async Task POST_signal_returns_400_for_invalid_json_body()
     {
         // Arrange

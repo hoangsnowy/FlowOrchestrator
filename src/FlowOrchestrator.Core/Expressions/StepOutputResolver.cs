@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Execution.Internal;
+using FlowOrchestrator.Core.Serialization;
 using FlowOrchestrator.Core.Storage;
 
 namespace FlowOrchestrator.Core.Expressions;
@@ -242,7 +243,9 @@ public sealed class StepOutputResolver
     {
         if (!_outputLoaded.Contains(stepKey))
         {
-            _outputCache[stepKey] = await _outputsRepository.GetStepOutputAsync(_runId, stepKey).ConfigureAwait(false);
+            var stored = await _outputsRepository.GetStepOutputAsync(_runId, stepKey).ConfigureAwait(false);
+            // A handler can hand on the JSON of somebody else as it is.
+            _outputCache[stepKey] = stored is JsonElement json ? JsonHalves.Clean(json) : stored;
             _outputLoaded.Add(stepKey);
         }
 

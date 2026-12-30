@@ -39,6 +39,22 @@ public sealed class FlowOrchestratorEngineInvariantTests
             .ReturnsForAnyArgs(Task.FromResult(true));
     }
 
+    [Fact]
+    public async Task Running_WithoutARuntimeStore_IsRecordedAsBefore()
+    {
+        // Arrange - the sequential mode has no claims, so such a result locks nothing there, and a flow can accept it.
+        var flow = MakeFlow("a");
+        var step = new StepInstance("a", "Work") { RunId = Guid.NewGuid() };
+        _stepExecutor.ExecuteAsync(Arg.Any<IExecutionContext>(), Arg.Any<IFlowDefinition>(), Arg.Any<IStepInstance>())
+            .Returns(new ValueTask<IStepResult>(new StepResult { Key = "a", Status = StepStatus.Running }));
+
+        // Act
+        await CreateEngine().RunStepAsync(new FlowOrchestrator.Core.Execution.ExecutionContext { RunId = step.RunId }, flow, step);
+
+        // Assert
+        await _runStore.Received(1).RecordStepCompleteAsync(step.RunId, "a", "Running", Arg.Any<string?>(), Arg.Any<string?>());
+    }
+
     // ── Factory helpers ───────────────────────────────────────────────────────
 
     private FlowOrchestratorEngine CreateEngine(

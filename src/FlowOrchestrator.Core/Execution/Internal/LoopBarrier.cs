@@ -1,5 +1,6 @@
 using System.Text.Json;
 using FlowOrchestrator.Core.Abstractions;
+using FlowOrchestrator.Core.Serialization;
 using FlowOrchestrator.Core.Storage;
 
 namespace FlowOrchestrator.Core.Execution.Internal;
@@ -256,7 +257,8 @@ internal static class LoopBarrier
             return false;
         }
 
-        foreach (var property in element.EnumerateObject())
+        // The output of a loop with a handler of the host's own can hold the JSON of somebody else.
+        foreach (var property in JsonHalves.Clean(element).EnumerateObject())
         {
             if (!string.Equals(property.Name, IterationCountProperty, StringComparison.OrdinalIgnoreCase))
             {

@@ -3,6 +3,7 @@ using System.Text.Json;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Notifications;
 using FlowOrchestrator.Core.Observability;
+using FlowOrchestrator.Core.Serialization;
 using FlowOrchestrator.Core.Storage;
 
 namespace FlowOrchestrator.Core.Execution;
@@ -213,7 +214,7 @@ public sealed partial class FlowOrchestratorEngine
         if (triggerData is JsonElement element)
         {
             if (element.ValueKind == JsonValueKind.Object
-                && element.TryGetProperty("runTimeoutSeconds", out var timeoutProp)
+                && JsonHalves.Clean(element).TryGetProperty("runTimeoutSeconds", out var timeoutProp)
                 && timeoutProp.TryGetInt32(out var seconds)
                 && seconds > 0)
             {

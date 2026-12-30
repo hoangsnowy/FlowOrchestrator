@@ -1,4 +1,5 @@
 using System.Text.Json;
+using FlowOrchestrator.Core.Serialization;
 using Microsoft.AspNetCore.Http;
 
 namespace FlowOrchestrator.Dashboard.Webhooks;
@@ -63,9 +64,15 @@ public static class WebhookRequestBuffer
             return new BufferedBody(BufferStatus.Ok, Array.Empty<byte>(), null);
 
         var bytes = ms.ToArray();
+
+        // System.Text.Json accepts invalid UTF-8 inside a JSON string and only fails when the string is
+        // transcoded (later, as a 500 in the engine); a JSON body must be UTF-8 (RFC 8259 §8.1).
+        if (!System.Text.Unicode.Utf8.IsValid(bytes))
+            return new BufferedBody(BufferStatus.InvalidJson, bytes, null);
+
         try
         {
-            var parsed = JsonSerializer.Deserialize<object>(bytes);
+            var parsed = JsonSerializer.Deserialize<object>(JsonHalves.Clean(bytes));
             return new BufferedBody(BufferStatus.Ok, bytes, parsed);
         }
         catch (JsonException)

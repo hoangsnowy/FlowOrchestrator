@@ -123,7 +123,7 @@ public sealed class PostgreSqlFlowRunStore :
             SET status = @Status, output_json = @OutputJson, error_message = @ErrorMessage, completed_at = NOW()
             WHERE run_id = @RunId AND step_key = @StepKey
             """,
-            new { RunId = runId, StepKey = stepKey, Status = status, OutputJson = outputJson, ErrorMessage = errorMessage }, tx);
+            new { RunId = runId, StepKey = stepKey, Status = status, OutputJson = outputJson, ErrorMessage = PostgreSqlText.Storable(errorMessage) }, tx);
 
         await conn.ExecuteAsync(
             """
@@ -138,7 +138,7 @@ public sealed class PostgreSqlFlowRunStore :
             ) AS latest
             WHERE fsa.run_id = @RunId AND fsa.step_key = @StepKey AND fsa.attempt_no = latest.attempt_no
             """,
-            new { RunId = runId, StepKey = stepKey, Status = status, OutputJson = outputJson, ErrorMessage = errorMessage }, tx);
+            new { RunId = runId, StepKey = stepKey, Status = status, OutputJson = outputJson, ErrorMessage = PostgreSqlText.Storable(errorMessage) }, tx);
 
         await tx.CommitAsync();
     }
@@ -203,7 +203,7 @@ public sealed class PostgreSqlFlowRunStore :
         var searchLike = (string?)null;
         if (!string.IsNullOrWhiteSpace(search))
         {
-            searchLike = $"%{EscapeLikePattern(search)}%";
+            searchLike = $"%{EscapeLikePattern(PostgreSqlText.Storable(search)!)}%";
             // Always match the cheap top-level run columns. The per-step match (incl.
             // output_json; flow_step_attempts excluded as duplicated history) is only added
             // for deep search. It is a de-correlated IN over BARE columns (no COALESCE): a
@@ -254,7 +254,7 @@ public sealed class PostgreSqlFlowRunStore :
             LIMIT @Take OFFSET @Skip
             """;
 
-        var parameters = new { FlowId = flowId, Status = status, Skip = skip, Take = take, SearchLike = searchLike, StartedFrom = startedFrom?.ToUniversalTime(), StartedTo = startedTo?.ToUniversalTime() };
+        var parameters = new { FlowId = flowId, Status = PostgreSqlText.Storable(status), Skip = skip, Take = take, SearchLike = searchLike, StartedFrom = startedFrom?.ToUniversalTime(), StartedTo = startedTo?.ToUniversalTime() };
         var totalCount = 0;
         var rows = (await conn.QueryAsync<FlowRunRecord, int, FlowRunRecord>(
             pageSql,
@@ -328,7 +328,7 @@ public sealed class PostgreSqlFlowRunStore :
         Guid? textId = null;
         if (query.HasText)
         {
-            var text = query.Text!.Trim();
+            var text = PostgreSqlText.Storable(query.Text)!.Trim();
             searchLike = "%" + EscapeLikePattern(text) + "%";
             textId = Guid.TryParse(text, out var parsed) ? parsed : null;
             var idMatch = textId.HasValue ? "fr.id = @TextId" : "fr.id::text ILIKE @SearchLike";
@@ -370,7 +370,7 @@ public sealed class PostgreSqlFlowRunStore :
         var parameters = new
         {
             query.FlowId,
-            query.Status,
+            Status = PostgreSqlText.Storable(query.Status),
             query.RunId,
             TextId = textId,
             SearchLike = searchLike,
@@ -793,7 +793,7 @@ public sealed class PostgreSqlFlowRunStore :
             WHERE run_id = @RunId
               AND cancel_requested = FALSE
             """,
-            new { RunId = runId, Reason = reason });
+            new { RunId = runId, Reason = PostgreSqlText.Storable(reason) });
 
         return affected > 0;
     }
@@ -811,7 +811,7 @@ public sealed class PostgreSqlFlowRunStore :
             WHERE run_id = @RunId
               AND timed_out_at_utc IS NULL
             """,
-            new { RunId = runId, Reason = reason });
+            new { RunId = runId, Reason = PostgreSqlText.Storable(reason) });
 
         return affected > 0;
     }
