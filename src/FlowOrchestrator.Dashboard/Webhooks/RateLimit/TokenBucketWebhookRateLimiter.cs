@@ -101,7 +101,8 @@ internal sealed class TokenBucketWebhookRateLimiter(TimeProvider? clock = null) 
 
         public void Fill(double rate, double capacity, long now, TimeProvider clock)
         {
-            if (Rate != rate || Capacity != capacity)
+            // Settings, not results of a calculation: any difference is a new setting.
+            if (!Rate.Equals(rate) || !Capacity.Equals(capacity))
             {
                 (Rate, Capacity, Permits, _filledAt) = (rate, capacity, capacity, now);
                 return;

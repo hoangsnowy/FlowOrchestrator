@@ -139,12 +139,14 @@ internal sealed class ManifestPinningHostedService : IHostedLifecycleService
     {
         foreach (var (key, step) in steps)
         {
-            foreach (var condition in step.RunAfter.Values)
+            var problems = step.RunAfter.Values
+                .Select(condition => condition?.When)
+                .Where(when => !string.IsNullOrWhiteSpace(when))
+                .Select(when => BooleanExpressionEvaluator.FindError(when!, name => name.Contains('.', StringComparison.Ordinal) || keys.Contains(name)))
+                .OfType<string>();
+            foreach (var problem in problems)
             {
-                if (!string.IsNullOrWhiteSpace(condition?.When) && BooleanExpressionEvaluator.FindError(condition.When, step => step.Contains('.', StringComparison.Ordinal) || keys.Contains(step)) is { } problem)
-                {
-                    HostingLog.WhenClauseUnreadable(_logger, key, flow.DisplayName(), flow.Id, problem);
-                }
+                HostingLog.WhenClauseUnreadable(_logger, key, flow.DisplayName(), flow.Id, problem);
             }
 
             if (step is LoopStepMetadata loop)

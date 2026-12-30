@@ -183,7 +183,7 @@ public sealed class DocumentedBehaviourTests
         // Arrange
 
         // Act
-        var (run, items, _) = await RunAsync(Loop($"@triggerBody()?.{field}"), new { @null = (string?)null, blank = " ", empty = Array.Empty<int>() });
+        var (run, items, _) = await RunAsync(Loop($"@triggerBody()?.{field}"), new Dictionary<string, object?> { ["null"] = null, ["blank"] = " ", ["empty"] = Array.Empty<int>() });
 
         // Assert
         Assert.Equal(("Succeeded", 0), (run.Status, items.Count));

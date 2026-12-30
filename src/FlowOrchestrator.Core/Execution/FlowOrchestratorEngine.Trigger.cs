@@ -207,7 +207,7 @@ internal sealed partial class FlowOrchestratorEngine
                 // Catch-and-rethrow: never swallowed.
                 if (hasRun)
                 {
-                    isLeftOpen.Value = !await CloseRunThatMayHaveStartedAsync(triggerContext, pinned?.ManifestHash, closesOnFailure ? idempotencyKey : null, hasTouchedSteps, isLogged).ConfigureAwait(false);
+                    isLeftOpen.Value = !await CloseRunThatMayHaveStartedAsync(triggerContext, pinned?.ManifestHash, idempotencyKey, hasTouchedSteps, isLogged).ConfigureAwait(false);
                 }
                 else if (idempotencyKey is not null && !isLeftOpen.Value)
                 {
@@ -676,9 +676,9 @@ internal sealed partial class FlowOrchestratorEngine
             await StartAsync().ConfigureAwait(false);
             return;
         }
-        catch (Exception ex)
+        // Any failure, cancellation included: no token was passed.
+        catch (Exception ex) when (ex is not null)
         {
-            // Any failure, cancellation included: no token was passed.
             first = ex;
             EngineLog.RunStartTrackingFailed(_logger, first);
         }

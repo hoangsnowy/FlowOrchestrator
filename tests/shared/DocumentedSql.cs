@@ -12,12 +12,12 @@ internal static class DocumentedSql
     public static string Block(string page, string firstLine)
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
-        while (!File.Exists(Path.Combine(directory!.FullName, "FlowOrchestrator.slnx")))
+        while (!File.Exists(Path.Join(directory!.FullName, "FlowOrchestrator.slnx")))
         {
             directory = directory.Parent;
         }
 
-        var text = File.ReadAllText(Path.Combine(directory.FullName, "docs", "articles", page)).Replace("\r\n", "\n", StringComparison.Ordinal);
+        var text = File.ReadAllText(Path.Join(directory.FullName, "docs", "articles", page)).Replace("\r\n", "\n", StringComparison.Ordinal);
         return Regex.Matches(text, "^(?<indent> *)```sql\n(?<sql>.*?)^ *```", RegexOptions.Multiline | RegexOptions.Singleline)
             .Select(m => Regex.Replace(m.Groups["sql"].Value, "^" + m.Groups["indent"].Value, "", RegexOptions.Multiline)).Single(sql => sql.StartsWith(firstLine, StringComparison.Ordinal));
     }

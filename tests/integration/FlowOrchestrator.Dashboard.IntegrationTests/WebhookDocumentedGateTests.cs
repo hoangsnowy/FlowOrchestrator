@@ -546,10 +546,11 @@ public sealed class WebhookDocumentedGateTests
                 return Results.Text(challenge);
             }));
         server.Flows = new FlowRegistry([flow]);
+        using var body = new StringContent("{}", Encoding.UTF8, "application/json");
 
         // Act
         var answer = await server.Client.GetStringAsync("/flows/api/webhook/dropbox-events?challenge=abc");
-        using var delivery = await server.Client.PostAsync("/flows/api/webhook/dropbox-events", new StringContent("{}", Encoding.UTF8, "application/json"));
+        using var delivery = await server.Client.PostAsync("/flows/api/webhook/dropbox-events", body);
 
         // Assert
         Assert.Equal("abc", answer);

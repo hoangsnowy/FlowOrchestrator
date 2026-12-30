@@ -118,7 +118,13 @@ public sealed class OperatorAuditTests
         server.FlowRunStore.GetRunDetailAsync(runId).Returns(new FlowRunRecord { Id = runId, FlowId = flowId, Status = "Running" });
         server.SignalDispatcher.DispatchAsync(runId, "approve", Arg.Any<string>(), Arg.Any<CancellationToken>()).Returns(new SignalDeliveryResult(SignalDeliveryStatus.Delivered, "approve", DateTimeOffset.UtcNow));
 
-        async Task<HttpStatusCode> SendAsync(byte[] body) => (await server.Client.PostAsync($"/flows/api/runs/{runId}/signals/approve", new ByteArrayContent(body))).StatusCode;
+        async Task<HttpStatusCode> SendAsync(byte[] body)
+        {
+            using var content = new ByteArrayContent(body);
+            using var response = await server.Client.PostAsync($"/flows/api/runs/{runId}/signals/approve", content);
+            return response.StatusCode;
+        }
+
         // What was accepted before there was a cap: an empty body and one of white space, null, an encoding that a byte order mark names, and bytes that are no UTF-8.
         (byte[] Body, string Payload)[] accepted =
         [

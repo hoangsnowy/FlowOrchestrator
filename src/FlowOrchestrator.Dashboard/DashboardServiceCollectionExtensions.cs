@@ -1172,7 +1172,8 @@ public static partial class DashboardServiceCollectionExtensions
                     && (stepKey is null || string.Equals(step.StepKey, stepKey, StringComparison.Ordinal)));
                 foreach (var step in parked)
                 {
-                    if (await signalStore.GetWaiterAsync(runId, step.StepKey, http.RequestAborted) is not { DeliveredAt: null } waiter)
+                    var waiter = await signalStore.GetWaiterAsync(runId, step.StepKey, http.RequestAborted);
+                    if (waiter is not { DeliveredAt: null })
                         continue;
 
                     var isShown = CanOperate(http);
@@ -1474,7 +1475,8 @@ public static partial class DashboardServiceCollectionExtensions
             var spellings = stateLookup.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var jobId in recurringJobs.Select(j => j.Id).Where(id => !stateLookup.ContainsKey(id) && spellings.Contains(id)).ToList())
             {
-                if (await scheduleStateStore.GetAsync(jobId) is { } found)
+                var found = await scheduleStateStore.GetAsync(jobId);
+                if (found is not null)
                 {
                     stateLookup[jobId] = found;
                 }

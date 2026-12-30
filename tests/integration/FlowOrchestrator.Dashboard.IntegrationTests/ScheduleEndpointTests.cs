@@ -517,7 +517,8 @@ public sealed class ScheduleEndpointTests : IDisposable
         // Assert
         Assert.NotNull(error);
         Assert.Equal(HttpStatusCode.OK, answer.StatusCode);
-        Assert.Equal((true, (string?)null), (stored.State.IsPaused, stored.State.CronOverride));
+        Assert.True(stored.State.IsPaused);
+        Assert.Null(stored.State.CronOverride);
         _server.TriggerDispatcher.Received(1).Remove(jobId);
     }
 
@@ -827,9 +828,10 @@ public sealed class ScheduleEndpointTests : IDisposable
     {
         // Arrange
         var (flowId, jobId) = FlowWithCron(ManifestCron, new FlowScheduleState { CronOverride = "0 6 * * *" });
+        using var body = new StringContent($$"""{"cronExpression":"{{cron}}"}""", System.Text.Encoding.UTF8, "application/json");
 
         // Act
-        var response = await _client.PutAsync($"/flows/api/schedules/{jobId}/cron", new StringContent($$"""{"cronExpression":"{{cron}}"}""", System.Text.Encoding.UTF8, "application/json"));
+        var response = await _client.PutAsync($"/flows/api/schedules/{jobId}/cron", body);
 
         // Assert
         _server.TriggerDispatcher.Received(1).RegisterOrUpdate(jobId, flowId, "cron", ManifestCron);

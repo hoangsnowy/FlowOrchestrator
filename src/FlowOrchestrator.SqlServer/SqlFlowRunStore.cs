@@ -631,6 +631,9 @@ internal sealed partial class SqlFlowRunStore :
             new { RunId = runId, StepKey = stepKey });
     }
 
+    /// <summary>Reads a run with its steps and their attempts.</summary>
+    /// <param name="runId">The run.</param>
+    /// <returns>The run, or <see langword="null"/> when there is none with that id.</returns>
     /// <remarks>
     /// The dashboard polls this while the steps of the run are written, and the two can deadlock. The reader gives way, so that no step has to be written again, and reads once more.
     /// </remarks>

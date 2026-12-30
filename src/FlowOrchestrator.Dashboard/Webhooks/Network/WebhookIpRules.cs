@@ -46,7 +46,7 @@ internal sealed class WebhookIpRules
 
         var problems = new List<string>();
         var allow = ReadTexts(inputs, AllowList, problems);
-        foreach (var input in (string[])[AllowPreset, AllowPresets])
+        foreach (var input in new[] { AllowPreset, AllowPresets })
         {
             foreach (var name in ReadTexts(inputs, input, problems))
             {
@@ -64,7 +64,7 @@ internal sealed class WebhookIpRules
         // An empty list may come from a missing setting, and does not say whether it means everybody or nobody.
         if (hasAllowList && allow.Count == 0 && problems.Count == 0)
         {
-            var set = ((string[])[AllowList, AllowPreset, AllowPresets]).Where(inputs.ContainsKey);
+            var set = new[] { AllowList, AllowPreset, AllowPresets }.Where(inputs.ContainsKey);
             problems.Add($"sets {string.Join(" and ", set)} without an address. Is the setting that it is read from missing? Leave the input out if every address may call this webhook");
         }
 

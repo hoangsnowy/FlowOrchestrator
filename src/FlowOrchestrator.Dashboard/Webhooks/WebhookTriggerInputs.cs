@@ -78,8 +78,15 @@ internal static class WebhookTriggerInputs
     /// is any delivery in Off, has to send it as its key then; without a value, nobody can.
     /// </remarks>
     public static bool HasSecretWithoutValue(IReadOnlyDictionary<string, object?> inputs, bool checksSignatures, WebhookCustomVerifierRegistry? hostVerifiers)
-        => inputs.ContainsKey(Secret) && GetText(inputs, Secret) is null
-            && !(checksSignatures && ((NamesScheme(inputs) && GetText(inputs, HmacKey) is not null) || IsCheckedByHost(inputs, hostVerifiers)));
+    {
+        if (!inputs.ContainsKey(Secret) || GetText(inputs, Secret) is not null)
+        {
+            return false;
+        }
+
+        var hasKeyAndScheme = NamesScheme(inputs) && GetText(inputs, HmacKey) is not null;
+        return !checksSignatures || !(hasKeyAndScheme || IsCheckedByHost(inputs, hostVerifiers));
+    }
 
     /// <summary>
     /// Whether the trigger has a key that is only used to check signatures, and no scheme that says how. No signature is

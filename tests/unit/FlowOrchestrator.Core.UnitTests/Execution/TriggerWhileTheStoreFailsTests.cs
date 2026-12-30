@@ -633,7 +633,9 @@ public sealed class TriggerWhileTheStoreFailsTests
         var result = await sim.TriggerDirectlyAsync(0, context);
 
         // Assert
-        Assert.Equal((true, (Guid?)null, Guid.Empty), (result.Disabled, result.RunId, context.RunId));
+        Assert.True(result.Disabled);
+        Assert.Null(result.RunId);
+        Assert.Equal(Guid.Empty, context.RunId);
     }
 
     [Fact]
