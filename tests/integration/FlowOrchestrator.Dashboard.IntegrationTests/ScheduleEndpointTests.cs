@@ -278,6 +278,7 @@ public sealed class ScheduleEndpointTests : IDisposable
     [Theory]
     [InlineData("every day at noon")]
     [InlineData("61 * * * *")]
+    [InlineData("0 6 * * *\\u0000")]
     [InlineData("* * * * * * * *")]
     public async Task PUT_schedules_cron_returns_400_and_persists_nothing_when_cronExpression_is_unparseable(string badCron)
     {

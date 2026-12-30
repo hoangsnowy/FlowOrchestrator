@@ -10,8 +10,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 Each of these left a run that stayed `Running`, or a handler that ran again and again.
 
-- **PostgreSQL: a NUL in the text of an error.** Messages of native libraries can end with one. PostgreSQL refuses such a text, so the failure of the step was never recorded, and the step ran again each time its lease had expired. The NUL is replaced by U+FFFD
-  now, in errors as well as in the reason of a cancel. A search for one (`?search=%00`) answered `500`.
+- **PostgreSQL: an error text with half an emoji or a NUL.** The first is left when a message is cut (`message[..500]`), the second is what messages of native libraries can end with. PostgreSQL refuses both, so the failure of the step was never recorded, and the
+  step ran again each time its lease had expired. They are replaced by U+FFFD now, in errors as well as in the reason of a cancel. A search for them (`?search=%00`) answered `500`.
 - **A result that the storage refuses for another reason,** such as a store of your own with a limit for the size of a record: the write is tried again for two seconds, and then the step is recorded as `Failed`. The error says how the step had ended, because its work may be done.
 - **A handler that returns `StepStatus.Running`,** which only a `ForEach` may: the step fails and says so. It kept its claim for good, and neither a cancel nor a timeout could close the run.
 

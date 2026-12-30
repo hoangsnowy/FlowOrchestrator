@@ -4,6 +4,7 @@ using FlowOrchestrator.Core.Execution;
 using FlowOrchestrator.Core.Storage;
 using FlowOrchestrator.InMemory;
 using FlowOrchestrator.Testing.Shared;
+using NSubstitute;
 
 namespace FlowOrchestrator.Core.Tests.Execution;
 
@@ -19,7 +20,8 @@ public sealed class UnusableStepResultTests
         ["after"] = new StepMetadata { Type = "Work", RunAfter = new RunAfterCollection { ["a"] = [StepStatus.Failed] } }
     });
 
-    private static (StoreEngineRig Rig, InMemoryFlowRunStore Store, List<string> Ran) Start(IFlowDefinition flow, Func<IStepInstance, IStepResult> execute, Func<MethodInfo, object?[], Exception?>? refuse = null)
+    private static (StoreEngineRig Rig, InMemoryFlowRunStore Store, List<string> Ran) Start(
+        IFlowDefinition flow, Func<IStepInstance, IStepResult> execute, Func<MethodInfo, object?[], Exception?>? refuse = null, bool hasLeases = true, IOutputsRepository? outputs = null)
     {
         var store = new InMemoryFlowRunStore();
         var ran = new List<string>();
@@ -28,7 +30,7 @@ public sealed class UnusableStepResultTests
             Refusing.Wrap<IFlowRunStore>(store, refuse),
             Refusing.Wrap<IFlowRunRuntimeStore>(store, refuse),
             store,
-            new InMemoryOutputsRepository(),
+            outputs ?? new InMemoryOutputsRepository(),
             step =>
             {
                 lock (ran)
@@ -37,7 +39,9 @@ public sealed class UnusableStepResultTests
                 }
 
                 return ValueTask.FromResult(execute(step));
-            });
+            },
+            hasLeases,
+            static _ => Task.CompletedTask);
         return (rig, store, ran);
     }
 
@@ -107,16 +111,19 @@ public sealed class UnusableStepResultTests
     }
 
     [Theory]
-    [InlineData(StepStatus.Succeeded)]
-    [InlineData(StepStatus.Failed)]
-    public async Task ResultThatTheStorageRefuses_FailsTheStep(StepStatus status)
+    [InlineData(StepStatus.Succeeded, true)]
+    [InlineData(StepStatus.Succeeded, false)]
+    [InlineData(StepStatus.Failed, true)]
+    [InlineData(StepStatus.Failed, false)]
+    public async Task ResultThatTheStorageRefuses_FailsTheStep(StepStatus status, bool hasLeases)
     {
         // Arrange - a document store with a limit for one record, say. The same write would be refused every time.
         var (rig, store, ran) = Start(
             Chain(),
             step => step.Key == "a" ? new StepResult { Key = step.Key, Status = status, Result = new { v = "too large" }, FailedReason = status == StepStatus.Failed ? "too large" : null } : FrontierFlows.Succeeded(step.Key),
             (method, args) => method.Name is nameof(IFlowRunRuntimeStore.TryRecordLeasedStepCompleteAsync) or nameof(IFlowRunStore.RecordStepCompleteAsync)
-                && args.OfType<string>().Any(text => text.Contains("too large", StringComparison.Ordinal)) ? new InvalidOperationException("The record exceeds the limit of 16 MB.") : null);
+                && args.OfType<string>().Any(text => text.Contains("too large", StringComparison.Ordinal)) ? new InvalidOperationException("The record exceeds the limit of 16 MB.") : null,
+            hasLeases);
 
         // Act
         var runId = await rig.TriggerAsync();
@@ -126,17 +133,59 @@ public sealed class UnusableStepResultTests
         var step = await StepAsync(store, runId, "a");
         Assert.Equal("Failed", step.Status);
         Assert.Contains("The record exceeds the limit of 16 MB.", step.ErrorMessage, StringComparison.Ordinal);
+        Assert.Contains(status.ToString(), step.ErrorMessage, StringComparison.Ordinal);
         Assert.Equal(["a", "after"], ran);
+        Assert.NotEqual("Running", await rig.RunStatusAsync(runId));
+    }
+
+    [Fact]
+    public async Task RefusalThatQuotesTheText_FailsTheStepWithoutTheQuote()
+    {
+        // Arrange - the message of the refusal contains what the storage does not take.
+        var (rig, store, ran) = Start(
+            Chain(),
+            step => step.Key == "a" ? new StepResult { Key = step.Key, Status = StepStatus.Failed, FailedReason = "odd text" } : FrontierFlows.Succeeded(step.Key),
+            (method, args) => method.Name == nameof(IFlowRunRuntimeStore.TryRecordLeasedStepCompleteAsync)
+                && args.OfType<string>().Any(text => text.Contains("odd", StringComparison.Ordinal)) ? new InvalidOperationException("Cannot store 'odd text'.") : null);
+
+        // Act
+        var runId = await rig.TriggerAsync();
+        await rig.DrainAsync();
+
+        // Assert
+        var step = await StepAsync(store, runId, "a");
+        Assert.Equal("Failed", step.Status);
+        Assert.Contains("see the log", step.ErrorMessage, StringComparison.Ordinal);
+        Assert.Equal(["a", "after"], ran);
+    }
+
+    [Fact]
+    public async Task StorageThatIsBackAfterTheLastPause_StillGetsTheResult()
+    {
+        // Arrange - a store of the host that reports an outage with an exception of its own, for the first write and the three after a pause.
+        var writes = 0;
+        var (rig, store, ran) = Start(
+            Chain(),
+            step => FrontierFlows.Succeeded(step.Key),
+            (method, _) => method.Name == nameof(IFlowRunRuntimeStore.TryRecordLeasedStepCompleteAsync) && ++writes <= 4 ? new InvalidOperationException("No primary.") : null);
+
+        // Act
+        var runId = await rig.TriggerAsync();
+        await rig.DrainAsync();
+
+        // Assert
+        Assert.Equal("Succeeded", (await StepAsync(store, runId, "a")).Status);
+        Assert.Equal(["a"], ran);
         Assert.NotEqual("Running", await rig.RunStatusAsync(runId));
     }
 
     [Fact]
     public async Task ResultThatCannotBeWrittenAsJson_FailsTheStep()
     {
-        // Arrange - an object that contains itself.
+        // Arrange - an object that contains itself, and outputs that keep it as it is, so that the row of the step is the first to notice.
         var loop = new Dictionary<string, object?>();
         loop["self"] = loop;
-        var (rig, store, ran) = Start(Chain(), step => step.Key == "a" ? new StepResult { Key = step.Key, Status = StepStatus.Succeeded, Result = loop } : FrontierFlows.Succeeded(step.Key));
+        var (rig, store, ran) = Start(Chain(), step => step.Key == "a" ? new StepResult { Key = step.Key, Status = StepStatus.Succeeded, Result = loop } : FrontierFlows.Succeeded(step.Key), outputs: Substitute.For<IOutputsRepository>());
 
         // Act
         var runId = await rig.TriggerAsync();

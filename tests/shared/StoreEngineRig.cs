@@ -45,13 +45,17 @@ internal sealed class StoreEngineRig
     /// <param name="controlStore">Run-control store; usually the same object as <paramref name="runStore"/>.</param>
     /// <param name="outputs">Outputs repository.</param>
     /// <param name="execute">Produces each step's result; may block or await to shape an interleaving.</param>
+    /// <param name="hasLeases">Whether each step runs under an execution lease, as it does unless a host turns them off.</param>
+    /// <param name="pause">Waits before a storage call is made again; really waits when omitted.</param>
     public StoreEngineRig(
         IFlowDefinition flow,
         IFlowRunStore runStore,
         IFlowRunRuntimeStore runtimeStore,
         IFlowRunControlStore controlStore,
         IOutputsRepository outputs,
-        Func<IStepInstance, ValueTask<IStepResult>> execute)
+        Func<IStepInstance, ValueTask<IStepResult>> execute,
+        bool hasLeases = true,
+        Func<TimeSpan, Task>? pause = null)
     {
         _flow = flow;
         _runStore = runStore;
@@ -88,7 +92,10 @@ internal sealed class StoreEngineRig
             NullLogger<FlowOrchestratorEngine>.Instance,
             NoopFlowEventNotifier.Instance,
             signalStore: null,
-            leaseKeeper: new StepLeaseKeeper(controlOptions));
+            leaseKeeper: hasLeases ? new StepLeaseKeeper(controlOptions) : null)
+        {
+            Pause = pause ?? Task.Delay
+        };
     }
 
     /// <summary>The flow version this rig runs.</summary>

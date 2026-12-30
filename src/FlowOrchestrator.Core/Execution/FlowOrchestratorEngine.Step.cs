@@ -1106,7 +1106,6 @@ internal sealed partial class FlowOrchestratorEngine
     /// </remarks>
     private async Task<(IStepResult Result, bool IsRecorded)?> RecordRefusedCompletionAsync(Guid runId, string stepKey, StepLease? lease, IStepResult result, Activity? activity)
     {
-        Exception? refusal = null;
         foreach (var length in StorageRetry.Pauses)
         {
             await Pause(length).ConfigureAwait(false);
@@ -1116,7 +1115,7 @@ internal sealed partial class FlowOrchestratorEngine
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                refusal = ex;
+                // Tried again below. The first failure has been logged.
             }
         }
 
@@ -1127,22 +1126,43 @@ internal sealed partial class FlowOrchestratorEngine
                 return (result, true);
             }
 
-            var failure = new StepResult
+            Exception refusal;
+            try
             {
-                Key = stepKey,
-                Status = StepStatus.Failed,
-                // Whoever retries the step has to know that its work may be done.
-                FailedReason = $"The storage refused the result of the step, which had ended as {result.Status}: {refusal!.Message}"
-            };
-            var isRecorded = await RecordCompletionAsync(runId, stepKey, lease, failure).ConfigureAwait(false);
-            EngineLog.StepReturnedFailure(_logger, stepKey, failure.FailedReason);
-            activity?.SetStatus(ActivityStatusCode.Error, failure.FailedReason);
-            return (failure, isRecorded);
+                // The storage answers, but perhaps only since a moment ago: the work of the step is not given up without a last try.
+                return (result, await RecordCompletionAsync(runId, stepKey, lease, result).ConfigureAwait(false));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException && !StorageOutage.IsTransient(ex))
+            {
+                refusal = ex;
+            }
+
+            EngineLog.StepCompletionTrackingFailed(_logger, refusal);
+            // Whoever retries the step has to know that its work may be done.
+            var reason = $"The storage refused the result of the step, which had ended as {result.Status}: ";
+            try
+            {
+                return await RecordFailureAsync(reason + refusal.Message).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException && !StorageOutage.IsTransient(ex))
+            {
+                // The message may quote the very text that the storage does not take.
+                return await RecordFailureAsync(reason + "see the log for its answer.").ConfigureAwait(false);
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             EngineLog.StepCompletionTrackingFailed(_logger, ex);
             return null;
+        }
+
+        async Task<(IStepResult, bool)> RecordFailureAsync(string reason)
+        {
+            var failure = new StepResult { Key = stepKey, Status = StepStatus.Failed, FailedReason = reason };
+            var isRecorded = await RecordCompletionAsync(runId, stepKey, lease, failure).ConfigureAwait(false);
+            EngineLog.StepReturnedFailure(_logger, stepKey, reason);
+            activity?.SetStatus(ActivityStatusCode.Error, reason);
+            return (failure, isRecorded);
         }
     }
 
