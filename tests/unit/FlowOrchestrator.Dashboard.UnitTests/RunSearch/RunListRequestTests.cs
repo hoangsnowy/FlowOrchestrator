@@ -11,10 +11,10 @@ public sealed class RunListRequestTests
 {
     private static readonly DateTimeOffset Now = new(2026, 10, 27, 9, 30, 0, TimeSpan.Zero);
 
-    private static RunListRequest Parse(string queryString, FlowDashboardOptions? options = null)
+    private static RunListRequest Parse(string queryString, FlowDashboardOptions? options = null, bool mayReadStepPayloads = true)
     {
         var parsed = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(queryString);
-        return RunListRequest.Parse(new QueryCollection(parsed), options ?? new FlowDashboardOptions(), Now);
+        return RunListRequest.Parse(new QueryCollection(parsed), options ?? new FlowDashboardOptions(), Now, mayReadStepPayloads);
     }
 
     [Fact]
@@ -318,5 +318,19 @@ public sealed class RunListRequestTests
 
         // Assert
         Assert.Equal(DateTimeOffset.MinValue, request.Query.StartedFrom);
+    }
+
+    [Theory]
+    [InlineData("?search=order-42&deep=true")]
+    [InlineData("?search=order-42&deep=1")]
+    public void Deep_search_is_ignored_for_a_caller_who_sees_masked_payloads(string queryString)
+    {
+        // Arrange
+
+        // Act
+        var request = Parse(queryString, mayReadStepPayloads: false);
+
+        // Assert - it is still a search, of the run's own columns.
+        Assert.Equal(("order-42", false), (request.Query.Text, request.Query.IncludeStepPayloads));
     }
 }

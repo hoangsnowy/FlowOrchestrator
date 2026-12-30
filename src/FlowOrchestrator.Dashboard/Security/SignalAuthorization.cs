@@ -537,7 +537,7 @@ internal static class SignalAuthorization
     }
 
     /// <summary>Reads a static, trimmed <c>signalName</c>, defaulting to <c>"default"</c> like the handler.</summary>
-    private static bool TryGetStaticSignalName(StepMetadata step, out string name)
+    internal static bool TryGetStaticSignalName(StepMetadata step, out string name)
     {
         name = DefaultSignalName;
         if (!TryGetInput(step.Inputs, SignalNameInput, out var value, out var duplicated))

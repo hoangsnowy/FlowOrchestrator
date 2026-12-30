@@ -7,7 +7,7 @@ Tests are split into three categories, each with its own project layout, CI cade
 | Category | Folder | Project suffix | CI cadence | Rules |
 |---|---|---|---|---|
 | **Unit** | `tests/unit/` | `*.UnitTests` | Every push & PR (must pass) | Pure NSubstitute mocks; no I/O; no `Task.Delay > 50ms`; no containers; no HTTP. Total wall-clock target: **< 60 s**. |
-| **Integration** | `tests/integration/` | `*.IntegrationTests` | Every PR + push to main | Hits real DB via Testcontainers, `WebApplicationFactory`, Hangfire in-memory, or other real components. Docker required locally. |
+| **Integration** | `tests/integration/` | `*.IntegrationTests` | Every PR + push to main | Hits real components: a database or the Service Bus emulator via Testcontainers, an ASP.NET Core `TestServer`, Hangfire in-memory. The `SqlServer`, `PostgreSQL`, `ServiceBus` and `Hangfire` projects need Docker. |
 | **Regression** | `tests/regression/` | `FlowOrchestrator.RegressionTests` | Nightly (03:00 UTC) + push to `main` + `workflow_dispatch` | Timing-sensitive (cron, polling, timeout) and concurrency stress (64-task gate contests). Has its own `xunit.runner.json` with parallelization disabled. |
 
 Outside the three categories, `tests/upgrade/FlowOrchestrator.UpgradeRehearsal/` rehearses the 1.34 → 2.0
@@ -19,11 +19,15 @@ Service Bus emulator: deploys with runs in flight, hard kills, signal floods, lo
 compiles and nobody runs implicitly. Run its `scripts/matrix-release.sh` before a release and after a change to the engine's
 continuation, loops, recovery or a runtime adapter — see its [README](stress/FlowOrchestrator.StressHarness/README.md).
 
+`tests/unit/FlowOrchestrator.Docs.UnitTests/` reads the documentation. It compiles every `csharp` block, and compares the event ids, metrics,
+endpoints, options, webhook inputs and links with the code. When it fails, correct the page. If a sample is a fragment on purpose, write
+`<!-- not compiled: reason -->` on the line above it.
+
 ## Picker
 
 When you write a new test, pick the project this way:
 
-1. **What component are you testing?** — that gives you the prefix (e.g. `Core`, `InMemory`, `Hangfire`, `Dashboard`, `SqlServer`, `PostgreSQL`, `Testing`).
+1. **What component are you testing?** — that gives you the prefix (e.g. `Core`, `InMemory`, `Hangfire`, `ServiceBus`, `Dashboard`, `SqlServer`, `PostgreSQL`, `Testing`).
 2. **What kind of test?** — that gives you the suffix and folder:
    - Pure unit (mocks only) → `tests/unit/FlowOrchestrator.{Component}.UnitTests/`
    - Hits real infrastructure → `tests/integration/FlowOrchestrator.{Component}.IntegrationTests/`
@@ -67,21 +71,32 @@ These rules are **mandatory** — they are the reason the CI used to be flaky an
 tests/
 ├── unit/
 │   ├── FlowOrchestrator.Core.UnitTests/
-│   ├── FlowOrchestrator.InMemory.UnitTests/
+│   ├── FlowOrchestrator.Dashboard.UnitTests/
+│   ├── FlowOrchestrator.Docs.UnitTests/
 │   ├── FlowOrchestrator.Hangfire.UnitTests/
+│   ├── FlowOrchestrator.InMemory.UnitTests/
 │   ├── FlowOrchestrator.PostgreSQL.UnitTests/
+│   ├── FlowOrchestrator.ServiceBus.UnitTests/
 │   └── FlowOrchestrator.SqlServer.UnitTests/
 ├── integration/
 │   ├── FlowOrchestrator.Dashboard.IntegrationTests/
 │   ├── FlowOrchestrator.Hangfire.IntegrationTests/
 │   ├── FlowOrchestrator.InMemory.IntegrationTests/
 │   ├── FlowOrchestrator.PostgreSQL.IntegrationTests/
+│   ├── FlowOrchestrator.ServiceBus.IntegrationTests/
 │   ├── FlowOrchestrator.SqlServer.IntegrationTests/
 │   └── FlowOrchestrator.Testing.IntegrationTests/
-└── regression/
-    └── FlowOrchestrator.RegressionTests/
-        ├── Execution/    # FlowGraphPlanner edge cases, PollableStepHandler boundaries
-        ├── Hosting/      # Recovery concurrency stress
-        ├── InMemory/     # Dispatcher concurrency, periodic timer trigger
-        └── Testing/      # End-to-end cron, polling, timeout via FlowTestHost
+├── regression/
+│   └── FlowOrchestrator.RegressionTests/
+│       ├── Execution/    # FlowGraphPlanner edge cases, PollableStepHandler boundaries
+│       ├── Expressions/
+│       ├── Hangfire/
+│       ├── Hosting/      # Recovery concurrency stress
+│       ├── InMemory/     # Dispatcher concurrency, periodic timer trigger
+│       ├── Storage/
+│       └── Testing/      # End-to-end cron, polling, timeout via FlowTestHost
+├── benchmarks/           # BenchmarkDotNet; run by hand, results in docs/benchmarks/
+├── shared/               # Store contracts that the test projects of all backends run
+├── stress/               # FlowOrchestrator.StressHarness, see above
+└── upgrade/              # FlowOrchestrator.UpgradeRehearsal, see above
 ```

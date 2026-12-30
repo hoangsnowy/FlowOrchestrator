@@ -259,12 +259,13 @@ internal sealed class ReplicaSet : IAsyncDisposable
     /// </summary>
     /// <param name="result">Target.</param>
     /// <param name="errorsExpected">Whether the scenario makes the library log Errors; they are then only reported.</param>
+    /// <param name="failureExpected">The end of the one line that the engine logs for a step that the scenario makes fail (EventId 2002, <c>Step … failed: …</c>). Any other Error still fails the scenario.</param>
     /// <returns>A task.</returns>
     /// <remarks>
     /// Both are invariants because a scenario can end with every run finished while its workers crash on shutdown. That
     /// was the first sign of a stalled delayed-job queue, and the report still said PASS.
     /// </remarks>
-    public async Task ReportWorkersAsync(Reporting.ScenarioResult result, bool errorsExpected = false)
+    public async Task ReportWorkersAsync(Reporting.ScenarioResult result, bool errorsExpected = false, string? failureExpected = null)
     {
         await Task.WhenAll(Enumerable.Range(0, _replicas.Length).Select(StopReplicaAsync)).ConfigureAwait(false);
         var stops = _stops.ToArray();
@@ -279,7 +280,9 @@ internal sealed class ReplicaSet : IAsyncDisposable
         ReportWorkerErrors(result);
         if (!errorsExpected)
         {
-            result.Check("no Error-level log lines from workers", WorkerErrors.IsEmpty, ScenarioSupport.Inv($"{WorkerErrors.Values.Sum()}"));
+            var expected = failureExpected is null ? 0 : WorkerErrors.Where(kv => kv.Key.EndsWith("#2002|-|" + failureExpected, StringComparison.Ordinal)).Sum(kv => kv.Value);
+            var other = WorkerErrors.Values.Sum() - expected;
+            result.Check("no Error-level log lines from workers", other == 0, ScenarioSupport.Inv($"{other}, and {expected} for the steps that the scenario makes fail"));
         }
 
         result.Check(

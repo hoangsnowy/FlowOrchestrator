@@ -135,7 +135,7 @@ internal static class ManifestSecretRedactor
             return null;
         var masked = new Dictionary<string, string>(headers.Count, StringComparer.OrdinalIgnoreCase);
         foreach (var (name, value) in headers)
-            masked[name] = IsSecretName(name) ? Mask : value;
+            masked[name] = IsSecretName(name) ? Mask : RedactText(value);
         return masked;
     }
 
@@ -155,9 +155,9 @@ internal static class ManifestSecretRedactor
         StepKey = step.StepKey,
         StepType = step.StepType,
         Status = step.Status,
-        InputJson = RedactJson(step.InputJson),
+        InputJson = RedactInputs(step.InputJson, step.StepType),
         OutputJson = RedactJson(step.OutputJson),
-        ErrorMessage = step.ErrorMessage,
+        ErrorMessage = RedactError(HideSignalName(step.ErrorMessage)),
         JobId = step.JobId,
         StartedAt = step.StartedAt,
         CompletedAt = step.CompletedAt,
@@ -169,9 +169,9 @@ internal static class ManifestSecretRedactor
             Attempt = a.Attempt,
             StepType = a.StepType,
             Status = a.Status,
-            InputJson = RedactJson(a.InputJson),
+            InputJson = RedactInputs(a.InputJson, a.StepType),
             OutputJson = RedactJson(a.OutputJson),
-            ErrorMessage = a.ErrorMessage,
+            ErrorMessage = RedactError(HideSignalName(a.ErrorMessage)),
             JobId = a.JobId,
             ServerId = a.ServerId,
             StartedAt = a.StartedAt,
@@ -200,7 +200,100 @@ internal static class ManifestSecretRedactor
         return redacted;
     }
 
-    /// <summary>Masks every value whose property name looks like a secret.</summary>
+    /// <summary>Hides the name of a signal in the reason of a wait that has timed out.</summary>
+    /// <param name="error">The error as stored.</param>
+    /// <returns>The error, with <see cref="Mask"/> for the name.</returns>
+    /// <remarks>
+    /// The name can come from the payload, where it is masked, and a step that has waited has it in its recorded inputs as a plain text: nothing in the record of the run tells the two apart. The page of the flow
+    /// shows a name that is written there, and <c>GET /runs/{id}/signals</c> gives it.
+    /// </remarks>
+    internal static string? HideSignalName(string? error)
+        => error is not null
+            && error.StartsWith("Signal '", StringComparison.Ordinal)
+            && error.LastIndexOf("' not received within ", StringComparison.Ordinal) is > 0 and var end
+                ? $"Signal {Mask}{error[(end + 1)..]}"
+                : error;
+
+    private static string? RedactInputs(string? inputJson, string? stepType)
+    {
+        var redacted = RedactJson(inputJson);
+        if (redacted is null || !string.Equals(stepType, Core.Execution.WaitForSignalHandler.StepTypeName, StringComparison.OrdinalIgnoreCase))
+            return redacted;
+
+        try
+        {
+            if (System.Text.Json.Nodes.JsonNode.Parse(redacted) is not System.Text.Json.Nodes.JsonObject inputs)
+                return redacted;
+            foreach (var name in inputs.Select(input => input.Key).Where(key => string.Equals(key, "signalName", StringComparison.OrdinalIgnoreCase)).ToList())
+                inputs[name] = Mask;
+            return inputs.ToJsonString();
+        }
+        catch (JsonException)
+        {
+            return Mask;
+        }
+    }
+
+    /// <summary>What a viewer may read of the error of a step.</summary>
+    /// <param name="error">The error as stored: the text of an exception, or a reason that the engine or a handler wrote.</param>
+    /// <returns>
+    /// The type of an exception, without its message and stack trace; a reason as written, or <see cref="Mask"/> when it speaks of
+    /// something that looks like a secret.
+    /// </returns>
+    /// <remarks>
+    /// Nobody has read the text of an exception before it is stored. It repeats values that are masked everywhere else
+    /// ("The input string '…' was not in a correct format"), under no name that could give them away, and it names hosts and paths.
+    /// Two reasons that the engine writes end with such text or with stored values: that of a false <c>When</c> clause, and that of
+    /// inputs that cannot be read.
+    /// </remarks>
+    internal static string? RedactError(string? error)
+    {
+        if (string.IsNullOrWhiteSpace(error))
+            return error;
+
+        if (error.StartsWith(WhenReasonStart, StringComparison.Ordinal))
+            return HoldsHiddenText(error) ? $"When clause evaluated to false {ErrorDetailsHidden}" : error;
+        if (error.StartsWith(InputsReasonStart, StringComparison.Ordinal))
+        {
+            var message = error.IndexOf("': ", StringComparison.Ordinal);
+            return $"{(message < 0 ? InputsReasonStart.TrimEnd('\'') : error[..(message + 1)])} {ErrorDetailsHidden}";
+        }
+
+        var text = error.AsSpan().TrimStart();
+        var typeLength = text.IndexOfAnyExcept(TypeNameCharacters);
+        var type = typeLength < 0 ? text : text[..typeLength];
+        var isExceptionType = type.EndsWith("Exception", StringComparison.Ordinal);
+        if (isExceptionType || IsExceptionText(error))
+        {
+            // Text that holds that of an exception, and does not start with its type, can start with anything, a host for example.
+            return $"{(isExceptionType ? type : "Exception")} {ErrorDetailsHidden}";
+        }
+
+        return IsSecretName(error) ? Mask : error;
+    }
+
+    private const string ErrorDetailsHidden = "(operators can read the details)";
+
+    // As WhenSkipGate and StepHandlerMetadata in Core write them.
+    private const string WhenReasonStart = "When clause '";
+    private const string InputsReasonStart = "Failed to deserialize inputs for step '";
+
+    /// <summary>Whether a text holds that of an exception, also as a part of JSON.</summary>
+    private static bool IsExceptionText(string text)
+        => text.Contains("Exception: ", StringComparison.Ordinal)
+            || text.Contains("Exception (", StringComparison.Ordinal)
+            || text.Contains("\n   at ", StringComparison.Ordinal)
+            || text.Contains("\\n   at ", StringComparison.Ordinal);
+
+    /// <summary>Whether a text made of stored values may hold one that is masked, or the text of an exception. In doubt it does.</summary>
+    private static bool HoldsHiddenText(string text)
+        => MayContainSecretName(text) || IsExceptionText(text) || text.Contains("Failed to deserialize inputs for step ", StringComparison.Ordinal);
+
+    // The name of a type as Exception.ToString() writes it, nested ones included.
+    private static readonly System.Buffers.SearchValues<char> TypeNameCharacters =
+        System.Buffers.SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.+");
+
+    /// <summary>Masks every value whose property name looks like a secret, also in JSON that is stored as a string.</summary>
     /// <param name="json">JSON text; <see langword="null"/> or blank is returned as is.</param>
     /// <returns>The masked JSON, or <see langword="null"/> when <paramref name="json"/> is not valid JSON.</returns>
     /// <remarks>Invalid JSON is dropped rather than returned: it cannot be inspected, so it cannot be shown safely.</remarks>
@@ -216,9 +309,7 @@ internal static class ManifestSecretRedactor
 
         try
         {
-            var root = JsonNode.Parse(json);
-            Redact(root);
-            return root?.ToJsonString();
+            return Redact(JsonNode.Parse(json))?.ToJsonString();
         }
         catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException)
         {
@@ -228,29 +319,51 @@ internal static class ManifestSecretRedactor
         }
     }
 
-    private static void Redact(JsonNode? node)
+    /// <summary>Masks <paramref name="node"/> and everything below it.</summary>
+    /// <returns>The node itself, or the one to put in its place: a string that holds JSON is replaced as a whole.</returns>
+    private static JsonNode? Redact(JsonNode? node)
     {
         switch (node)
         {
             case JsonObject obj:
                 foreach (var name in obj.Select(p => p.Key).ToList())
                 {
-                    if (obj[name] is not null && IsSecretName(name))
+                    var value = obj[name];
+                    if (value is not null && IsSecretName(name))
                         obj[name] = Mask;
-                    else
-                        Redact(obj[name]);
+                    else if (Redact(value) is var redacted && !ReferenceEquals(redacted, value))
+                        obj[name] = redacted;
                 }
                 break;
             case JsonArray array:
-                foreach (var item in array)
-                    Redact(item);
+                for (var i = 0; i < array.Count; i++)
+                {
+                    var item = array[i];
+                    if (Redact(item) is var redacted && !ReferenceEquals(redacted, item))
+                        array[i] = redacted;
+                }
                 break;
+            case JsonValue value when value.TryGetValue<string>(out var text) && RedactText(text) is var shown && !ReferenceEquals(shown, text):
+                return JsonValue.Create(shown);
         }
+
+        return node;
     }
+
+    /// <summary>Masks a text that holds JSON: the body of an answer that a step kept as one string, or the value of a header.</summary>
+    /// <returns>The same instance when there is nothing to mask.</returns>
+    /// <remarks>
+    /// Each level of nesting escapes the quotes of the one inside, so the text of a level is much shorter than that around it and the depth is small.
+    /// What cannot be read cannot be shown safely either: JSON that is cut off, or that follows other text ("HTTP 200: {…}").
+    /// </remarks>
+    private static string RedactText(string text) => MayHoldJson(text) && MayContainSecretName(text) ? RedactJson(text) ?? Mask : text;
+
+    private static bool MayHoldJson(string text) => text.Contains('{') || text.AsSpan().TrimStart() is ['[' or '"', ..];
 
     /// <summary>
     /// Masks the resolved values of a skipped step's <c>When</c> trace when its expression reads a
-    /// secret-looking name (for example <c>@triggerHeaders()['X-Api-Key']</c>).
+    /// secret-looking name (for example <c>@triggerHeaders()['X-Api-Key']</c>), or when the values hold one, or the text of an
+    /// exception: a clause can read a whole output (<c>@steps('login').output</c>) or an error (<c>@steps('pay').error</c>).
     /// </summary>
     /// <param name="json">The stored trace (<c>{"expression","resolved","result"}</c>), or <see langword="null"/>.</param>
     /// <returns>The trace with <c>resolved</c> masked when needed; <see langword="null"/> when it is not valid JSON.</returns>
@@ -262,21 +375,22 @@ internal static class ManifestSecretRedactor
     /// </remarks>
     internal static string? RedactEvaluationTrace(string? json)
     {
-        if (string.IsNullOrWhiteSpace(json) || !MayContainSecretName(json))
+        if (string.IsNullOrWhiteSpace(json) || !HoldsHiddenText(json))
             return json;
 
         try
         {
             if (JsonNode.Parse(json) is not JsonObject trace)
                 return json;
-            if (trace["expression"] is JsonValue expression
-                && expression.TryGetValue<string>(out var text)
-                && IsSecretName(text)
-                && trace["resolved"] is not null)
+            if (trace["resolved"] is { } resolved && (ReadsSecretName(trace["expression"]) || HoldsHiddenText(TextOf(resolved))))
             {
                 trace["resolved"] = Mask;
             }
             return trace.ToJsonString();
+
+            static bool ReadsSecretName(JsonNode? expression) => expression is not null && IsSecretName(TextOf(expression));
+
+            static string TextOf(JsonNode node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : node.ToJsonString();
         }
         catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException)
         {

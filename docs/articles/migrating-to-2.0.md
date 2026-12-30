@@ -1,13 +1,12 @@
 # Migrating to 2.0
 
 2.0 is the one breaking-change window after the 1.x line. This guide takes a production deployment
-from any 1.x version to 2.0, step by step: what to change in projects and code, how to move a live
+from any 1.x version to the latest 2.x, step by step: what to change in projects and code, how to move a live
 Hangfire queue across, which new startup checks may stop the app, and how to verify and roll back.
 
-> **Status.** 2.0 is in pre-release (`2.0.0-alpha.N` on nuget.org). This guide covers everything merged
-> so far. Changes still planned before 2.0 GA are listed in
-> [Still landing before 2.0 GA](#still-landing-before-20-ga); this page is updated as they land. Track
-> progress in the [2.0 roadmap](https://github.com/hoangsnowy/FlowOrchestrator/issues/262).
+> **Which version.** 2.0.0 was released on 28 November 2026. Install the **latest 2.x** from nuget.org, not 2.0.0: the versions
+> after it carry fixes that a production host needs. "2.0" in this guide means every 2.x, unless a version is named. What came
+> after 2.0.0 and can be noticed is in [Step 7](#changes-after-200).
 
 ## At a glance
 
@@ -32,10 +31,10 @@ review**.
 ## Recommended upgrade path
 
 ```text
-any 1.x  ──►  latest 1.34.x  ──(run it in production for a while)──►  2.0
+any 1.x  ──►  latest 1.34.x  ──(run it in production for a while)──►  latest 2.x
 ```
 
-1. **Upgrade to the latest 1.34.x first** (1.34.9 at the time of writing; on .NET 8 / 9 it carries the
+1. **Upgrade to the latest 1.34.x first** (1.34.10 at the time of writing; on .NET 8 / 9 it carries the
    System.Text.Json 10.0.16 security update), on your current .NET 8 / 9 / 10
    runtime. The 1.34 line carries the security fixes 2.0 also has — from 1.34.2 on, every 1.34.x patch
    is a security or correctness release; see the
@@ -49,21 +48,21 @@ any 1.x  ──►  latest 1.34.x  ──(run it in production for a while)─�
 Upgrading straight from an old 1.x to 2.0 works too; do every step below, plus the 1.34.2 items in
 [Step 7](#step-7--review-the-behaviour-changes).
 
-This upgrade — 1.34.8 → 2.0 with live state (parked, polling, queued and scheduled work, cron overrides,
+This upgrade — 1.34 → 2.0 with live state (parked, polling, queued and scheduled work, cron overrides,
 webhook nonces, idempotency keys) on Hangfire + SQL Server, Hangfire + PostgreSQL and Service Bus + SQL
 Server, plus the rollback — is rehearsed by `tests/upgrade/FlowOrchestrator.UpgradeRehearsal/rehearse.ps1`
-before every 2.0 release; its README lists what it checks. Where this guide quotes a command, an error
-message or a schema change, it is the one the rehearsal ran or observed.
+before every 2.0 release; its README lists what it checks. The commands and error messages of the upgrade and the
+rollback are those that the rehearsal ran or observed. The schema changes in [Step 8](#step-8--database) are those of the migrators.
 
 ---
 
 ## Step 0 — Before you start
 
-- [ ] **Read the release notes** of every 1.34.x after the one you run, and of 2.0. 1.34.5 – 1.34.9 were
+- [ ] **Read the release notes** of every 1.34.x after the one you run, and of every 2.x up to the one you install. 1.34.5 – 1.34.10 were
       released from the `release/1.34` branch; `main`'s `CHANGELOG.md` carries their sections too, and the
       [GitHub releases](https://github.com/hoangsnowy/FlowOrchestrator/releases) page has their notes.
 - [ ] **Back up the FlowOrchestrator database** (SQL Server / Azure SQL / PostgreSQL). 2.0 only *adds* to
-      an existing database (columns and indexes, listed in [Step 8](#step-8--database)) and never
+      an existing database (tables, columns and indexes, listed in [Step 8](#step-8--database)) and never
       rewrites or deletes data, but take the backup anyway; you will want it for [rollback](#rollback).
 - [ ] **Inventory your extension points.** Run this from the solution root; each hit has a section below:
 
@@ -92,7 +91,7 @@ message or a schema change, it is the one the rehearsal ran or observed.
 ## Step 1 — Retarget to .NET 10 or .NET 11
 
 Every 2.0 package ships `net10.0` and `net11.0` only. .NET 8 and .NET 9 reached end of support on
-2026-11-10, and the current Npgsql (11), OpenTelemetry (1.21) and `Microsoft.Extensions.*` (11) releases
+2026-11-10, and the current Npgsql (11), OpenTelemetry (1.21 and later) and `Microsoft.Extensions.*` (11) releases
 no longer build for them. Hosts that must stay on .NET 8 / 9 stay on **1.34.x**.
 
 **Which one?** `net10.0` is the LTS release (supported until November 2028) and the safer default for
@@ -112,7 +111,7 @@ Also update, where you have them:
 - [ ] CI — `actions/setup-dotnet` versions, build agents, any `-f net8.0` arguments.
 - [ ] Azure App Service / container app runtime stack.
 - [ ] Other packages pinned to `8.*` / `9.*` versions of `Microsoft.Extensions.*` or
-      `Microsoft.AspNetCore.*`: FlowOrchestrator 2.0 depends on `Microsoft.Extensions.*` **11.0.0**
+      `Microsoft.AspNetCore.*`: FlowOrchestrator 2.0 depends on `Microsoft.Extensions.*` **11**
       (also on net10.0 — Npgsql 11 requires it), so lower pins now produce `NU1605` / `NU1109` downgrade
       errors. Raise them.
 
@@ -138,32 +137,34 @@ longer depends on `Newtonsoft.Json`. Reference only what your runtime needs:
 
 ```xml
 <!-- 1.x -->
-<PackageReference Include="FlowOrchestrator.Hangfire"  Version="1.34.8" />
-<PackageReference Include="FlowOrchestrator.SqlServer" Version="1.34.8" />
+<PackageReference Include="FlowOrchestrator.Hangfire"  Version="1.34.10" />
+<PackageReference Include="FlowOrchestrator.SqlServer" Version="1.34.10" />
 
 <!-- 2.0: keep Hangfire; referencing Core explicitly is optional (Hangfire still depends on it) but
-     makes the AddFlowOrchestrator() origin visible -->
-<PackageReference Include="FlowOrchestrator.Core"      Version="2.0.0" />
-<PackageReference Include="FlowOrchestrator.Hangfire"  Version="2.0.0" />
-<PackageReference Include="FlowOrchestrator.SqlServer" Version="2.0.0" />
+     makes the AddFlowOrchestrator() origin visible.
+     2.* is the latest 2.x. If you pin versions, write its number, the same for all packages -->
+<PackageReference Include="FlowOrchestrator.Core"      Version="2.*" />
+<PackageReference Include="FlowOrchestrator.Hangfire"  Version="2.*" />
+<PackageReference Include="FlowOrchestrator.SqlServer" Version="2.*" />
 ```
 
 ### InMemory or Service Bus host — before / after
 
 ```xml
 <!-- 1.x: FlowOrchestrator.Hangfire was required just for AddFlowOrchestrator() -->
-<PackageReference Include="FlowOrchestrator.Hangfire"   Version="1.34.8" />
-<PackageReference Include="FlowOrchestrator.ServiceBus" Version="1.34.8" />
-<PackageReference Include="FlowOrchestrator.SqlServer"  Version="1.34.8" />
+<PackageReference Include="FlowOrchestrator.Hangfire"   Version="1.34.10" />
+<PackageReference Include="FlowOrchestrator.ServiceBus" Version="1.34.10" />
+<PackageReference Include="FlowOrchestrator.SqlServer"  Version="1.34.10" />
 
 <!-- 2.0: drop FlowOrchestrator.Hangfire entirely -->
-<PackageReference Include="FlowOrchestrator.Core"       Version="2.0.0" />
-<PackageReference Include="FlowOrchestrator.ServiceBus" Version="2.0.0" />
-<PackageReference Include="FlowOrchestrator.SqlServer"  Version="2.0.0" />
+<PackageReference Include="FlowOrchestrator.Core"       Version="2.*" />
+<PackageReference Include="FlowOrchestrator.ServiceBus" Version="2.*" />
+<PackageReference Include="FlowOrchestrator.SqlServer"  Version="2.*" />
 ```
 
 > Using Central Package Management? Change the versions in `Directory.Packages.props` and add a
-> `<PackageVersion Include="FlowOrchestrator.Core" … />` entry.
+> `<PackageVersion Include="FlowOrchestrator.Core" … />` entry. Write the number of the latest 2.x there: `2.*` is refused
+> unless you allow floating versions.
 
 **Verify** that a non-Hangfire host no longer carries Hangfire:
 
@@ -261,23 +262,21 @@ Two facts drive this step:
    — carry the step's resolved inputs. How they arrive on a 2.0 worker depends on the 1.x version that
    queued them:
 
-   - **1.34.8** carries those inputs as one System.Text.Json string (reserved input key
+   - **1.34.8 and later** carry those inputs as one System.Text.Json string (reserved input key
      `__hangfireJsonInputs`). A 2.0 worker decodes it, so the re-check runs with exactly the inputs and
-     poll bookkeeping (attempt count, `pollTimeoutSeconds` window) it had on 1.34.8.
+     poll bookkeeping (attempt count, `pollTimeoutSeconds` window) it had on 1.34.
    - **1.17 – 1.34.7** stored them through Hangfire's Newtonsoft.Json serializer, which keeps only a
      `System.Text.Json.JsonElement`'s `ValueKind`. A 2.0 worker rebuilds the inputs from the manifest
      before running the step, so the re-check runs, with one visible difference: **such a poll starts a
      fresh attempt count and `pollTimeoutSeconds` window** on its first 2.0 attempt (its bookkeeping did
      not survive the store).
 
-   A `WaitForSignal` deadline is unaffected either way: it is read from the database. Alpha builds before
-   this fix left 1.34.7 jobs failing with `Operation is not valid due to the current state of the object`
-   (EventId 2006) and the run `Running` for ever.
+   A `WaitForSignal` deadline is unaffected either way: it is read from the database.
 
    > The same loss hit 1.34.7 and earlier themselves on Hangfire: from a poll's **second** attempt on, the
    > handler got the destroyed inputs (an input bound from `@triggerBody()` arrived `null`, a `ForEach`
-   > child poll failed with the exception above, `pollMinAttempts` was ignored). **1.34.8 fixes it** on
-   > the 1.34 line, which is one more reason to take 1.34.8 before 2.0; 2.0 jobs carry inputs as
+   > child poll failed with `Operation is not valid due to the current state of the object`, `pollMinAttempts` was
+   > ignored). **1.34.8 fixes it** on the 1.34 line, which is one more reason to take the latest 1.34 before 2.0; 2.0 jobs carry inputs as
    > System.Text.Json and were never affected.
 
 ### 4.1 Check for ≤ 1.16 jobs
@@ -326,10 +325,11 @@ re-checks), or re-trigger those runs after the upgrade.
 5. Release webhook traffic. Cron schedules need no action: a stopped deployment fires nothing, and 2.0
    re-registers every schedule — with its dashboard override, and paused ones stay paused — at startup.
 
-> **Pausing schedules first?** Not needed, and it has a side effect: pausing from the dashboard stores the
-> schedule's current cron expression as its *override* (1.x and 2.0 alike), and resuming keeps it. A
-> schedule you never overrode is then pinned to that expression: a later manifest change of its cron
-> does not apply, because the stored override wins (with `Scheduler.PersistOverrides`, across restarts).
+> **Pausing schedules first?** Not needed, and on 1.x it has a side effect: pausing from the dashboard stores the
+> schedule's current cron expression as its *override*, and resuming keeps it. A later manifest change of the cron
+> then does not apply, because the stored override wins (with `Scheduler.PersistOverrides`, across restarts).
+> The latest 2.x stores none. To remove one that is left over, set the expression of the manifest with
+> [`PUT {base}/api/schedules/{jobId}/cron`](dashboard.md#schedule-management).
 
 **B — Blue/green with separate Hangfire storage:** stand 2.0 up against a *new* Hangfire storage (a new
 schema, `HangFire2`, or a separate database for Hangfire only — the FlowOrchestrator tables stay shared),
@@ -361,18 +361,19 @@ in the inputs came back as that type. In 2.0 it arrives as a `Dictionary<string,
 ```csharp
 // before (Hangfire 1.x restored the POCO from "$type")
 var address = (Address)step.Inputs["address"]!;
+```
 
+```csharp
 // after: bind it yourself, or move the handler to IStepHandler<TInput>
 var address = JsonSerializer.Deserialize<Address>(JsonSerializer.Serialize(step.Inputs["address"]))!;
 ```
 
 Numbers are unaffected: Hangfire 1.x already returned JSON integers as `long` and reals as `double`.
 
-> The three runtimes do not hand untyped handlers the same shapes today: InMemory passes the original
+> The three runtimes do not hand untyped handlers the same shapes: InMemory passes the original
 > CLR objects, Service Bus passes `JsonElement`, Hangfire passes the shapes above. A handler that must
 > run on more than one runtime should be typed (`IStepHandler<TInput>`), which binds the same way on all
-> three. Unifying the untyped shape is planned for 2.0 GA — see
-> [Still landing before 2.0 GA](#still-landing-before-20-ga).
+> three.
 
 ---
 
@@ -380,7 +381,8 @@ Numbers are unaffected: Hangfire 1.x already returned JSON integers as `long` an
 
 1.x quietly degraded in several situations; 2.0 refuses to start instead. The runtime and storage
 checks throw from the `AddFlowOrchestrator(...)` call itself; the store checks throw when the engine is
-first resolved; the step-key and flow-id checks throw when the flow-sync hosted service starts. Either
+first resolved; the step-key and flow-id checks throw when the flow-sync hosted service starts; those of
+webhook triggers throw from `MapFlowDashboard(...)`. Either
 way a misconfigured deployment fails at startup instead of misbehaving later. Message texts are quoted exactly so you can search logs.
 
 | You see at startup | Cause | Fix |
@@ -392,10 +394,13 @@ way a misconfigured deployment fails at startup instead of misbehaving later. Me
 | `FlowOrchestratorEngine requires an IFlowRunControlStore registration, …` | Same, for the run-control store (cancel, timeout, idempotency) | Register it as `IFlowRunControlStore` |
 | `Step key '…' contains '.', which is reserved as the runtime scope separator.` | A top-level step key contains `.`; runtime keys are `.`-joined scope paths (`loop.3.child`), so such a key was ambiguous | Rename the step (e.g. `send.email` → `send_email`), and update every `runAfter` / `@steps('…')` that references it. **Run history keeps the old key**: runs started before the rename show it under the old name |
 | `Flow has a step with an empty key.` | A step registered under `""` | Give it a key |
+| `Flow has no entry step (step with empty runAfter).` | No step outside the loops can start the run. A step without `RunAfter` *inside* a `ForEach` does not count: each trigger of such a flow failed in 1.x | Give the loop, or a step before it, no `RunAfter` |
 | `Step keys '…' and '…' differ only by case; step keys must be unique ignoring case within a scope, because SQL Server compares them case-insensitively.` | Two steps in the same scope (top level, or the children of one `ForEach`) whose keys differ only by case. On SQL Server they shared one claim / dispatch / status row and the run never finished; the check applies to every provider so a flow behaves the same everywhere | Rename one of them, and update every `runAfter` / `@steps('…')` that references it. Run history keeps the old key |
 | `Step key '…' contains ':', which is reserved as the outputs-key separator ("{stepKey}:input").` | A step key (at any level) contains `:`. Resolved inputs are stored under `"{stepKey}:input"` and trigger data under `"__trigger:data"`, so such a key could overwrite another step's inputs | Rename the step (e.g. `crm:sync` → `crm_sync`) and its references |
 | `Step key '…' is N characters long; the maximum is 250 (the stores persist "{stepKey}:input" in a 256-character key column).` | A step key's flattened path (`loop.child`) exceeds `FlowGraphPlanner.MaxStepKeyLength`. SQL Server / PostgreSQL failed the first write of such a step with a truncation error | Shorten the key. Keys inside a `ForEach` also carry the iteration index at runtime (`loop.12.child`), so keep them well below the limit |
 | `Flows '…' and '…' are both registered with id '…'. Flow ids must be unique: …` | Two **different** flow types share an `Id` (usually a copy-pasted `Guid`). In 1.x one silently shadowed the other | Give each flow its own stable `Id`. Registering the *same* type twice stays harmless |
+| `Flow '…' (…), webhook trigger '…', sets webhookSignatureScheme to '…', which is neither a built-in scheme, …` | The name of the scheme is misspelled, or the scheme is not registered. Not checked with `EnforcementMode = Off` | Use a name from [Webhook hardening](webhook-hardening.md#per-publisher-cookbook), or register the scheme |
+| `Flow '…' webhook trigger '…' sets webhookReplayToleranceSeconds = …, outside 0 … 2147483647. …` | The value is negative or too large | A number of seconds, or `0` for no replay protection |
 
 > Changing a flow's `Id` makes it a new flow to the store: its run history, schedule overrides and
 > enabled flag stay with the old id. Change the id of the flow that was being shadowed, not the one
@@ -440,7 +445,7 @@ Skip this step if the [Step 0 inventory](#step-0--before-you-start) found nothin
 
 ### Custom storage backend
 
-A complete 2.0 backend registers, for the same store instance:
+A 2.0 backend has to register these. The three run stores are the same instance:
 
 ```csharp
 services.AddSingleton<MyRunStore>();
@@ -452,6 +457,9 @@ services.AddSingleton<IOutputsRepository, MyOutputsRepository>();
 // no IFlowRepository any more — FlowRegistry is built from AddFlow<T>() by Core
 // no IFlowEventReader / RecordEventAsync any more — the run timeline is derived from step attempts
 ```
+
+The other stores are optional, and each belongs to a feature that is missing without it. Without an `IFlowSignalStore` the host runs,
+but every `WaitForSignal` step fails and no signal can be delivered. See [Custom Backend](storage.md#custom-backend) for the list.
 
 If your backend stored run events, delete `RecordEventAsync`, the `IFlowEventReader` implementation and
 registration, and the event-row delete in `CleanupAsync`. The dashboard's Events drawer now reads
@@ -633,11 +641,14 @@ expressions — the vulnerability fixed by GHSA-8248-pg9c-cp7c.
 pipeline accepted every request before any gate ran, so the gates a trigger declared — signature scheme
 and HMAC key, IP allow / deny, rate limit, replay tolerance — were not applied. After upgrading they are.
 
-- A trigger with no gate inputs behaves exactly as before.
+- A trigger with no gate inputs behaves exactly as before, unless the host sets a default for all webhooks. `UseReplayProtection(...)` and
+  `UseRateLimit(...)` apply to every trigger now. With replay protection, a request without a signature needs a timestamp header
+  (`X-Webhook-Timestamp`, Unix seconds) and is answered `409` without it. Set `webhookReplayToleranceSeconds = 0` on a trigger whose
+  senders cannot send one.
 - A trigger with gate inputs whose senders do not satisfy them now gets `401` (signature), `403` (IP),
   `429` (rate limit) or `409` (replay) instead of `200`.
 
-Before upgrading, check `/flows/api/webhooks/stats` or the DLQ under `Audit` for a release cycle, or set
+Before upgrading, check `/flows/api/webhooks/stats` or the delivery log under `Audit` for a release cycle, or set
 the mode explicitly to keep the old behaviour while you fix senders:
 
 ```csharp
@@ -671,10 +682,8 @@ retry call, poll `GET {base}/api/runs/{runId}` instead.
   dispatched when that predecessor completes, no longer earlier by some unrelated step's completion while
   the predecessor was still `Running` or `Pending`; and a continuation that died between a step's completion
   write and its dispatches (a crash, or a dispatcher call that failed after the completion was recorded) is
-  repaired by the completion gate once the run has nothing else open, or by startup recovery — no longer by
-  whichever step happens to complete next. Inside a `ForEach` with `ConcurrencyLimit > 1` that means the
-  loop waits for recovery, as a sequential loop always did. The periodic stalled-run sweep that closes
-  this gap is RFC 2.0 §5.2.
+  finished when the runtime delivers the step's message again (2.0.3), or by startup recovery — no longer by
+  whichever step happens to complete next.
 - A step whose start cannot be recorded (the run-control read or the start write throws) is no longer run
   anyway: the engine releases its claim and rethrows, so the runtime retries the job. Startup recovery and
   the timeout sweep release a claim left without a step row by a crashed worker once it is older than
@@ -709,8 +718,8 @@ retry call, poll `GET {base}/api/runs/{runId}` instead.
   `SignalDeliveryStatus` needs the new `Expired` case.
 - An idempotency key longer than 256 characters is accepted on SQL Server / PostgreSQL (it returned `500`)
   and stored as a `sha256:` digest; shorter keys are stored exactly as before.
-- **In-flight runs and manifest changes.** A run is not pinned to the manifest it started under: every
-  decision uses the manifest of the worker taking it, on every runtime — so a step added to a deployed flow
+- **In-flight runs and manifest changes.** A run is not pinned to the manifest it started under, unless you ask for
+  it with [`UseManifestPinning()`](manifest-pinning.md) (2.2): every decision uses the manifest of the worker taking it, on every runtime — so a step added to a deployed flow
   runs in in-flight runs whose prerequisites it finds satisfied, including a new entry step. What changed in
   2.0 is the rolling-deploy window: a replica that has not restarted yet and is handed a step of the new
   version no longer records it `Skipped` (which cascade-skipped its dependents and could end the run
@@ -728,37 +737,78 @@ retry call, poll `GET {base}/api/runs/{runId}` instead.
   logs register / remove as EventIds 3100 / 3101. Update alert rules that matched old
   messages.
 
+### Changes after 2.0.0
+
+What a host that comes from 1.34 can notice, with the version that brought it. The
+[release notes](https://github.com/hoangsnowy/FlowOrchestrator/blob/main/CHANGELOG.md) have the rest.
+
+- **An unavailable database is answered with `503` and `Retry-After`** by the dashboard API and the webhook endpoint (2.0.1). It
+  was a `500`.
+- **A trigger whose run cannot be recorded fails** (2.3), and no step has run by then. 1.34 logged the failure, ran the steps, and
+  answered with the id of a run that did not exist. The caller has to send the request again. A repeated request with the same
+  idempotency key is only answered as a duplicate once the first one has started its run.
+- **A host does not start with a webhook whose key nothing checks** (2.3.2): `webhookHmacKey` without `webhookSignatureScheme`, a key without a value, or an IP list or limit that cannot be read. The message names the flow, the
+  trigger and what to change. With `EnforcementMode = Off`, only a `webhookSecret` without a value stops it. Some requests that got through before are refused; see the release notes. 1.34.10 has the same checks for `Enforce` and
+  `Audit`, but not for limits. With `Off`, its default, it starts, and refuses each delivery to a webhook whose `webhookSecret` has no value with `401`.
+- **`MapFlowDashboard()` needs `AddFlowDashboard(...)`** (2.3.2). The call was optional in 1.34. A host without it does not start, and the message says so.
+- **Viewers of the dashboard see less** (2.3.2 and 1.34.10): the type of an exception without its message, a mask for what looks like a secret in the evaluation of a `When` clause and in JSON inside a string, and no search in
+  payloads.
+- **A step whose type has no handler fails** (2.4). It was recorded `Skipped`, and the steps that need it were skipped too. Each host names the
+  step types without a handler when it starts (Warning, EventId 5036). Register the handler and retry the step.
+- **A `ForEach` over something that is no list fails** (2.4), for example an object, a number, or an expression with a typing error.
+  It succeeded without an iteration. A missing value or an empty text is still a loop without iterations. A request header is read
+  as a list: a JSON array, or values with commas between them.
+- **A step with a `RunAfter` without statuses waits until its predecessor has ended** (2.4). When a host started in between, the step
+  could run, or be skipped, while the predecessor was still at work.
+- **The Service Bus runtime runs 32 steps of a flow at once on each host** (2.4), not 8. Set
+  `MaxConcurrentCallsPerSubscription = 8` to keep the old number. See
+  [Service Bus concurrency](production-checklist.md#service-bus-concurrency).
+- **The start and the end of each run are logged** (2.4) as Information, EventIds 1000 and 1001; the end of a failed or timed-out run
+  is a Warning.
+- **Each step that fails is logged as an Error** (2.4), EventId 2002, also when its handler returns `Failed` instead of throwing, and when a `WaitForSignal` step reaches its timeout. Before, only an exception was logged. Look at alerts that
+  count error-level events.
+
 ---
 
 ## Step 8 — Database
 
 The SQL Server and PostgreSQL migrators still run automatically at startup. On a 1.34.x database they
-only **add** objects — nothing is altered, rewritten or deleted, and no row changes. This is the complete
-list, from a schema diff of a 1.34.8 database before and after the first 2.0 start (the upgrade
-rehearsal checks it on every run):
+only **add** objects — nothing is rewritten or deleted, and no row changes. This is the complete list, with the
+version that brought each object. A 2.x version that is not named adds nothing:
 
-| Backend | Added on a 1.34.x database | Why |
-|---|---|---|
-| SQL Server / Azure SQL | columns `FlowRuns.IdText`, `FlowRuns.RunSearchText` (computed, not persisted); indexes `IX_FlowRuns_IdText`, `IX_FlowRuns_StartedAt_Search` | run search — [below](#run-search-columns-and-indexes-sql-server--azure-sql) |
-| | filtered index `IX_FlowStepDispatches_Unsent` on `FlowStepDispatches([DispatchedAt]) WHERE [DispatchJobId] IS NULL` | unsent-dispatch recovery ([Step 7](#smaller-changes)); holds only in-flight rows |
-| | filtered index `IX_FlowSteps_RunId_Open` on `FlowSteps([RunId]) INCLUDE ([StepKey]) WHERE [Status] IN (N'Running', N'Pending')` | the completion gate's open-row check ([Step 7](#smaller-changes)); holds only running and pending steps; built like the run-search indexes — online in the background, or offline at startup only up to 2 000 000 rows |
-| | nullable column `WebhookReplayNonces.RegistrationId` (`UNIQUEIDENTIFIER`) | lets a rejected delivery release only its own replay nonce; `NULL` on rows written by 1.x, which simply never match a release |
-| | table `FlowStepLeases` with filtered index `IX_FlowStepLeases_Live` | step execution leases ([Step 7](#smaller-changes)); a new table, so `FlowStepClaims` is not altered |
-| PostgreSQL | index `ix_flow_runs_run_search_trgm` (built `CONCURRENTLY` in the background) | run search — [below](#run-search-index-postgresql) |
-| | partial index `ix_flow_step_dispatches_unsent` on `flow_step_dispatches(dispatched_at) WHERE dispatch_job_id IS NULL` | unsent-dispatch recovery |
-| | partial index `ix_flow_steps_run_id_open` on `flow_steps(run_id) INCLUDE (step_key) WHERE status IN ('Running', 'Pending')` (built `CONCURRENTLY` in the background) | the completion gate's open-row check |
-| | nullable column `webhook_replay_nonces.registration_id` (`uuid`) | as for SQL Server |
-| | table `flow_step_leases` with partial index `ix_flow_step_leases_live` | as for SQL Server |
+| Backend | Since | Added on a 1.34.x database | Why |
+|---|---|---|---|
+| SQL Server / Azure SQL | 2.0 | columns `FlowRuns.IdText`, `FlowRuns.RunSearchText` (computed, not persisted); indexes `IX_FlowRuns_IdText`, `IX_FlowRuns_StartedAt_Search` | run search — [below](#run-search-columns-and-indexes-sql-server--azure-sql) |
+| | 2.0 | filtered index `IX_FlowStepDispatches_Unsent` on `FlowStepDispatches([DispatchedAt]) WHERE [DispatchJobId] IS NULL` | unsent-dispatch recovery ([Step 7](#smaller-changes)); holds only in-flight rows |
+| | 2.0 | filtered index `IX_FlowSteps_RunId_Open` on `FlowSteps([RunId]) INCLUDE ([StepKey]) WHERE [Status] IN (N'Running', N'Pending')` | the completion gate's open-row check ([Step 7](#smaller-changes)); holds only running and pending steps; built like the run-search indexes — online in the background, or offline at startup only up to 2 000 000 rows |
+| | 2.0 | nullable column `WebhookReplayNonces.RegistrationId` (`UNIQUEIDENTIFIER`) | lets a rejected delivery release only its own replay nonce; `NULL` on rows written by 1.x, which simply never match a release |
+| | 2.0 | table `FlowStepLeases` with filtered index `IX_FlowStepLeases_Live` | step execution leases ([Step 7](#smaller-changes)); a new table, so `FlowStepClaims` is not altered |
+| | 2.0 | table `FlowServers`; nullable column `FlowStepAttempts.ServerId` (`NVARCHAR(128)`) | the [Servers page](dashboard.md#servers): one row per host, and which host ran an attempt |
+| | 2.0.1 | table `FlowLoopProgress` | how far each `ForEach` has got, so that long loops stay fast |
+| | 2.2 | tables `FlowManifestVersions` and `FlowStepParks` (with index `IX_FlowStepParks_NextAttemptAt`); nullable columns `FlowRuns.ManifestHash`, `FlowRuns.FlowVersion`, `FlowServers.HonoursPins` | [pinned runs](manifest-pinning.md); added also when you pin nothing |
+| | 2.2 | nullable column `FlowStepDispatches.DispatchToken` (`UNIQUEIDENTIFIER`) | a late answer about one dispatch of a step does not change the next one |
+| PostgreSQL | 2.0 | index `ix_flow_runs_run_search_trgm` (built `CONCURRENTLY` in the background) | run search — [below](#run-search-index-postgresql) |
+| | 2.0 | partial index `ix_flow_step_dispatches_unsent` on `flow_step_dispatches(dispatched_at) WHERE dispatch_job_id IS NULL` | unsent-dispatch recovery |
+| | 2.0 | partial index `ix_flow_steps_run_id_open` on `flow_steps(run_id) INCLUDE (step_key) WHERE status IN ('Running', 'Pending')` (built `CONCURRENTLY` in the background) | the completion gate's open-row check |
+| | 2.0 | nullable column `webhook_replay_nonces.registration_id` (`uuid`) | as for SQL Server |
+| | 2.0 | table `flow_step_leases` with partial index `ix_flow_step_leases_live` | as for SQL Server |
+| | 2.0 | table `flow_servers`; nullable column `flow_step_attempts.server_id` (`varchar(128)`) | as for SQL Server |
+| | 2.0.1 | table `flow_loop_progress` | as for SQL Server |
+| | 2.2 | tables `flow_manifest_versions` and `flow_step_parks` (with index `ix_flow_step_parks_next_attempt_at`); nullable columns `flow_runs.manifest_hash`, `flow_runs.flow_version`, `flow_servers.honours_pins` | as for SQL Server |
+| | 2.2 | nullable column `flow_step_dispatches.dispatch_token` (`uuid`) | as for SQL Server |
 
 1.34.x keeps working against the upgraded database (it ignores every object above), which is what makes
 the [rollback](#rollback) below possible. The run events table is left in place — see
 [below](#the-run-events-table-is-no-longer-used).
 
 To run all of it ahead of the deployment instead of at the first start, apply the statements in this
-section with `sqlcmd -I` (SQL Server) or `psql` (PostgreSQL); the migrators skip whatever exists:
+section, those for the search indexes further down included, with `sqlcmd -I` (SQL Server) or `psql`
+(PostgreSQL); the migrators skip whatever exists. Adding a column waits for the transactions that are open on
+the table, and holds up other work on it meanwhile, so choose a quiet moment:
 
 ```sql
 -- SQL Server / Azure SQL — the two indexes on FlowRuns are in the next section
+-- 2.0
 IF COL_LENGTH(N'FlowRuns', N'IdText') IS NULL
     ALTER TABLE [FlowRuns] ADD [IdText] AS CONVERT(CHAR(36), [Id]);
 IF COL_LENGTH(N'FlowRuns', N'RunSearchText') IS NULL
@@ -782,6 +832,70 @@ BEGIN
     );
     CREATE INDEX IX_FlowStepLeases_Live ON [FlowStepLeases]([ExpiresAt]) WHERE [ExpiresAt] IS NOT NULL;
 END
+IF NOT EXISTS (SELECT * FROM sys.tables WHERE name = 'FlowServers')
+    CREATE TABLE [FlowServers] (
+        [ServerId]        NVARCHAR(128)  NOT NULL,
+        [MachineName]     NVARCHAR(256)  NOT NULL,
+        [ProcessId]       INT            NOT NULL,
+        [Runtime]         NVARCHAR(64)   NOT NULL,
+        [Version]         NVARCHAR(128)  NULL,
+        [StartedAt]       DATETIMEOFFSET NOT NULL,
+        [LastHeartbeatAt] DATETIMEOFFSET NOT NULL,
+        [ActiveStepCount] INT            NOT NULL DEFAULT 0,
+        [FlowCount]       INT            NOT NULL DEFAULT 0,
+        CONSTRAINT PK_FlowServers PRIMARY KEY ([ServerId])
+    );
+IF COL_LENGTH(N'FlowStepAttempts', N'ServerId') IS NULL
+    ALTER TABLE [FlowStepAttempts] ADD [ServerId] NVARCHAR(128) NULL;
+-- 2.0.1
+IF NOT EXISTS (SELECT * FROM sys.tables WHERE name = 'FlowLoopProgress')
+    CREATE TABLE [FlowLoopProgress] (
+        [RunId]         UNIQUEIDENTIFIER NOT NULL,
+        [LoopStepKey]   NVARCHAR(256)    NOT NULL,
+        [SettledPrefix] INT              NOT NULL DEFAULT 0,
+        [Epoch]         INT              NOT NULL DEFAULT 0,
+        [BodySignature] INT              NOT NULL DEFAULT 0,
+        CONSTRAINT PK_FlowLoopProgress PRIMARY KEY ([RunId], [LoopStepKey])
+    );
+-- 2.2
+IF NOT EXISTS (SELECT * FROM sys.tables WHERE name = 'FlowManifestVersions')
+    CREATE TABLE [FlowManifestVersions] (
+        [FlowId]        UNIQUEIDENTIFIER NOT NULL,
+        [ManifestHash]  CHAR(64) COLLATE Latin1_General_BIN2 NOT NULL,
+        [FlowVersion]   NVARCHAR(64)     NOT NULL,
+        [FormatVersion] TINYINT          NOT NULL,
+        [SnapshotJson]  NVARCHAR(MAX)    NOT NULL,
+        [CreatedAt]     DATETIMEOFFSET   NOT NULL DEFAULT SYSDATETIMEOFFSET(),
+        CONSTRAINT PK_FlowManifestVersions PRIMARY KEY ([FlowId], [ManifestHash])
+    );
+IF NOT EXISTS (SELECT * FROM sys.tables WHERE name = 'FlowStepParks')
+BEGIN
+    CREATE TABLE [FlowStepParks] (
+        [RunId]         UNIQUEIDENTIFIER NOT NULL,
+        [StepKey]       NVARCHAR(256)    NOT NULL,
+        [ParkId]        UNIQUEIDENTIFIER NOT NULL,
+        [FlowId]        UNIQUEIDENTIFIER NOT NULL,
+        [StepType]      NVARCHAR(256)    NOT NULL,
+        [InputsJson]    NVARCHAR(MAX)    NULL,
+        [PrincipalId]   NVARCHAR(MAX)    NULL,
+        [Reason]        TINYINT          NOT NULL,
+        [Detail]        NVARCHAR(512)    NULL,
+        [FirstParkedAt] DATETIMEOFFSET   NOT NULL,
+        [NextAttemptAt] DATETIMEOFFSET   NOT NULL,
+        [WokenAt]       DATETIMEOFFSET   NULL,
+        [ReportedAt]    DATETIMEOFFSET   NULL,
+        CONSTRAINT PK_FlowStepParks PRIMARY KEY ([RunId], [StepKey])
+    );
+    CREATE INDEX IX_FlowStepParks_NextAttemptAt ON [FlowStepParks]([NextAttemptAt]);
+END
+IF COL_LENGTH(N'FlowRuns', N'ManifestHash') IS NULL
+    ALTER TABLE [FlowRuns] ADD [ManifestHash] CHAR(64) COLLATE Latin1_General_BIN2 NULL;
+IF COL_LENGTH(N'FlowRuns', N'FlowVersion') IS NULL
+    ALTER TABLE [FlowRuns] ADD [FlowVersion] NVARCHAR(64) NULL;
+IF COL_LENGTH(N'FlowServers', N'HonoursPins') IS NULL
+    ALTER TABLE [FlowServers] ADD [HonoursPins] BIT NULL;
+IF COL_LENGTH(N'FlowStepDispatches', N'DispatchToken') IS NULL
+    ALTER TABLE [FlowStepDispatches] ADD [DispatchToken] UNIQUEIDENTIFIER NULL;
 -- Optional: the migrator builds this one itself without blocking (online in the background where the edition
 -- allows it; offline at startup only while FlowSteps has at most 2 000 000 rows; otherwise warning 7220).
 -- On a large table and an edition without online builds, run it here in a maintenance window. Add
@@ -792,16 +906,43 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_FlowSteps_RunId_Open' 
 
 ```sql
 -- PostgreSQL — the trigram index is in "Run-search index (PostgreSQL)" below
+-- 2.0
 CREATE INDEX IF NOT EXISTS ix_flow_step_dispatches_unsent ON flow_step_dispatches (dispatched_at) WHERE dispatch_job_id IS NULL;
 ALTER TABLE webhook_replay_nonces ADD COLUMN IF NOT EXISTS registration_id uuid NULL;
 CREATE TABLE IF NOT EXISTS flow_step_leases (
     run_id uuid NOT NULL, step_key varchar(256) NOT NULL, fence bigint NOT NULL, owner varchar(128) NOT NULL,
     expires_at timestamptz NULL, redelivered_at timestamptz NULL, PRIMARY KEY (run_id, step_key));
 CREATE INDEX IF NOT EXISTS ix_flow_step_leases_live ON flow_step_leases (expires_at) WHERE expires_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS flow_servers (
+    server_id varchar(128) NOT NULL PRIMARY KEY, machine_name varchar(256) NOT NULL, process_id int NOT NULL,
+    runtime varchar(64) NOT NULL, version varchar(128) NULL, started_at timestamptz NOT NULL,
+    last_heartbeat_at timestamptz NOT NULL, active_step_count int NOT NULL DEFAULT 0, flow_count int NOT NULL DEFAULT 0);
+ALTER TABLE flow_step_attempts ADD COLUMN IF NOT EXISTS server_id varchar(128) NULL;
+-- 2.0.1
+CREATE TABLE IF NOT EXISTS flow_loop_progress (
+    run_id uuid NOT NULL, loop_step_key varchar(256) NOT NULL, settled_prefix int NOT NULL DEFAULT 0,
+    epoch int NOT NULL DEFAULT 0, body_signature int NOT NULL DEFAULT 0, PRIMARY KEY (run_id, loop_step_key));
+-- 2.2
+CREATE TABLE IF NOT EXISTS flow_manifest_versions (
+    flow_id uuid NOT NULL, manifest_hash varchar(64) NOT NULL, flow_version varchar(64) NOT NULL,
+    format_version smallint NOT NULL, snapshot_json text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (flow_id, manifest_hash));
+CREATE TABLE IF NOT EXISTS flow_step_parks (
+    run_id uuid NOT NULL, step_key varchar(256) NOT NULL, park_id uuid NOT NULL, flow_id uuid NOT NULL,
+    step_type varchar(256) NOT NULL, inputs_json text NULL, principal_id text NULL, reason smallint NOT NULL,
+    detail varchar(512) NULL, first_parked_at timestamptz NOT NULL, next_attempt_at timestamptz NOT NULL,
+    woken_at timestamptz NULL, reported_at timestamptz NULL, PRIMARY KEY (run_id, step_key));
+CREATE INDEX IF NOT EXISTS ix_flow_step_parks_next_attempt_at ON flow_step_parks (next_attempt_at);
+ALTER TABLE flow_runs ADD COLUMN IF NOT EXISTS manifest_hash varchar(64) NULL, ADD COLUMN IF NOT EXISTS flow_version varchar(64) NULL;
+ALTER TABLE flow_servers ADD COLUMN IF NOT EXISTS honours_pins boolean NULL;
+ALTER TABLE flow_step_dispatches ADD COLUMN IF NOT EXISTS dispatch_token uuid NULL;
 -- Optional: the migrator builds this one CONCURRENTLY in the background after startup. To have it in place
 -- before the deployment, run it here — outside a transaction, as CONCURRENTLY requires.
 CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_flow_steps_run_id_open ON flow_steps (run_id) INCLUDE (step_key) WHERE status IN ('Running', 'Pending');
 ```
+
+On a complete schema, a host also starts with an account that may only read and write its tables. If something is missing,
+the log of the start says what. A missing table or column stops the host.
 
 ### Run-search columns and indexes (SQL Server / Azure SQL)
 
@@ -945,10 +1086,6 @@ DROP TABLE IF EXISTS flow_events;
 The table can be large (around 5.6 KB per run on SQL Server); on a busy database run the drop in a
 maintenance window. Dropping it is safe while 2.0 is running.
 
-More schema changes land before GA; see [Still landing before 2.0 GA](#still-landing-before-20-ga). From
-that point this section will also list the migration the 2.0 migrator applies, how long it takes on
-large tables, and how to run it ahead of the deployment.
-
 ---
 
 ## Step 9 — Verify after the upgrade
@@ -979,7 +1116,7 @@ large tables, and how to run it ahead of the deployment.
       (PostgreSQL: the same over `hangfire.state` / `hangfire.job`, `s.data::text`, `now() - interval '1 hour'`.)
       Also check that no 1.x instance is still consuming the queue.
 - [ ] Non-Hangfire hosts: `dotnet list package --include-transitive` shows no Hangfire.
-- [ ] Logs: no new error-level events (in particular 4103 / 4104 if you rely on the dashboard), and no
+- [ ] Logs: no new error-level events (in particular 4103 / 4104 if you rely on the dashboard) except EventId 2002 for steps that are meant to fail, such as an approval that nobody gives in time, and no
       EventId **2006** ("Failed to track step start") warnings. Warning 4100 (Basic Auth in a non-Development
       environment) is logged by 1.34 as well and is not new.
 
@@ -988,11 +1125,10 @@ large tables, and how to run it ahead of the deployment.
 ## Rollback
 
 Because 2.0 only adds to an existing database ([Step 8](#step-8--database); 1.34.x ignores every added
-object), rolling back to the **1.34.x** you ran before (1.34.8 in the rehearsal) is a redeploy. The
+object), rolling back to the **1.34.x** you ran before is a redeploy. The
 retarget and package changes are reverted with your code; keep the database as it is.
 
-1. Hold webhook traffic. You do not need to pause cron schedules (and pausing pins their cron as an
-   override — see the note in [4.2](#42-cut-over-pick-one)): a stopped deployment fires nothing.
+1. Hold webhook traffic. You do not need to pause cron schedules: a stopped deployment fires nothing.
 2. **Hangfire hosts:** a 1.x worker cannot run a 2.0 step job — Hangfire fails it with
    `TypeLoadException: Could not load type 'FlowOrchestrator.Hangfire.HangfireStepEnvelope'`, keeps
    retrying it, and the run stays `Running`. So before you stop 2.0, let **Enqueued** step jobs drain
@@ -1000,11 +1136,12 @@ retarget and package changes are reverted with your code; keep the database as i
    jobs — poll re-checks and `WaitForSignal` deadline checks of runs that are still in progress — cannot
    drain quickly; after the rollback those runs stop polling and their `WaitForSignal` timeout does not
    fire. Re-run them from the dashboard after the rollback, or cancel them.
-   **Service Bus hosts:** nothing to drain. The step message did not change between 1.34 and 2.0, so a
-   1.34 worker runs step messages 2.0 sent (rehearsed).
+   **Service Bus hosts:** nothing to drain. A 1.34 worker runs step messages 2.0 sent (rehearsed).
+   **Pinned runs** ([2.2](manifest-pinning.md)): let them finish first, or unpin them. 1.34 does not know pins, and runs
+   their steps from its own manifest.
 3. Stop the 2.0 instances, deploy 1.34.x, start, release traffic.
 
-What carries over (all rehearsed on 1.34.8, on Hangfire + SQL Server, Hangfire + PostgreSQL and Service Bus + SQL Server):
+What carries over (all rehearsed, on Hangfire + SQL Server, Hangfire + PostgreSQL and Service Bus + SQL Server):
 
 - Runs started on 2.0 and still in progress continue on 1.34.x (same tables): a run parked in
   `WaitForSignal` on 2.0 resumes when signalled, except for the Hangfire jobs covered in step 2.
@@ -1013,25 +1150,6 @@ What carries over (all rehearsed on 1.34.8, on Hangfire + SQL Server, Hangfire +
 - 1.34.x reads run events from `FlowEvents` again, which 2.0 did not write: runs executed under 2.0 show an
   **empty Events drawer** on 1.34.x (their steps, attempts and outputs are all there). If you already
   dropped the table, the 1.34.x migrator recreates it empty at startup.
-
----
-
-## Still landing before 2.0 GA
-
-These are part of 2.0 but **not in the current alphas**. Plan for them now; this guide gains a step for
-each when it lands:
-
-- **Step data stored once.** Step outputs, step inputs and trigger data are no longer duplicated into
-  `FlowOutputs`. This is a schema change with an automatic migration (and a backfill for runs that are
-  in progress during the upgrade).
-- **Store contract redesign.** `IFlowRunStore` / `IFlowRunRuntimeStore` / `IFlowRunControlStore` are
-  consolidated into an engine store and a dashboard query store, without default interface methods, and
-  with per-loop counters maintained in the completion transaction, which make the `ForEach` barrier O(1).
-  (The per-step full-status fetch is already gone: the continuation reads its frontier by key — see the
-  [custom storage checklist](#custom-storage-backend).) Custom storage backends will need changes; the
-  built-in ones carry them.
-- **One input shape for untyped handlers.** Hangfire, InMemory and Service Bus will hand untyped
-  handlers the same JSON-shaped values; typed handlers are unaffected.
 
 ---
 
@@ -1044,14 +1162,14 @@ No. Hangfire is a permanent, first-class runtime. 2.0 only stops forcing it on h
 Against the same FlowOrchestrator database, yes, as long as they do not share a **Hangfire storage**
 and only one side fires cron schedules
 ([Step 4](#step-4--move-the-hangfire-queue-across-hangfire-hosts-only)). With InMemory there is nothing
-to share. With Service Bus the step message format is the same in 1.34 and 2.0, and the rehearsal runs
+to share. With Service Bus each version runs the step messages of the other, and the rehearsal runs
 messages queued by 1.34 on 2.0 and messages sent by 2.0 on 1.34; still, let only one version consume a
 subscription at a time, because a 1.x consumer does not know the 2.0 rolling-deploy hand-back
 (a step of a manifest it does not know is recorded `Skipped`).
 
 **We are on .NET 8 and cannot move yet.**
-Stay on 1.34.x. The proposed support policy (roadmap #262, to be confirmed with 2.0 GA) is security and
-critical fixes on 1.34.x for 6 months after 2.0 GA.
+Stay on the latest 1.34.x. It gets security and critical fixes until six months after the release of 2.0.0, which was on
+28 November 2026. See [Support and Release Policy](support-policy.md).
 
 **Does 2.0 support multiple replicas?**
 Yes, as 1.x did, with Hangfire or Service Bus on SQL Server / Azure SQL / PostgreSQL storage. InMemory

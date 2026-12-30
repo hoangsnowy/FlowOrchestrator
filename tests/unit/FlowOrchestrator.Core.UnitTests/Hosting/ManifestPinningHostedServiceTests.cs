@@ -31,7 +31,7 @@ public sealed class ManifestPinningHostedServiceTests
     }
 
     [Fact]
-    public async Task HostWithoutPinning_ChecksNothing_AndStoresNothing()
+    public async Task HostWithoutPinning_StoresNothing_AndOnlyNamesTheMissingHandlers()
     {
         // Arrange
         using var provider = Build(null, withHandler: false, withPinStore: false);
@@ -39,8 +39,8 @@ public sealed class ManifestPinningHostedServiceTests
         // Act
         await StartAsync(provider);
 
-        // Assert
-        Assert.Empty(_logger.Lines);
+        // Assert - no error: a host that only shows the dashboard has no handlers.
+        Assert.Contains("No step handler is registered on this host", Assert.Single(_logger.Lines).ToString(), StringComparison.Ordinal);
     }
 
     [Fact]

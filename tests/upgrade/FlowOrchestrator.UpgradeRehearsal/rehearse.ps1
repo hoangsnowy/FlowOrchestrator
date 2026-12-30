@@ -134,8 +134,10 @@ function Publish-Packages {
     if ($SkipPack -and (Get-ChildItem $Feed -Filter "FlowOrchestrator.Core.$ToVersion.nupkg" -ErrorAction SilentlyContinue)) { return }
     Write-Phase "Packing this checkout as $ToVersion"
     Get-ChildItem $Feed -Filter '*.nupkg' | Remove-Item -Force
-    $suffix = $ToVersion.Substring($ToVersion.IndexOf('-') + 1)
-    Invoke-Native dotnet @('pack', (Join-Path $RepoRoot 'FlowOrchestrator.Libraries.slnx'), '-c', 'Release', '-o', $Feed, "-p:VersionSuffix=$suffix", '-v', 'q', '-nologo') | Out-Null
+    # Both parts: with the prefix of the checkout alone, the feed would not have $ToVersion, and NuGet would take 2.0.0 from nuget.org instead.
+    # Not validated: that compares with the last release, whose version is higher.
+    $prefix, $suffix = $ToVersion -split '-', 2
+    Invoke-Native dotnet @('pack', (Join-Path $RepoRoot 'FlowOrchestrator.Libraries.slnx'), '-c', 'Release', '-o', $Feed, "-p:VersionPrefix=$prefix", "-p:VersionSuffix=$suffix", '-p:EnablePackageValidation=false', '-v', 'q', '-nologo') | Out-Null
 }
 
 function Build-CustomerApp([string] $Version) {
@@ -686,7 +688,8 @@ function Invoke-UpgradeTo2 {
         $fj = Get-HangfireFailedJobs
         Check 'Step 9: no failed Hangfire jobs (JobLoadException / method not found)' ($fj.Count -eq 0) (Short ($fj -join ' / '))
     }
-    $errs = @(Get-LogErrors $s.Log | Where-Object { $_ -notmatch 'Card declined' })
+    # The two steps that fail on purpose: a declined card, and the approval with a timeout of 150 s that nobody gives.
+    $errs = @(Get-LogErrors $s.Log | Where-Object { $_ -notmatch "Card declined|Signal 'approval' not received within 150s" })
     Check 'Step 9: no error-level log events on 2.0' ($errs.Count -eq 0) (Short ($errs -join ' / '))
     $dashEvents = @(Select-String -Path $s.Log -Pattern '\[(4103|4104)\]' | ForEach-Object { $_.Line.Trim() })
     Check 'Step 9: no dashboard auth events 4103 / 4104' ($dashEvents.Count -eq 0) ($dashEvents -join ' / ')

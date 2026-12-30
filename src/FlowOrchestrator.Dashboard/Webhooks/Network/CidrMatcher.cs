@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Net.Sockets;
 
@@ -30,19 +31,46 @@ internal sealed class CidrMatcher
     /// <summary>Parses a sequence of CIDR / range / wildcard / single-IP strings; invalid entries are dropped.</summary>
     /// <param name="entries">Raw entry strings.</param>
     public CidrMatcher(IEnumerable<string> entries)
+        : this(entries, unreadable: null)
     {
-        _entries = (entries ?? Array.Empty<string>())
-            .Select(raw => TryParse(raw, out var entry) ? (Success: true, Entry: entry) : (Success: false, Entry: default))
-            .Where(parsed => parsed.Success)
-            .Select(parsed => parsed.Entry)
-            .ToArray();
+    }
+
+    /// <summary>Parses entries as the other constructor does, and says which of them were dropped.</summary>
+    /// <param name="entries">Raw entry strings.</param>
+    /// <param name="unreadable">Gets the entries that are none of the forms listed on this type.</param>
+    internal CidrMatcher(IEnumerable<string> entries, ICollection<string>? unreadable)
+    {
+        var parsed = new List<Entry>(entries is ICollection<string> { Count: var count } ? count : 0);
+        foreach (var raw in entries ?? Array.Empty<string>())
+        {
+            if (TryParse(raw, out var entry))
+            {
+                parsed.Add(entry);
+            }
+            else
+            {
+                unreadable?.Add(raw);
+            }
+        }
+
+        _entries = [.. parsed];
     }
 
     /// <summary>Returns <see langword="true"/> when <paramref name="address"/> falls inside any registered entry.</summary>
     /// <param name="address">Address to test; <see langword="null"/> always returns <see langword="false"/>.</param>
+    /// <remarks>
+    /// A listener on both address families (<c>http://*</c>, the default in containers) reports an IPv4 caller as
+    /// <c>::ffff:a.b.c.d</c>. Such an address is tested as both: IPv4 entries are meant for it, and IPv6 entries that contain
+    /// the mapped range, such as <c>::/0</c>, contain it as well.
+    /// </remarks>
     public bool Matches(IPAddress? address)
     {
         if (address is null || _entries.Length == 0) return false;
+        return MatchesAsGiven(address) || (address.IsIPv4MappedToIPv6 && MatchesAsGiven(address.MapToIPv4()));
+    }
+
+    private bool MatchesAsGiven(IPAddress address)
+    {
         var bytes = address.GetAddressBytes();
         return _entries
             .Where(entry => entry.Family == address.AddressFamily)
@@ -92,9 +120,14 @@ internal sealed class CidrMatcher
         {
             var leftRaw = raw[..dashIndex].Trim();
             var rightRaw = raw[(dashIndex + 1)..].Trim();
-            if (IPAddress.TryParse(leftRaw, out var leftIp) && IPAddress.TryParse(rightRaw, out var rightIp)
+            if (TryParseAddress(leftRaw, out var leftIp) && TryParseAddress(rightRaw, out var rightIp)
                 && leftIp.AddressFamily == rightIp.AddressFamily)
             {
+                if (leftIp.IsIPv4MappedToIPv6 && rightIp.IsIPv4MappedToIPv6)
+                {
+                    (leftIp, rightIp) = (leftIp.MapToIPv4(), rightIp.MapToIPv4());
+                }
+
                 var startBytes = leftIp.GetAddressBytes();
                 var endBytes = rightIp.GetAddressBytes();
                 if (CompareBytes(startBytes, endBytes) <= 0)
@@ -115,7 +148,7 @@ internal sealed class CidrMatcher
         // 3) CIDR or bare-IP form.
         var slash = raw.IndexOf('/');
         var addressPart = slash < 0 ? raw : raw[..slash];
-        if (!IPAddress.TryParse(addressPart, out var address)) return false;
+        if (!TryParseAddress(addressPart, out var address)) return false;
         var maxBits = address.AddressFamily == AddressFamily.InterNetworkV6 ? 128 : 32;
         var bits = maxBits;
         if (slash >= 0
@@ -123,8 +156,31 @@ internal sealed class CidrMatcher
         {
             return false;
         }
+        // "::ffff:203.0.113.7", as the log of a dual-stack host shows it, means the IPv4 address, however a caller arrives.
+        if (address.IsIPv4MappedToIPv6 && bits >= 96)
+        {
+            address = address.MapToIPv4();
+            bits -= 96;
+        }
         entry = new Entry(EntryKind.Cidr, address.GetAddressBytes(), bits, null, null, address.AddressFamily);
         return true;
+    }
+
+    /// <summary>
+    /// Reads an address that is written in full. .NET also takes shorthand for IPv4, and reads it as another address than one would
+    /// think: <c>203.0.113</c> is 203.0.0.113, and <c>010</c> is 8.
+    /// </summary>
+    private static bool TryParseAddress(string text, [NotNullWhen(true)] out IPAddress? address)
+    {
+        if (!IPAddress.TryParse(text, out address))
+        {
+            return false;
+        }
+
+        // Written back into a buffer: this runs for each entry of a list with each delivery.
+        Span<char> written = stackalloc char[15];
+        return address.AddressFamily != AddressFamily.InterNetwork
+            || (address.TryFormat(written, out var length) && text.AsSpan().SequenceEqual(written[..length]));
     }
 
     private static bool TryParseIPv4Wildcard(string raw, out Entry entry)

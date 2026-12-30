@@ -157,7 +157,7 @@ invocation, so invariants are checked against what actually executed.
   triggered: no step may fail because of it, and every trigger that got an answer has its run. Workers are expected to log Errors here. The other lanes' databases are not touched.
 
 Every multi-process scenario ends by stopping its replicas, and also fails when a worker logged an Error or did not
-shut down by itself. A replica that dies on shutdown can leave a storage lock behind that stalls the others for minutes
+shut down by itself. The one line that the engine logs for a step which the scenario makes fail does not count. A replica that dies on shutdown can leave a storage lock behind that stalls the others for minutes
 while every other number still looks right.
 
 **A new scenario or variant must fail on the code that has the bug it is meant to catch.** Run it on that commit first.

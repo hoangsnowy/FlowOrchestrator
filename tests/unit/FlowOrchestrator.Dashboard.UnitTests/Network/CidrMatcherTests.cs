@@ -203,4 +203,96 @@ public sealed class CidrMatcherTests
         Assert.True(matcher.Matches(IPAddress.Parse("172.20.0.1")));
         Assert.False(matcher.Matches(IPAddress.Parse("8.8.8.8")));
     }
+
+    [Theory]
+    [InlineData("203.0.113.0/24", "::ffff:203.0.113.7", true)]
+    [InlineData("203.0.113.1-203.0.113.9", "::ffff:203.0.113.7", true)]
+    [InlineData("203.0.113.*", "::ffff:203.0.113.7", true)]
+    [InlineData("203.0.113.0/24", "::ffff:198.51.100.7", false)]
+    [InlineData("::/0", "::ffff:203.0.113.7", true)]
+    [InlineData("::ffff:0:0/96", "::ffff:203.0.113.7", true)]
+    [InlineData("0.0.0.0/0", "2001:db8::1", false)]
+    public void Matches_an_ipv4_address_that_a_dual_stack_listener_reports_as_ipv6(string entry, string address, bool expected)
+    {
+        // Arrange
+        var matcher = new CidrMatcher([entry]);
+
+        // Act
+        var result = matcher.Matches(IPAddress.Parse(address));
+
+        // Assert
+        Assert.Equal(expected, result);
+    }
+
+    [Theory]
+    [InlineData("10.0.0.0/8", true)]
+    [InlineData("2001:db8::/32", true)]
+    [InlineData("10.0.0.1-10.0.0.9", true)]
+    [InlineData("10.0.*.*", true)]
+    [InlineData("10.0.0.9-10.0.0.1", false)]
+    [InlineData("10.*.0.1", false)]
+    [InlineData("10.0.0.0/33", false)]
+    [InlineData("github", false)]
+    [InlineData("", false)]
+    public void Entries_are_read_in_the_documented_forms_only(string entry, bool expected)
+    {
+        // Arrange
+
+        // Act
+        var result = !new CidrMatcher([entry]).IsEmpty;
+
+        // Assert
+        Assert.Equal(expected, result);
+    }
+
+    [Theory]
+    [InlineData("::ffff:203.0.113.7", "203.0.113.7", true)]
+    [InlineData("::ffff:203.0.113.0/120", "203.0.113.7", true)]
+    [InlineData("::ffff:203.0.113.0/120", "::ffff:203.0.113.7", true)]
+    [InlineData("::ffff:203.0.113.1-::ffff:203.0.113.9", "203.0.113.7", true)]
+    [InlineData("::ffff:203.0.113.0/120", "203.0.114.7", false)]
+    [InlineData("::ffff:0:0/96", "203.0.113.7", true)]
+    public void Entry_copied_from_the_log_of_a_dual_stack_host_matches_ipv4_callers(string entry, string address, bool expected)
+    {
+        // Arrange
+        var matcher = new CidrMatcher([entry]);
+
+        // Act
+        var result = matcher.Matches(IPAddress.Parse(address));
+
+        // Assert
+        Assert.Equal(expected, result);
+    }
+
+    [Theory]
+    [InlineData("203.0.113")]
+    [InlineData("203.0.113/24")]
+    [InlineData("10")]
+    [InlineData("192.168.010.1")]
+    [InlineData("0x0a.0.0.1")]
+    [InlineData("203.0.113-203.0.114")]
+    public void Shorthand_ipv4_is_refused_because_it_means_another_address(string entry)
+    {
+        // Arrange - .NET reads 203.0.113 as 203.0.0.113, and 010 as 8.
+
+        // Act
+        var result = !new CidrMatcher([entry]).IsEmpty;
+
+        // Assert
+        Assert.False(result);
+    }
+
+    [Fact]
+    public void Every_entry_of_every_preset_can_be_read()
+    {
+        // Arrange
+        var entries = KnownPublisherCidrs.All.Concat(["private", "localhost"]).SelectMany(name => KnownPublisherCidrs.TryGet(name)!).ToList();
+
+        // Act
+        var unreadable = entries.Where(entry => new CidrMatcher([entry]).IsEmpty).ToList();
+
+        // Assert
+        Assert.NotEmpty(entries);
+        Assert.Empty(unreadable);
+    }
 }

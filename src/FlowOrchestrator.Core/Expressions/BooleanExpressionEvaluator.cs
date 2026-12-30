@@ -50,6 +50,42 @@ internal sealed class BooleanExpressionEvaluator
     /// </returns>
     public delegate ValueTask<object?> LhsResolverAsync(string lhsExpression);
 
+    /// <summary>Finds a mistake in an expression that can be seen without the values: it does not follow the grammar, or it reads something that does not exist.</summary>
+    /// <param name="expression">The expression text from the manifest.</param>
+    /// <param name="isStep">Whether the flow has a step with a key.</param>
+    /// <returns>The mistake; <see langword="null"/> when none is seen. Whether the types fit is only known with the values.</returns>
+    public static string? FindError(string expression, Func<string, bool> isStep)
+    {
+        try
+        {
+            var tokens = BooleanExpressionLexer.Tokenize(expression);
+            var parser = new BooleanExpressionParser(tokens, expression);
+            parser.ParseExpression();
+            parser.ExpectEnd();
+            foreach (var text in tokens.Where(token => token.Kind == TokenKind.Lhs).Select(token => token.Text))
+            {
+                if (StepOutputResolver.TryGetStepKey(text, out var step))
+                {
+                    if (!isStep(step))
+                    {
+                        return $"'{text}' reads the step '{step}', which the flow does not have.";
+                    }
+                }
+                else if (StepOutputResolver.IsStepExpression(text)
+                    || (!TriggerExpressionResolver.TryResolveTriggerBodyExpression(text, null, out _) && !TriggerExpressionResolver.TryResolveTriggerHeadersExpression(text, null, out _)))
+                {
+                    return $"'{text}' is no known expression. Expected @steps('key').output, .status or .error, @triggerBody()?.field, or @triggerHeaders()['Name'].";
+                }
+            }
+
+            return null;
+        }
+        catch (FlowExpressionException ex)
+        {
+            return ex.Message;
+        }
+    }
+
     /// <summary>
     /// Parses and evaluates <paramref name="expression"/>, returning a trace that captures
     /// both the boolean result and a human-readable rewrite with each LHS replaced by its

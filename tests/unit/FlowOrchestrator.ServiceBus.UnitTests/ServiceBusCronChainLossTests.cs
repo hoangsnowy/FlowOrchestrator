@@ -170,14 +170,15 @@ public sealed class ServiceBusCronChainLossTests
     public async Task CronEditCouldNotBeSent_SavingItAgainSchedulesIt()
     {
         // Arrange - a running schedule; the send of the new chain's first tick fails.
-        var replica = await StartReplicaAsync();
+        var state = new InMemoryFlowScheduleStateStore();
+        var replica = await StartReplicaAsync(state: state);
         await RunUntilAsync(At(12, 16, 30), replica);
         _queue.OnSend = _ => throw new ServiceBusException("throttled", ServiceBusFailureReason.ServiceBusy);
-        replica.Hub.RegisterOrUpdate(JobId, _flowId, "tick", EveryTwoMinutes);
+        await PutCronAsync(replica, state, EveryTwoMinutes);
         _queue.OnSend = null;
 
         // Act
-        replica.Hub.RegisterOrUpdate(JobId, _flowId, "tick", EveryTwoMinutes);
+        await PutCronAsync(replica, state, EveryTwoMinutes);
         await RunUntilAsync(At(12, 20, 30), replica);
 
         // Assert
@@ -366,6 +367,7 @@ public sealed class ServiceBusCronChainLossTests
         var flows = new FlowRegistry(knowsFlow ? [new CronFlow(_flowId)] : []);
         var flowStore = Substitute.For<IFlowStore>();
         flowStore.GetByIdAsync(_flowId).Returns(new FlowDefinitionRecord { Id = _flowId, IsEnabled = true });
+        flowStore.GetAllAsync().Returns([new FlowDefinitionRecord { Id = _flowId, IsEnabled = true }]);
         state ??= new InMemoryFlowScheduleStateStore();
         var options = new FlowSchedulerOptions { PersistOverrides = persistOverrides };
         var services = new ServiceCollection()
@@ -388,11 +390,11 @@ public sealed class ServiceBusCronChainLossTests
             _clock));
     }
 
-    /// <summary>The dashboard's cron edit: register on the replica that got the request, then persist the override.</summary>
+    /// <summary>The dashboard's cron edit: persist the override, then register on the replica that got the request.</summary>
     private async Task PutCronAsync(Replica replica, IFlowScheduleStateStore state, string cron)
     {
-        replica.Hub.RegisterOrUpdate(JobId, _flowId, "tick", cron);
         await state.SaveAsync(new FlowScheduleState { JobId = JobId, FlowId = _flowId, TriggerKey = "tick", CronOverride = cron });
+        replica.Hub.RegisterOrUpdate(JobId, _flowId, "tick", cron);
     }
 
     /// <summary>Delivers the next tick due by <paramref name="until"/> to <paramref name="replica"/>, 200 ms late.</summary>

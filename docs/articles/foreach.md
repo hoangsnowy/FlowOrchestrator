@@ -39,22 +39,35 @@ Use `LoopStepMetadata` instead of `StepMetadata` to declare a loop:
 
 ## Collection Sources
 
-`ForEach` accepts either a static array or an expression:
+`ForEach` accepts either a static array or list, or an expression on the trigger:
 
 ```csharp
 // Static array
 ForEach = new[] { "ORD-001", "ORD-002", "ORD-003" }
+```
 
+```csharp
 // Expression resolved from trigger payload at execution time
 ForEach = "@triggerBody()?.orderIds"
 ```
 
-`@triggerHeaders()` and `@triggerHeaders()['X-Batch-Ids']` are also accepted as sources.
+```csharp
+// One header of the request: a JSON array (["A1","A2"]), or values with commas between them (A1, A2)
+ForEach = "@triggerHeaders()['X-Batch-Ids']"
+```
 
-> [!WARNING]
-> `@steps('key').output…` is **not** supported as a `ForEach` source — only trigger-body and trigger-header expressions are resolved. A step-output source is passed through as a literal string and the loop completes with zero iterations.
+| The source is | The loop |
+|---|---|
+| A list with items | Runs the body once per item |
+| `null`, a missing field or header, a blank text, or an empty list | `Succeeded` with zero iterations. Downstream steps (those declaring `RunAfter = new RunAfterCollection { ["process_orders"] = [StepStatus.Succeeded] }`) still run |
+| Anything else: one object, a number, a text | `Failed`, with the reason `The ForEach source … is …, not a list.` No iteration runs |
 
-When the expression resolves to `null` or an empty array, the loop completes as `Succeeded` with zero iterations. Downstream steps (those declaring `RunAfter = new RunAfterCollection { ["process_orders"] = [StepStatus.Succeeded] }`) still run.
+Three cases that also fail, because the source is a text:
+
+- **`@steps('key').output…` is not supported as a `ForEach` source.** The list must be in the trigger, or static.
+- An expression with a typing error, such as `@triggerBdy()?.orderIds`.
+- A header with quotation marks or braces that is no JSON array, such as `"Smith, John", "Doe"`. A comma may belong to a value there. The same goes for one that begins with `[` and is no JSON.
+- A field of a webhook with a **form body** (`application/x-www-form-urlencoded`) that comes only once. It is an array only when it comes several times. Send JSON when you want to loop over it.
 
 ## ConcurrencyLimit
 
@@ -64,7 +77,9 @@ When the expression resolves to `null` or an empty array, the loop completes as 
 | `N > 1` | At most *N* iterations in flight at once; each one that finishes frees a slot for the next |
 | `0` (or omit) | Defaults to `1` |
 
-`ConcurrencyLimit` is a real running-slot bound, not a dispatch-time stagger. The loop step fans out only the first window of iterations; every later one is admitted from the DAG continuation as an earlier iteration settles. An iteration counts as finished only when its **whole body** is terminal — so a body that parks on a `WaitForSignal` or a polling step holds its slot for as long as it is parked.
+The in-memory runtime runs one step at a time. There, a limit above `1` only helps when the body waits, with polling or `WaitForSignal`.
+
+At most this many iterations are at work at the same time. The next one starts when one has ended. An iteration counts as finished only when its **whole body** is terminal — so a body that parks on a `WaitForSignal` or a polling step holds its slot for as long as it is parked.
 
 With `ConcurrencyLimit = 2` and 4 items:
 
@@ -81,6 +96,9 @@ Steps *downstream of the loop* wait for every iteration — see [Loop Completion
 > Before v1.31.4 `ConcurrencyLimit` was implemented as a `bucketIndex × 100 ms` dispatch delay, which bounded nothing once a body parked past that delay: a loop declaring `ConcurrencyLimit = 1` still ran every iteration concurrently ([issue #181](https://github.com/hoangsnowy/FlowOrchestrator/issues/181)). Manifests relying on the old fan-out-everything behaviour should raise the limit to the item count.
 
 ## Child Step Key Format
+
+> [!IMPORTANT]
+> The key of a step in a loop body must not be a number and must not contain a dot. `"1"` or `"check.stock"` would be read as part of the runtime key. The host does not check this at startup.
 
 Each child step gets a runtime key in the format `{parentKey}.{index}.{childKey}`:
 
@@ -102,6 +120,16 @@ for (int i = 0; i < itemCount; i++)
     var typed = await outputs.GetStepOutputAsync<ProcessOrderItemOutput>(runId, $"process_orders.{i}.validate_order");
 }
 ```
+
+## RunAfter Inside and Outside a Loop
+
+`RunAfter` names a step of the same scope:
+
+- A step in the loop body names another step of the **same body**, with its bare key. It waits for that step in its own iteration.
+- A step after the loop names the **loop** (`["process_orders"]`), and waits for all iterations. It cannot wait for a step inside the loop: the condition `["process_orders.validate_order"]` is never met.
+- A step in the loop body cannot name a step outside the loop. Put that dependency on the loop.
+
+A `When` clause with the empty key `[""]` (see [Conditional Execution](conditional-execution.md)) is refused inside a loop.
 
 ## Referencing a Sibling Step's Output
 
@@ -153,7 +181,7 @@ already applies within a loop scope.
 
 ## How Dispatch Works
 
-`ForEachStepHandler` does not enqueue jobs directly. Instead it returns a `StepResult` that carries a `DispatchHint` with `Spawn` entries — one per iteration. `FlowOrchestratorEngine` receives the hint, validates that the spawned step keys are not already present in the static DAG, and dispatches each one via `IStepDispatcher`. This keeps runtime dispatch logic in the engine and makes `ForEachStepHandler` portable across all runtime adapters (Hangfire, InMemory, or any future adapter).
+`ForEachStepHandler` does not enqueue jobs directly. Instead it returns a `StepResult` that carries a `DispatchHint` with `Spawn` entries — the entry steps of the first iterations, as many iterations as `ConcurrencyLimit` allows. `FlowOrchestratorEngine` receives the hint, validates that the spawned step keys are not already present in the static DAG, and dispatches each one via `IStepDispatcher`. It starts the later iterations itself, when an earlier one has ended. This keeps runtime dispatch logic in the engine and makes `ForEachStepHandler` portable across all runtime adapters (Hangfire, InMemory, or any future adapter).
 
 ## Loop Completion and Downstream Ordering
 
@@ -169,12 +197,15 @@ scan_start ─► scan_process ─┬─► [0] wait_robot_goto ─► open_came
 | Fanned out, iterations in flight | `Running` | Waiting |
 | Every iteration terminal | `Succeeded` | Ready — dispatched now |
 | Zero items, or a loop body with no steps | `Succeeded` immediately | Ready immediately |
+| The source is not a list | `Failed` | `Skipped`, unless its `RunAfter` accepts `Failed` |
 
-> [!NOTE]
-> A failing iteration does not fail the loop: a child that failed and a child skipped because
-> its `RunAfter` could not be satisfied both count as terminal, so the barrier settles as
-> `Succeeded` and the downstream step still runs. Gate on the individual iteration outputs
-> when a downstream step must react to a partial failure.
+> [!IMPORTANT]
+> **A failed iteration does not fail the loop, but it fails the run.** A child that failed and a child skipped because
+> its `RunAfter` could not be satisfied both count as terminal, so the loop ends `Succeeded` and the downstream step
+> still runs. At the end the **run is `Failed`**, because of the step that nobody handled.
+>
+> - To handle a failure, add a step to the loop body that runs after `[StepStatus.Failed]`. When it succeeds, the failed step no longer fails the run.
+> - Read the outputs of the iterations when a downstream step must react to a partial failure.
 
 > [!IMPORTANT]
 > Before v1.30.1 the loop step reported `Succeeded` the moment it enqueued its children, so
@@ -195,14 +226,17 @@ scan_start ─► scan_process ─┬─► [0] wait_robot_goto ─► open_came
 These are merged with the static `Inputs` defined in the manifest. Bind them with an explicit `[JsonPropertyName]` attribute — the double-underscore keys do **not** bind by naming convention, so a plain `LoopItem` property silently stays `null`:
 
 ```csharp
+using System.Text.Json.Serialization;
+
 public sealed class ValidateOrderInput
 {
     // Static manifest input
     public decimal MaxValue { get; set; }
 
     // Injected per iteration — the JsonPropertyName attribute is REQUIRED
+    // The type is that of your items: string, int, a class for JSON objects, or object?
     [JsonPropertyName("__loopItem")]
-    public object? LoopItem { get; set; }
+    public string? LoopItem { get; set; }
 
     [JsonPropertyName("__loopIndex")]
     public int LoopIndex { get; set; }
@@ -230,6 +264,7 @@ public sealed class OrderBatchFlow : IFlowDefinition
                 Type = TriggerType.Webhook,
                 Inputs = new Dictionary<string, object?>
                 {
+                    // Open to everybody who knows the URL: add webhookSecret or a signature before you deploy.
                     ["webhookSlug"] = "order-batch"
                 }
             }
@@ -313,3 +348,7 @@ The `Idempotency-Key` header prevents the same batch from being processed twice 
 ## Nested Loops
 
 `LoopStepMetadata.Steps` supports `LoopStepMetadata` entries — loops can be nested. Each level produces keys with an additional `.{index}.{childKey}` segment. Deep nesting (>2 levels) is supported but adds complexity to key-based output queries.
+
+**An inner loop cannot loop over the current item of the outer loop.** Its source is static or read from the trigger, like every `ForEach` source, so it has the same items in every outer iteration. "For each order, for each line of that order" is therefore not possible with two loops. Send a flat list of lines in the payload, or let the handler of one step go through the lines of its order.
+
+In a step of the inner loop, `__loopItem` and `__loopIndex` belong to the inner loop.

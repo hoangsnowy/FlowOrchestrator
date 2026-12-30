@@ -10,6 +10,7 @@ using FlowOrchestrator.Core.Notifications;
 using FlowOrchestrator.Core.Observability;
 using FlowOrchestrator.Core.Storage;
 using FlowOrchestrator.InMemory;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using CoreExecutionContext = FlowOrchestrator.Core.Execution.ExecutionContext;
@@ -112,6 +113,9 @@ internal sealed class InterleavingSim
     /// <summary>Flow store the replicas sync their manifest to.</summary>
     public InMemoryFlowStore FlowStore { get; } = new();
 
+    /// <summary>Whether the calls that an engine makes to <see cref="FlowStore"/> can fail as well; set it before a replica starts.</summary>
+    public bool FlowStoreIsRemote { get; set; }
+
     /// <summary>
     /// Whether reads and writes of step outputs and trigger data are yield points and can fail, too, and one failure in three is followed by more of the same worker. Finds more, and takes several times as long.
     /// </summary>
@@ -149,6 +153,9 @@ internal sealed class InterleavingSim
     /// message that made it is delivered again, if the simulation has a fault rate at all.
     /// </summary>
     public Func<string, bool, bool>? ShouldFail { get; set; }
+
+    /// <summary>Where the engines log to; set it before a replica starts.</summary>
+    public ILogger<FlowOrchestratorEngine> EngineLogger { get; set; } = NullLogger<FlowOrchestratorEngine>.Instance;
 
     /// <summary>What a call that <see cref="ShouldFail"/> picks ends with; an outage unless a test says otherwise.</summary>
     public Func<string, Exception> FailureOf { get; set; } = static call => new SimulatedOutage(call);
@@ -263,7 +270,14 @@ internal sealed class InterleavingSim
         {
             Start(() => new FlowRunRecoveryHostedService(
                 _runStore, [_runtimeStore], registry, new FlowGraphPlanner(), _dispatcher, _outputs,
-                NullLogger<FlowRunRecoveryHostedService>.Instance, manifests: new RunManifestResolver(registry, _manifests[replica], _pinStore), pinStore: _pinStore, registration: registration).StartAsync(CancellationToken.None));
+                NullLogger<FlowRunRecoveryHostedService>.Instance, manifests: new RunManifestResolver(registry, _manifests[replica], _pinStore), pinStore: _pinStore, registration: registration)
+            {
+                Pause = length =>
+                {
+                    WaitedInRecovery.Add(length);
+                    return Task.CompletedTask;
+                }
+            }.StartAsync(CancellationToken.None));
         }
     }
 
@@ -288,8 +302,21 @@ internal sealed class InterleavingSim
     {
         var headers = idempotencyKey is null ? null : new Dictionary<string, string> { [new FlowRunControlOptions().IdempotencyHeaderName] = idempotencyKey };
         var ctx = new TriggerContext { RunId = runId, Flow = _replicas[replica].Flow, Trigger = new Trigger("manual", "Manual", new { order = 1 }, headers) };
-        return (FlowTriggerResult)(await _replicas[replica].Engine.TriggerAsync(ctx))!;
+        return await TriggerDirectlyAsync(replica, ctx);
     }
+
+    /// <summary>The flow that a replica runs.</summary>
+    public IFlowDefinition Flow(int replica) => _replicas[replica].Flow;
+
+    /// <summary>How long the engines would have waited between two tries.</summary>
+    public List<TimeSpan> Waited { get; } = [];
+
+    /// <summary>How long the starts of the hosts would have waited between two tries.</summary>
+    public List<TimeSpan> WaitedInRecovery { get; } = [];
+
+    /// <summary>Triggers a run with a context of the test, and waits for the answer.</summary>
+    public async Task<FlowTriggerResult> TriggerDirectlyAsync(int replica, TriggerContext context)
+        => (FlowTriggerResult)(await _replicas[replica].Engine.TriggerAsync(context))!;
 
     /// <summary>Starts an operator action (retry, cancel) as one more concurrent operation.</summary>
     public void Start(Func<Task> operation)
@@ -654,10 +681,17 @@ internal sealed class InterleavingSim
         var manifests = _manifests[replica] = new PinnedManifests(PinningOf.GetValueOrDefault(replica, Pinning), NullLogger<PinnedManifests>.Instance);
         var executor = new DefaultStepExecutor(handlers, Substitute.For<IServiceProvider>(), _outputs, _runStore) { Pause = static _ => Task.CompletedTask };
         return new FlowOrchestratorEngine(
-            _dispatcher, new FlowGraphPlanner(), executor, FlowStore, _runStore, _outputs, Substitute.For<IExecutionContextAccessor>(), registry,
+            _dispatcher, new FlowGraphPlanner(), executor, FlowStoreIsRemote ? YieldingProxy.Wrap<IFlowStore>(FlowStore, this) : FlowStore, _runStore, _outputs, Substitute.For<IExecutionContextAccessor>(), registry,
             [_runtimeStore], [_controlStore], new FlowRunControlOptions(), new FlowObservabilityOptions { EnableOpenTelemetry = EmitsMetrics },
-            Telemetry, NullLogger<FlowOrchestratorEngine>.Instance, NoopFlowEventNotifier.Instance,
-            signalStore: SignalStore, leaseKeeper: _keeper, pinStore: _pinStore, manifests: manifests, registration: registration) { Pause = static _ => Task.CompletedTask };
+            Telemetry, EngineLogger, NoopFlowEventNotifier.Instance,
+            signalStore: SignalStore, leaseKeeper: _keeper, pinStore: _pinStore, manifests: manifests, registration: registration)
+        {
+            Pause = length =>
+            {
+                Waited.Add(length);
+                return Task.CompletedTask;
+            }
+        };
     }
 
     private sealed class LoopHandler : IStepHandlerMetadata

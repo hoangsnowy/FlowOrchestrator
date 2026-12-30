@@ -2,8 +2,7 @@ namespace FlowOrchestrator.Dashboard.Webhooks.RateLimit;
 
 /// <summary>
 /// Per-key rate-limit decision contract. The default
-/// <see cref="TokenBucketWebhookRateLimiter"/> wraps
-/// <c>System.Threading.RateLimiting.PartitionedRateLimiter</c>; a future
+/// <see cref="TokenBucketWebhookRateLimiter"/> counts in this process only; a
 /// distributed implementation (Redis / SQL) plugs in without changing the
 /// pipeline shape.
 /// </summary>

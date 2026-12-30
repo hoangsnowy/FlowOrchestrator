@@ -242,6 +242,7 @@ internal sealed partial class FlowOrchestratorEngine
                 return null;
             }
 
+            EngineLog.StepStarted(_logger, step.Key);
             var stepExecutionStart = Stopwatch.GetTimestamp();
             IStepResult result;
             Exception? handlerException = null;
@@ -301,6 +302,7 @@ internal sealed partial class FlowOrchestratorEngine
                 }
                 else
                 {
+                    EngineLog.StepReturnedFailure(_logger, step.Key, result.FailedReason);
                     activity?.SetStatus(ActivityStatusCode.Error, result.FailedReason);
                 }
             }
@@ -371,6 +373,11 @@ internal sealed partial class FlowOrchestratorEngine
                 {
                     EngineLog.StepLeasePinFailed(_logger, ex, step.Key);
                 }
+            }
+
+            if (result.Status is StepStatus.Succeeded or StepStatus.Skipped)
+            {
+                EngineLog.StepCompleted(_logger, step.Key, result.Status);
             }
 
             var stepExecutionMs = Stopwatch.GetElapsedTime(stepExecutionStart).TotalMilliseconds;

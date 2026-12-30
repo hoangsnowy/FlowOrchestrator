@@ -14,12 +14,12 @@ If you found a **security vulnerability**, do not open a public issue — see [`
 # Clone & build
 git clone https://github.com/hoangsnowy/FlowOrchestrator.git
 cd FlowOrchestrator
-dotnet build
+dotnet build FlowOrchestrator.slnx
 
 # Run the fast unit-test suite (~30 s, no Docker needed)
 dotnet test FlowOrchestrator.UnitTests.slnx
 
-# Run the sample app (requires Docker — Aspire spins up SQL Server)
+# Run the sample app (requires Docker — Aspire starts SQL Server, PostgreSQL, the Service Bus emulator and Keycloak)
 dotnet run --project ./FlowOrchestrator.AppHost/FlowOrchestrator.AppHost.csproj
 ```
 
@@ -40,13 +40,15 @@ src/
   FlowOrchestrator.SqlServer    # Dapper-based SQL Server persistence
   FlowOrchestrator.PostgreSQL   # Dapper-based PostgreSQL persistence
   FlowOrchestrator.Dashboard    # built-in /flows HTML+JS dashboard
+  FlowOrchestrator.OpenTelemetry # one call that exports traces, metrics and logs over OTLP
   FlowOrchestrator.Testing      # published test-host package (FlowTestHost) for consumers
 samples/                        # working sample apps
 FlowOrchestrator.AppHost/       # .NET Aspire host for local development
 tests/
   unit/                         # fast, no I/O — runs on every PR
-  integration/                  # Testcontainers + WebApplicationFactory
+  integration/                  # real databases (Testcontainers) + an in-process TestServer
   regression/                   # timing-sensitive + concurrency stress
+  stress/, upgrade/             # programs run before a release, not test projects
 docs/                           # DocFX site published to GitHub Pages
 ```
 
@@ -61,14 +63,18 @@ The repo ships an [`.editorconfig`](.editorconfig) that codifies indentation, br
 `Directory.Build.props` sets `EnforceCodeStyleInBuild=true` **and** `TreatWarningsAsErrors=true`, so any `.editorconfig` rule raised at warning severity or above fails `dotnet build` — locally and in CI. There is no separate `dotnet format` job; a clean build *is* the style gate.
 
 ```bash
-dotnet build                        # the real gate — must be 0 errors, 0 warnings
-dotnet format                       # auto-fix before you get there
-dotnet format --verify-no-changes   # optional: report without writing
+dotnet build FlowOrchestrator.slnx                        # the real gate — must be 0 errors, 0 warnings
+dotnet format FlowOrchestrator.slnx                       # auto-fix before you get there
+dotnet format FlowOrchestrator.slnx --verify-no-changes   # optional: report without writing
 ```
 
 ### XML doc comments are mandatory
 
 Every new `.cs` file must have `///` XML doc on every `public` and `protected` type and member. The full convention (required tags, what to include in `<remarks>`, examples) lives in [`CLAUDE.md`](CLAUDE.md) under **Documentation Standards**.
+
+### Public API
+
+Every `public` or `protected` member of a package is listed in the `PublicAPI.Shipped.txt` or `PublicAPI.Unshipped.txt` of its project. The build fails (`RS0016`) until you add a new member to `PublicAPI.Unshipped.txt`; the code fix of your editor does it. A member that has shipped cannot be removed or changed before the next major version.
 
 ### Tests
 
@@ -122,8 +128,8 @@ All changes to those assets must follow [`DESIGN.md`](DESIGN.md). The repo uses 
 
 FlowOrchestrator's storage and runtime are pluggable by design.
 
-- **Storage backend** — implement `IFlowStore`, `IFlowRunStore`, `IFlowRunRuntimeStore`, `IFlowRunControlStore`, `IOutputsRepository`, `IFlowSignalStore`, and `IFlowRetentionStore`. `IFlowScheduleStateStore` is optional — `AddFlowOrchestrator` falls back to a non-persistent in-process store when it is unregistered. Note that `IFlowSignalStore` has **no** fallback: `WaitForSignalHandler` is registered unconditionally and takes it as a required constructor dependency, so omitting it throws at DI resolution time. Use `FlowOrchestrator.SqlServer` or `FlowOrchestrator.PostgreSQL` as a reference.
-- **Runtime adapter** — implement `IStepDispatcher` and (optionally) `IRecurringTriggerDispatcher` / `IRecurringTriggerInspector` / `IRecurringTriggerSync`. References, simplest first:
+- **Storage backend** — implement `IFlowStore`, `IFlowRunStore`, `IFlowRunRuntimeStore`, `IFlowRunControlStore` and `IOutputsRepository`. The host does not start without them. The other stores are optional, and each belongs to a feature: without an `IFlowSignalStore` every `WaitForSignal` step fails, without an `IFlowRetentionStore` old runs are not deleted, and without an `IFlowScheduleStateStore` pauses and cron overrides are lost on a restart. Use `FlowOrchestrator.SqlServer` or `FlowOrchestrator.PostgreSQL` as a reference, and read [Extending FlowOrchestrator](docs/articles/extending.md) first.
+- **Runtime adapter** — implement `IStepDispatcher`, `IRecurringTriggerDispatcher` and `IRecurringTriggerInspector`. `AddFlowOrchestrator` throws without the first two, and the Schedules page needs the third. `IRecurringTriggerSync` comes from Core for every runtime. References, simplest first:
   - `FlowOrchestrator.InMemory` — `Channel<T>` + `PeriodicTimer`, no infra.
   - `FlowOrchestrator.Hangfire` — `IBackgroundJobClient` + `IRecurringJobManager`.
   - `FlowOrchestrator.ServiceBus` — Azure Service Bus topic + per-flow subscriptions, multi-replica safe via single-delivery scheduled messages.
@@ -138,7 +144,7 @@ For a large plugin, open an issue **before** starting so we can align on naming,
 1. Branch from `main`. Use a short topical name: `feat/parallel-foreach`, `fix/recovery-race`, `docs/postgres-quickstart`.
 2. Keep one PR = one logical change. Refactor + feature in the same PR makes review painful.
 3. Before pushing:
-   - `dotnet build` shows **0 errors, 0 warnings** (this also enforces `.editorconfig`).
+   - `dotnet build FlowOrchestrator.slnx` shows **0 errors, 0 warnings** (this also enforces `.editorconfig`).
    - `dotnet test FlowOrchestrator.UnitTests.slnx` passes.
    - If you touched scheduling, polling, or concurrency primitives, also run `dotnet test FlowOrchestrator.RegressionTests.slnx`.
 4. PR title follows **Conventional Commits** — `feat:`, `fix:`, `docs:`, `chore:`, `refactor:`, `test:`. The PR title becomes the squash-merge commit message, so make it scannable.

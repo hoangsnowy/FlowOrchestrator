@@ -631,19 +631,27 @@ internal sealed partial class SqlFlowRunStore :
             new { RunId = runId, StepKey = stepKey });
     }
 
-    public async Task<FlowRunRecord?> GetRunDetailAsync(Guid runId)
+    /// <summary>Reads a run with its steps and their attempts.</summary>
+    /// <param name="runId">The run.</param>
+    /// <returns>The run, or <see langword="null"/> when there is none with that id.</returns>
+    /// <remarks>
+    /// The dashboard polls this while the steps of the run are written, and the two can deadlock. The reader gives way, so that no step has to be written again, and reads once more.
+    /// </remarks>
+    public Task<FlowRunRecord?> GetRunDetailAsync(Guid runId) => SqlDeadlockRetry.RunAsync(() => ReadRunDetailAsync(runId));
+
+    private async Task<FlowRunRecord?> ReadRunDetailAsync(Guid runId)
     {
         await using var conn = new SqlConnection(_connectionString);
         var run = await GetRunCoreAsync(conn, runId);
         if (run is null) return null;
 
         var steps = (await conn.QueryAsync<FlowStepRecord>(
-            "SELECT RunId, StepKey, StepType, Status, InputJson, OutputJson, ErrorMessage, JobId, StartedAt, CompletedAt, EvaluationTraceJson FROM FlowSteps WHERE RunId = @RunId ORDER BY StartedAt",
+            SqlDeadlockRetry.PriorityLow + "SELECT RunId, StepKey, StepType, Status, InputJson, OutputJson, ErrorMessage, JobId, StartedAt, CompletedAt, EvaluationTraceJson FROM FlowSteps WHERE RunId = @RunId ORDER BY StartedAt",
             new { RunId = runId }))
             .AsList();
 
         var attempts = (await conn.QueryAsync<FlowStepAttemptRecord>(
-            "SELECT RunId, StepKey, AttemptNo AS Attempt, StepType, Status, InputJson, OutputJson, ErrorMessage, JobId, StartedAt, CompletedAt, EvaluationTraceJson, ServerId FROM FlowStepAttempts WHERE RunId = @RunId ORDER BY StepKey, AttemptNo",
+            SqlDeadlockRetry.PriorityLow + "SELECT RunId, StepKey, AttemptNo AS Attempt, StepType, Status, InputJson, OutputJson, ErrorMessage, JobId, StartedAt, CompletedAt, EvaluationTraceJson, ServerId FROM FlowStepAttempts WHERE RunId = @RunId ORDER BY StepKey, AttemptNo",
             new { RunId = runId })
             ).AsList();
 

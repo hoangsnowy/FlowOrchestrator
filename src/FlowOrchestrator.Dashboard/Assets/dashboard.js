@@ -1694,7 +1694,7 @@ function renderFilterChips() {
   }
   if (status) chips.push({ key: 'status', label: 'Status: ' + (status === 'Skipped' ? 'Blocked' : status) });
   if (q) chips.push({ key: 'q', label: 'Search: "' + (q.length > 24 ? q.slice(0, 23) + '…' : q) + '"' });
-  if (q && params.deep === '1') chips.push({ key: 'deep', label: 'Incl. step output / errors' });
+  if (q && params.deep === '1' && dashboardAccess.canOperate) chips.push({ key: 'deep', label: 'Incl. step output / errors' });
   if (chips.length === 0) { container.innerHTML = ''; return; }
   container.innerHTML = chips.map(c =>
     '<span class="filter-chip">' + esc(c.label)
@@ -2636,17 +2636,17 @@ async function retryStep(runId, stepKey, ev) {
 }
 
 async function sendSignal(runId, stepKey, ev) {
-  // Resolve the configured signalName from the step input so the user does not have to know it.
+  // Ask for the name the step waits for: the one in its inputs can be an expression, or left out.
   // BASE already ends in '/api' — do NOT prefix '/api/' again.
-  let signalName = stepKey;
+  let signalName = null;
   try {
-    const detail = await (await fetch(BASE+'/runs/'+runId)).json();
-    const step = (detail.steps||[]).find(x=>x.stepKey===stepKey);
-    if (step && step.inputJson) {
-      try { const inputs = JSON.parse(step.inputJson); if (inputs && inputs.signalName) signalName = inputs.signalName; }
-      catch {}
-    }
-  } catch {}
+    const res = await fetch(BASE+'/runs/'+runId+'/signals?stepKey='+encodeURIComponent(stepKey));
+    const waiting = await res.json();
+    if (!res.ok) { showError((waiting && waiting.error) || ('Could not read the name of the signal (status '+res.status+')')); return; }
+    if (Array.isArray(waiting) && waiting.length) signalName = waiting[0].signalName;
+  } catch(e) { showError('Could not read the name of the signal', e.message); return; }
+  if (signalName === '***redacted***') { showError('Only an operator can see the name of this signal'); return; }
+  if (!signalName) { showError('Step "'+stepKey+'" does not wait for a signal any more'); await selectRun(runId, true); return; }
 
   const raw = prompt('Payload JSON for signal "'+signalName+'":', '{"approved":true}');
   if (raw === null) return;

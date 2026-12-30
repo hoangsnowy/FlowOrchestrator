@@ -10,8 +10,9 @@ namespace FlowOrchestrator.Core.Tests.Execution;
 /// inside <see cref="ForEachStepHandler"/>. Pre-fix, malformed bracket expressions like
 /// <c>"@triggerHeaders()[']"</c> (length 3) satisfied both <c>StartsWith("['")</c> and
 /// <c>EndsWith("']")</c> and the <c>[2..^2]</c> slice threw <see cref="ArgumentOutOfRangeException"/>.
-/// Post-fix, the resolver returns false and the source value is passed through unchanged,
-/// producing an empty iteration set.
+/// Post-fix, the resolver returns false and the source value is passed through unchanged:
+/// a text, which is no list. The step fails with a reason that shows the expression; it used
+/// to succeed without an iteration, and nobody learned of the typing error.
 /// </summary>
 public sealed class ForEachStepHandlerExpressionEdgeCaseTests
 {
@@ -20,10 +21,9 @@ public sealed class ForEachStepHandlerExpressionEdgeCaseTests
     [InlineData("@triggerHeaders()[\"]")]      // double-quote variant of the same
     [InlineData("@triggerHeaders()['")]        // unterminated single-quote bracket
     [InlineData("@triggerHeaders()[")]         // dangling open bracket
-    [InlineData("@triggerHeaders()['']")]      // length-4 — empty header name, was always safe
     [InlineData("@")]                          // bare at-sign
     [InlineData("@triggerBody")]               // no parens, no remainder
-    public async Task ExecuteAsync_MalformedTriggerExpression_DoesNotThrow_AndYieldsZeroIterations(string expression)
+    public async Task ExecuteAsync_MalformedTriggerExpression_DoesNotThrow_AndFailsTheStep(string expression)
     {
         // Arrange
         var loop = new LoopStepMetadata
@@ -60,8 +60,9 @@ public sealed class ForEachStepHandlerExpressionEdgeCaseTests
         // Act
         var result = await handler.ExecuteAsync(ctx, flow, step);
 
-        // Assert — handler returns successfully with zero iterations rather than throwing.
-        var stepResult = Assert.IsType<StepResult>(result);
-        Assert.Equal(StepStatus.Succeeded, stepResult.Status);
+        // Assert
+        var ended = Assert.IsType<StepResult>(result);
+        Assert.Equal(StepStatus.Failed, ended.Status);
+        Assert.Contains(expression, ended.FailedReason, StringComparison.Ordinal);
     }
 }

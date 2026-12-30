@@ -74,7 +74,7 @@ public class ForEachSourceResolverTests
         var resolved = ForEachSourceResolver.Resolve("@triggerHeaders()['X-Custom']", triggerData: null, headers);
 
         // Assert
-        Assert.Equal("matched", resolved);
+        Assert.Equal(["matched"], ForEachSourceResolver.ToItemList(resolved));
     }
 
     [Fact]
@@ -197,5 +197,61 @@ public class ForEachSourceResolverTests
         var exact = decimal.Parse(number, NumberStyles.Float, CultureInfo.InvariantCulture);
         var text = Convert.ToString(item, CultureInfo.InvariantCulture)!;
         Assert.Equal(exact, decimal.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture));
+    }
+
+    [Theory]
+    [InlineData("A1, A2 ,,A3", "A1|A2|A3")]
+    [InlineData(""" ["A1","A2"]""", "A1|A2")]
+    [InlineData("[1,2]", "1|2")]
+    [InlineData(" ", "")]
+    [InlineData("[]", "")]
+    public void Header_GivesTheSameItems_AsAListAndOneByOne(string header, string expected)
+    {
+        // Arrange
+        var source = ForEachSourceResolver.Resolve("@triggerHeaders()['X']", null, new Dictionary<string, string> { ["X"] = header });
+
+        // Act
+        var all = ForEachSourceResolver.ToItemList(source);
+        var each = Enumerable.Range(0, all.Count).Select(i => ForEachSourceResolver.TryGetItemAt(source, i, out var item) ? item : "none");
+
+        // Assert
+        Assert.Null(ForEachSourceResolver.DescribeIfNotAList(source));
+        Assert.Equal(expected, string.Join("|", all));
+        Assert.Equal(all, each);
+        Assert.False(ForEachSourceResolver.TryGetItemAt(source, all.Count, out _));
+    }
+
+    [Theory]
+    [InlineData("""{"id":1,"n":2}""")]
+    [InlineData("\"Smith, John\", \"Doe\"")]
+    [InlineData("[1,2],[3]")]
+    [InlineData("[A1], [A2]")]
+    public void Header_WhoseCommasMayBelongToAValue_IsNoList(string header)
+    {
+        // Arrange - the loop would run on pieces such as {"id":1 and "n":2}.
+        var source = ForEachSourceResolver.Resolve("@triggerHeaders()['X']", null, new Dictionary<string, string> { ["X"] = header });
+
+        // Act
+        var kind = ForEachSourceResolver.DescribeIfNotAList(source);
+
+        // Assert
+        Assert.Equal("a text", kind);
+    }
+
+    [Fact]
+    public void ItemOfAHeader_IsReadWithoutTheOthers()
+    {
+        // Arrange - each of 3,000 iterations asks for its item. All items together are some 100 KB.
+        var source = ForEachSourceResolver.Resolve("@triggerHeaders()['X']", null, new Dictionary<string, string> { ["X"] = string.Join(',', Enumerable.Range(1000, 3000)) });
+        ForEachSourceResolver.TryGetItemAt(source, 1, out _);
+
+        // Act
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        ForEachSourceResolver.TryGetItemAt(source, 2999, out var item);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        // Assert
+        Assert.Equal("3999", item);
+        Assert.InRange(allocated, 0, 500);
     }
 }

@@ -119,6 +119,17 @@ internal sealed class StepOutputResolver
         _currentStepKey = currentStepKey;
     }
 
+    /// <summary>Reads the step that an expression refers to.</summary>
+    /// <param name="expression">The expression.</param>
+    /// <param name="stepKey">The key as it is written.</param>
+    /// <returns><see langword="false"/> when the expression has no form that can be resolved.</returns>
+    public static bool TryGetStepKey(string expression, out string stepKey)
+    {
+        var parsed = ParseCached(expression.Trim());
+        stepKey = parsed?.StepKey ?? string.Empty;
+        return parsed is not null;
+    }
+
     /// <summary>
     /// Returns <see langword="true"/> when <paramref name="expression"/> begins with <c>@steps(</c>.
     /// </summary>

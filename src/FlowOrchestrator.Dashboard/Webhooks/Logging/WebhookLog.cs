@@ -53,4 +53,16 @@ internal static partial class WebhookLog
 
     [LoggerMessage(EventId = 4014, Level = LogLevel.Information, Message = "Webhook flow {FlowId} ('{TriggerKey}'): delivery failed before its run started; its replay key was released so the publisher's retry is processed.")]
     public static partial void ReplayKeyReleased(ILogger logger, Guid flowId, string triggerKey);
+
+    [LoggerMessage(EventId = 4015, Level = LogLevel.Error, Message = "Webhook flow {FlowId} ('{TriggerKey}') {Problem}. {Consequence}.")]
+    public static partial void TriggerMisconfigured(ILogger logger, Guid flowId, string triggerKey, string problem, string consequence);
+
+    [LoggerMessage(EventId = 4016, Level = LogLevel.Warning, Message = "Webhook refused: flow {FlowId} ('{TriggerKey}') is disabled. Logged once a minute at the most.")]
+    public static partial void FlowDisabled(ILogger logger, Guid flowId, string triggerKey);
+
+    [LoggerMessage(EventId = 4017, Level = LogLevel.Warning, Message = "The signature verifier of the host failed for a delivery to flow {FlowId} ('{TriggerKey}') that another gate had already objected to. Audit mode: the delivery goes on without a verified signature.")]
+    public static partial void HostVerifierFailed(ILogger logger, Exception exception, Guid flowId, string triggerKey);
+
+    [LoggerMessage(EventId = 4018, Level = LogLevel.Warning, Message = "Webhook trigger '{TriggerKey}' of flow {FlowId} is open: everybody who knows its URL can start runs. Set webhookSecret, or webhookSignatureScheme with webhookHmacKey. If it is meant to be open, set webhookSignatureScheme to \"None\".")]
+    public static partial void WebhookIsOpen(ILogger logger, Guid flowId, string triggerKey);
 }

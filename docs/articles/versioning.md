@@ -52,15 +52,15 @@ in-memory runtime's lost queue.
 ### What each kind of change does to a run that is in flight
 
 The run below was parked at a `WaitForSignal` step `wait` of the v1 graph `s1 → wait → s3 → s4`
-when v2 was deployed, and was signalled afterwards. This is the shape the stress harness's
-`deploy-mid-run` scenario exercises, and every row is locked by a unit test
-(`InFlightManifestChangeTests`).
+when v2 was deployed, and was signalled afterwards. The stress harness runs the same shape in its
+`deploy-mid-run` scenario. Unit tests cover added, inserted, renamed and removed steps, new edges and new entry steps
+(`InFlightManifestChangeTests`), and changed loops (`InFlightLoopBodyChangeTests`).
 
 | v2 change | What the in-flight run does |
 |---|---|
 | **Append** `s5` after `s4` | Runs `s5` after `s4`. Ends `Succeeded`. |
 | **Insert** `mid` between `wait` and `s3` (`s3` now runs after `mid`) | Runs `mid`, then `s3`, then `s4`. A run that had *already passed* `wait` when the deploy landed also runs `mid`, on the next decision taken for it, because its prerequisite is met — even though `s3` may already have run. |
-| **Rename** `s3` → `s3b` | Runs `s3b` and `s4`; `s3` never runs. If `s3` was already queued, it is recorded `Skipped` and `s3b` runs. |
+| **Rename** `s3` → `s3b` | Runs `s3b` and `s4`; `s3` never runs. If `s3` was already queued, it is recorded `Skipped` and `s3b` runs. **A run that had already run `s3` runs `s3b` as well**, because its prerequisite is met. |
 | **Remove** `s3` (`s4` now runs after `wait`) | Runs `s4` after `wait`. If `s3` was already queued, it is recorded `Skipped`. |
 | **Remove or rename a `WaitForSignal` step** the run is parked on | The step stays `Pending` until it is next delivered: when its signal arrives, or at its timeout. It is then recorded `Skipped` without running, and the run continues under the new graph. (Up to 2.0.1 the signal was accepted but did not resume the run.) |
 | **Remove, rename or replace a `ForEach`** while the run is inside it | The loop and its queued iterations are recorded `Skipped`, then the run follows the new graph. A renamed loop starts again from its first item. A step that needs the old loop to succeed is `Skipped`. (Up to 2.0.1 such a run stayed `Running` for ever.) |
@@ -69,7 +69,7 @@ when v2 was deployed, and was signalled afterwards. This is the shape the stress
 | **New entry step** `e0` | Runs `e0` in the in-flight run. Ends `Succeeded`. |
 | **New or changed `When`** on an edge | Applied to any step scheduled after the deploy; steps already scheduled or recorded are not re-judged. |
 | **Changed `Type`** of a step | A step that starts on a worker running the new manifest runs the new handler. |
-| **Changed `Inputs`** | A step dispatched by a worker running the new manifest uses the new inputs. A step **already queued** carries the inputs it was dispatched with — a polling or `WaitForSignal` step parked between attempts, the values its first attempt resolved. An expression in a queued step's inputs whose text you changed is passed to the handler as the literal string, because an input is only evaluated while it still matches the manifest's text. |
+| **Changed `Inputs`** | A step that a worker with the new manifest sends gets the new inputs. A step that was **sent before** keeps the inputs it was sent with. If you have changed one of its expressions meanwhile, the handler gets the text of the old expression and not its value, because an expression is only resolved while the manifest still has the same text. A step that polls keeps the values that its first attempt has resolved. |
 
 If in-flight runs of a flow are to keep the graph they started with, [pin the flow](manifest-pinning.md).
 
@@ -120,7 +120,10 @@ These changes behave the same for in-flight runs as for new runs, with no surpri
   completed the upstream step run it too; runs that already completed the upstream step run it
   on the next decision taken for that run — so a run that is still active picks it up, a run that
   has already finished does not.
-- **Adding a new trigger** (manual, cron, webhook). Existing triggers are unaffected.
+- **Adding a new trigger** (manual, cron, webhook). Existing triggers are unaffected. A webhook URL with the id of the flow
+  uses the *first* webhook trigger in the manifest, so add another one after it, and give it a `webhookSlug`.
+- **Changing a cron expression.** Each host registers it when it starts. An override that was set for this schedule wins
+  over the manifest; see [the note below](#caution-changes--decide-whether-in-flight-runs-should-see-them).
 - **Changing the handler implementation.** Handlers are registered at runtime via
   `AddStepHandler<T>("StepType")` — they are not part of the persisted manifest.
 - **Changing literal `Inputs` values** of a step that is never queued for long (not a polling or
@@ -141,8 +144,9 @@ you want; otherwise drain first, or ship a new flow.
 | Changing `RunAfter` of an existing step | Steps not yet scheduled are judged by the new edges; scheduled ones are not re-judged. | When a step must not start before a prerequisite you are adding. |
 | Adding or changing a `When` clause | Applies only to steps scheduled after the deploy, so runs triggered moments apart can branch differently. | When every run must branch on the same condition. |
 | Changing a step's `Type` | A step that has not started runs the new handler with inputs persisted under the old one. | When the new handler cannot read the old inputs. |
-| Changing an expression in `Inputs` of a polling or `WaitForSignal` step | The parked step keeps the inputs it was dispatched with; a changed expression arrives as a literal string. | Always, for that step. |
-| Removing or renaming a step that runs may be parked on | The parked or queued step is recorded `Skipped`; its dependents follow the new graph. | When the step's work must complete for runs already in it. |
+| Changing an expression in `Inputs` | A step that is in the queue at that moment gets the text of the old expression, not its value. A step that polls keeps the values it has. | When steps can be waiting in the queue during the deploy. |
+| Removing a step that runs may be parked on | The parked or queued step is recorded `Skipped`; its dependents follow the new graph. | When the step's work must complete for runs already in it. |
+| Renaming a step | The same, and a run that has already run the step under its old key runs it again under the new one. | When the step must not run twice. |
 
 The drain procedure (mirrors the *Production Checklist*):
 
@@ -150,7 +154,19 @@ The drain procedure (mirrors the *Production Checklist*):
 2. Wait for `GET /flows/api/runs/active` to contain no runs for that flow (the endpoint takes no
    `flowId` filter — filter the array client-side).
 3. Deploy the change.
-4. Resume the cron triggers.
+4. Resume the cron triggers. They use the cron expression of the new version, unless you have set an override.
+
+Webhook and manual triggers cannot be paused. Stop their callers, or use one of the two ways in the next section.
+
+> [!NOTE]
+> - The pause has to survive the restart: keep `Scheduler.PersistOverrides = true`, the default. With `false`, the new hosts start the
+>   paused schedules at once.
+> - An override wins over every later deploy. To remove it, set the cron expression of the manifest
+>   (`PUT /flows/api/schedules/{jobId}/cron`).
+> - **Up to 2.3, pausing a schedule stored its cron expression as an override.** A schedule that was paused with such a version
+>   therefore keeps its old expression after a deploy. This is corrected when you pause or resume it again with 2.4, as long
+>   as the manifest still has that expression. When the manifest has another one by then, set the expression of the
+>   manifest as above.
 
 ### Changes that must not reach in-flight runs
 
@@ -166,37 +182,46 @@ graph, and the old one keeps running the runs it started.
 
 ## Breaking Changes — Migrate Explicitly
 
-These changes break run history readability or violate the `Id`-immutability rule. Do not do them
-silently — the recipes below preserve the audit trail.
+These changes remove something that runs, schedules or the history refer to. Do them step by step.
 
 ### Removing a step that has historical runs
 
-Do **not** delete the step from the manifest. Run history still references the step by key in
-`FlowSteps` rows, and dropping it makes the dashboard's run-detail view print "unknown step" for
-every past run. (In-flight runs are fine either way: see the table above.)
+You can delete the step from the manifest. The rows of past runs stay, and the run detail page shows them with their inputs, outputs and
+errors. Two things are different afterwards:
 
-**Recipe:** keep the step in the manifest but point its `Type` at a no-op handler, or guard it with
-a false `When` clause on its `RunAfter` edge —
-`RunAfter = new RunAfterCollection { ["fetch_orders"] = new RunAfterCondition { Statuses = [StepStatus.Succeeded], When = "false" } }`
-— so the planner marks it `Skipped` for new runs and for in-flight runs that have not reached it,
-while history continues to render correctly.
+- The graph of an old run is drawn from the current manifest, so the step is missing there. The step list, the timeline and
+  the Gantt chart still have it. The graph of a [pinned](manifest-pinning.md) run keeps the step.
+- A `Failed` step that the manifest no longer has cannot be retried, except in a pinned run. Retry such steps before you deploy.
+
+What happens to runs in flight is in [the table above](#what-each-kind-of-change-does-to-a-run-that-is-in-flight).
+
+To stop a step without deleting it, guard it with a false `When` clause on its `RunAfter` edge:
+
+```csharp
+["submit_to_wms"] = new StepMetadata
+{
+    Type = "CallExternalApi",
+    RunAfter = new RunAfterCollection
+    {
+        ["fetch_orders"] = new RunAfterCondition { Statuses = [StepStatus.Succeeded], When = "false" }
+    }
+}
+```
+
+New runs, and runs in flight that have not reached the step, record it `Skipped`. A step after it that needs it to be
+`Succeeded` is skipped too. For an entry step, put the clause on the trigger:
+`RunAfter = new RunAfterCollection { [""] = new RunAfterCondition { When = "false" } }`. This needs 2.4, and does not work inside a `ForEach`.
 
 ### Renaming a step key
 
-A step key (`"submit_to_wms"`) is part of the persisted run record. Renaming it makes every
-historical row unreadable.
+A step key (`"submit_to_wms"`) is part of the persisted run record, so for the engine a rename is a removal and an addition. The
+history keeps the old key.
 
-**Recipe — alias and skip:**
+**A run in flight that has already run the step runs it again under its new key.** So rename only
 
-1. Add the new key (`"submit_to_wms_v2"`) alongside the old one with the desired downstream wiring.
-2. Guard the old key with a false `When` clause on its `RunAfter` edge —
-   `RunAfter = new RunAfterCollection { ["upstream"] = new RunAfterCondition { Statuses = [StepStatus.Succeeded], When = "false" } }`
-   — so new runs, and in-flight runs that reach it after the deploy, mark it `Skipped` and take the
-   new key. (`When` lives on the `RunAfter` edge, not on `StepMetadata`; an entry step with no
-   `RunAfter` cannot be guarded this way — point its `Type` at a no-op handler instead.)
-3. Leave the old key in the manifest until the retention window has expired (default 30 days; see
-   [Observability](observability.md#data-retention)) — by then no live run history references it
-   and you can finally delete it.
+- when no run is in flight: [drain the flow](#caution-changes--decide-whether-in-flight-runs-should-see-them); or
+- in a flow that is [pinned](manifest-pinning.md): its runs in flight keep the old key; or
+- when it does no harm that the step runs twice.
 
 ### Changing the flow `Id`
 
@@ -208,11 +233,38 @@ the `Id` orphans the whole tree and creates a brand-new flow with no history.
 If you genuinely need a clean break (e.g. the original `Id` was generated by `Guid.NewGuid()` and
 is now unstable across environments, or a change must not reach in-flight runs) the only safe move is:
 
-1. Define a new flow class with a new fixed `Id`.
-2. Leave the old flow registered and disable it — set `IsEnabled = false` on its flow record via
-   the dashboard's Disable action or `POST /flows/api/flows/{id}/disable` — so the dashboard can
-   still surface its history.
-3. Cut over triggers (cron, webhook routes) to the new flow.
+1. Define a new flow class with a new fixed `Id`, and leave the old one registered.
+2. Cut over triggers (cron, webhook routes) to the new flow.
+3. When the old flow has no runs in flight any more, disable it with the dashboard's Disable action or
+   `POST /flows/api/flows/{id}/disable`. Its history stays on the dashboard.
+
+### Removing a flow or a cron trigger
+
+A host registers what its code has. It does not delete what is no longer there: the row in `FlowDefinitions`, the schedule in the storage of
+Hangfire, and the runs stay. So clean up in this order.
+
+**A flow:**
+
+1. **Disable it** on the dashboard, or with `POST /flows/api/flows/{id}/disable`, while its class is still registered. This removes its schedules and refuses new
+   runs. Later it is too late: a host without the class does not know the schedules any more. On Hangfire each tick of such
+   a job then fails with `Flow … not found` and is retried by Hangfire.
+2. **Wait until it has no runs in flight** (`GET /flows/api/runs/active`), or cancel them. Nobody goes on with a run whose flow no host
+   registers. Do not restart Service Bus hosts in the meantime: a host that starts takes no steps of a disabled flow.
+3. **Deploy without the class.** The dashboard still lists the flow and its history.
+4. Optional: `DELETE FROM FlowDefinitions WHERE Id = '…'` (`flow_definitions`, `id`) takes it off the list, and
+   `DELETE FROM FlowScheduleStates WHERE FlowId = '…'` (`flow_schedule_states`, `flow_id`) removes its paused schedules. On Service Bus,
+   delete the subscription `flow-{flowId}`.
+
+**A cron trigger**, also one that gets a new key:
+
+1. Deploy the version without it. When the last host of the old version has stopped, its ticks start no run any more.
+2. On Hangfire, now remove the recurring job `flow-{flowId}-{triggerKey}` in the Hangfire dashboard. As long as it is there, each tick
+   logs EventId 1012 as a warning. On Service Bus, the hosts hand the last message back to the queue for about two
+   hours, for a host that may still know the schedule, and then drop it. In memory there is nothing to do.
+3. If the schedule was paused, delete its row, or the dashboard goes on listing it:
+   `DELETE FROM FlowScheduleStates WHERE JobId = 'flow-{flowId}-{triggerKey}'` (`flow_schedule_states`, `job_id`).
+
+A webhook trigger has no schedule: deploy without it, and its slug answers `404`.
 
 ---
 
@@ -223,16 +275,17 @@ Before merging a flow change to production, walk through:
 - [ ] Run the full test suite using [`FlowTestHost`](testing.md). New step or `When`? Add a test for it.
 - [ ] For every added, inserted, removed or rewired step, read the
       [table above](#what-each-kind-of-change-does-to-a-run-that-is-in-flight) and decide whether
-      in-flight runs should see it. Open the dashboard and check the **Active Runs** count for the
-      flow — if they must not, the flow has to be [pinned](manifest-pinning.md) already; else drain, or ship a new flow.
+      in-flight runs should see it. Look for runs of the flow with the status **Running** on the
+      dashboard — if they must not see it, the flow has to be [pinned](manifest-pinning.md) already; else drain, or ship a new flow.
 - [ ] For a pinned flow: does a run in flight still need a step type whose handler you are removing? *Pinned versions* on the
       flow's page counts the runs per version.
-- [ ] If the change touches storage (new step → new rows in `FlowOutputs`; new trigger → new
-      recurring-job state), run the migration in a non-production environment first. The
-      auto-migrator (`FlowOrchestratorSqlMigrator`) is idempotent, but verify before trusting it.
-- [ ] If the cron schedule changed, **pause and resume** the trigger from the dashboard rather than
-      relying on the auto-update path — Hangfire's `RecurringJob` honours the new expression on the
-      next sync.
+- [ ] A change of a flow needs no database migration. A new version of the library can bring one; see the
+      [upgrade path](production-checklist.md#6-upgrade-path).
+- [ ] If the cron schedule changed: is there an override for it? The *Scheduled* page shows the expression that the job runs
+      on. An override wins over the manifest, see [the note above](#caution-changes--decide-whether-in-flight-runs-should-see-them).
+- [ ] If a flow or a cron trigger is removed: follow [the steps above](#removing-a-flow-or-a-cron-trigger).
+- [ ] Is every new step type registered with `AddStepHandler` on each host that runs steps? A host logs EventId 5036 at startup when
+      one is missing, and such a step fails.
 - [ ] Tag the release with a semantic version and bump the flow's `Version` string so the timeline
       view tells the story.
 
@@ -264,9 +317,7 @@ notify the warehouse too, once their `save_result` succeeds.
 ```csharp
 Steps =
 {
-    ["fetch_orders"]  = /* unchanged */,
-    ["submit_to_wms"] = /* unchanged */,
-    ["save_result"]   = /* unchanged */,
+    // fetch_orders, submit_to_wms and save_result stay as they are.
 
     // New — appended after save_result, no existing step depends on it
     ["notify_warehouse"] = new StepMetadata { Type = "NotifySlack",
@@ -285,7 +336,7 @@ We've decided every order must be validated before submission. The new step
 ```csharp
 Steps =
 {
-    ["fetch_orders"]  = /* unchanged */,
+    // fetch_orders, save_result and notify_warehouse stay as they are.
 
     // NEW step inserted into the existing path
     ["validate_order"] = new StepMetadata { Type = "ValidateOrder",
@@ -294,9 +345,6 @@ Steps =
     // CHANGED — submit_to_wms now waits on validate_order, not fetch_orders
     ["submit_to_wms"] = new StepMetadata { Type = "CallExternalApi",
         RunAfter = { ["validate_order"] = [StepStatus.Succeeded] }, /* … */ },
-
-    ["save_result"]   = /* unchanged */,
-    ["notify_warehouse"] = /* unchanged */,
 }
 ```
 
@@ -305,11 +353,10 @@ already passed `fetch_orders` — for example one whose `submit_to_wms` is still
 runs `validate_order` on its next decision, **after** the order was already submitted. Validating
 after the fact is not what v2.0 means, so drain:
 
-1. Pause cron + webhook for `OrderFulfillmentFlow`.
+1. Pause the cron triggers of `OrderFulfillmentFlow`, and stop the callers of its webhook. A webhook cannot be paused.
 2. Wait for `GET /flows/api/runs/active` to contain no runs for this flow — the endpoint takes no `flowId` filter, so filter the returned array client-side (or use `GET /flows/api/runs?flowId=…` and check for `Running` entries).
-3. Deploy.
-4. Bump `Version` to `"2.0"`.
-5. Resume the triggers.
+3. Bump `Version` to `"2.0"`, and deploy.
+4. Resume the cron triggers and the callers.
 
 If the flow is [pinned](manifest-pinning.md), none of this is needed: deploy, and the runs in flight finish as v1.1.
 

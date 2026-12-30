@@ -204,4 +204,31 @@ public sealed partial class SignalAuthorizationEndpointTests
         var hint = body.RootElement.GetProperty("signalAuthorization").GetProperty("wait");
         Assert.Equal((expected == HttpStatusCode.OK, expected == HttpStatusCode.ServiceUnavailable), (hint.GetProperty("canSignal").GetBoolean(), hint.GetProperty("unavailable").GetBoolean()));
     }
+
+    [Theory]
+    [InlineData("cfo,flow-viewer", "approve", "approve")]
+    [InlineData("flow-viewer", "approve", "approve")]
+    [InlineData("flow-viewer", "@triggerBody()?.token", "***redacted***")]
+    [InlineData("cfo,flow-viewer", null, "approve")]
+    [InlineData("flow-viewer", null, "***redacted***")]
+    public async Task Name_of_the_signal_comes_from_the_manifest_of_the_run_and_who_may_send_it_gets_it(string roles, string? pinnedName, string expected)
+    {
+        // Arrange - the key of the step has changed since the run began, whether the run is pinned or not. The page needs the name to send the signal.
+        var resolver = Substitute.For<IRunManifestResolver>();
+        resolver.ResolveAsync(Arg.Any<Guid>(), FlowId, Arg.Any<CancellationToken>())
+            .Returns(ValueTask.FromResult(pinnedName is null
+                ? new RunManifest { Status = RunManifestStatus.Resolved, Flow = Flow(("renamed", WaitFor("approve", [Cfo]))) }
+                : new RunManifest { Status = RunManifestStatus.Resolved, ManifestHash = "abc123", Flow = Flow(("wait", WaitFor(pinnedName, [Cfo]))) }));
+        var signals = Substitute.For<IFlowSignalStore>();
+        signals.GetWaiterAsync(Arg.Any<Guid>(), "wait", Arg.Any<CancellationToken>()).Returns(call => new FlowSignalWaiter { RunId = call.Arg<Guid>(), StepKey = "wait", SignalName = "approve" });
+        using var server = Server(Flow(("renamed", WaitFor("approve", [Cfo]))), services: s => { s.AddSingleton(resolver); s.AddSingleton(signals); });
+        var runId = ArrangeRunningRun(server, "approve", "wait", [new() { StepKey = "wait", StepType = "WaitForSignal", Status = "Pending", InputJson = """{"signalName":"approve"}""" }]);
+
+        // Act
+        using var response = await server.Client.SendAsync(Get($"/flows/api/runs/{runId}/signals?stepKey=wait", user: "someone", roles: roles));
+
+        // Assert
+        using var waiting = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal(expected, Assert.Single(waiting.RootElement.EnumerateArray()).GetProperty("signalName").GetString());
+    }
 }

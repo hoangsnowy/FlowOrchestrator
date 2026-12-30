@@ -843,6 +843,7 @@ internal sealed partial class FlowOrchestratorEngine
             return false;
         }
 
+        EngineLog.StepSkipped(_logger, skip.StepKey, skip.Reason);
         if (_observabilityOptions.EnableOpenTelemetry)
         {
             _telemetry.StepSkippedCounter.Add(
@@ -1445,6 +1446,8 @@ internal sealed partial class FlowOrchestratorEngine
             return WhenOutcome.TakenByAnotherWorker;
         }
 
+        // Without the values that the clause was compared with: they come from the trigger or from an output, and can be secret. The run page has them.
+        EngineLog.StepSkipped(_logger, skip.StepKey, $"When clause '{trace.Expression}' evaluated to false.");
         whenActivity?.SetTag("flow.when.expression", trace.Expression);
         whenActivity?.SetTag("flow.when.resolved", trace.Resolved);
         whenActivity?.SetTag("flow.when.result", false);

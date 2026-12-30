@@ -20,7 +20,7 @@
 
 ---
 
-> **What's new in 2.0** — **Hangfire becomes an opt-in runtime**: `AddFlowOrchestrator()` ships in `FlowOrchestrator.Core`, so InMemory and Azure Service Bus hosts no longer pull Hangfire in (Hangfire stays a fully supported runtime). **Targets .NET 10 and .NET 11** (hosts on .NET 8/9 stay on 1.34.x). **Redesigned dashboard**: a dense operator view that leads with what needs attention. **Index-backed run search**: SQL Server quick search 88-178 ms → 5-7 ms, PostgreSQL 16-150 ms → 1-3.5 ms, with run-id prefix matching and keyset paging. **Webhook security defaults to `Enforce`.** **Crash recovery by step leases**: a worker killed mid-step no longer leaves its run `Running` for ever — its lease expires and another worker takes the step over, with every late write of the dead attempt fenced off. **Flat `ForEach` cost**: the continuation reads only the changed step's frontier, so store rows read per completion stay at ~4 however long the loop (a 1 000-item loop 850 ms → 62 ms). **Correctness fixes** for failed dispatches, signals sent by disconnecting clients, concurrent `ForEach` completion, workers that die after claiming a step, idempotent retries of a trigger that died before its run started, and racing dashboard retries. Persisted run events and the dead 1.x shims are removed.
+> **What's new in 2.0** — **Hangfire becomes an opt-in runtime**: `AddFlowOrchestrator()` ships in `FlowOrchestrator.Core`, so InMemory and Azure Service Bus hosts no longer pull Hangfire in (Hangfire stays a fully supported runtime). **Targets .NET 10 and .NET 11** (hosts on .NET 8/9 stay on 1.34.x). **Redesigned dashboard**: a dense operator view that leads with what needs attention. **Index-backed run search**: SQL Server quick search 88-178 ms → 5-7 ms, PostgreSQL 16-150 ms → 1-3.5 ms, with run-id prefix matching and keyset paging. **Webhook security defaults to `Enforce`.** **Crash recovery by step leases**: a worker killed mid-step no longer leaves its run `Running` for ever — its lease expires and another worker takes the step over, and the outcome of the dead attempt is discarded. **Flat `ForEach` cost**: the continuation reads only the changed step's frontier, so store rows read per completion stay at ~4 however long the loop (engine work for a 1 000-item loop, measured with the in-memory store: 850 ms → 62 ms). **Correctness fixes** for failed dispatches, signals sent by disconnecting clients, concurrent `ForEach` completion, workers that die after claiming a step, idempotent retries of a trigger that died before its run started, and racing dashboard retries. Persisted run events and the dead 1.x shims are removed.
 >
 > Upgrading from 1.x: read **[Migrating to 2.0](https://hoangsnowy.github.io/FlowOrchestrator/articles/migrating-to-2.0.html)** first — it has a package matrix per runtime, the breaking changes with replacements, and a rollback plan. Full history in the [CHANGELOG](https://github.com/hoangsnowy/FlowOrchestrator/blob/main/CHANGELOG.md).
 
@@ -67,7 +67,7 @@
 | Operational complexity | Low | Low | Low–Medium | High | Medium |
 | Learning curve (.NET dev) | Low | Low | Medium | Medium–High | Medium |
 
-> *FlowOrchestrator deliberately ships fewer features than Temporal or Dapr Workflows. It does not replay. It does not run a separate server. It is for teams that want DAG orchestration inside their existing ASP.NET Core app — alongside Hangfire if they have it, or fully in-process if they do not.*
+> *FlowOrchestrator deliberately ships fewer features than Temporal or Dapr Workflows. It does not replay. It does not run a separate server. It does not retry a failed step on its own: an operator does, or your handler. It is for teams that want DAG orchestration inside their existing ASP.NET Core app — alongside Hangfire if they have it, or fully in-process if they do not.*
 
 *Comparison verified 2026-04-30 against Elsa v3, Temporal .NET SDK v1, Dapr .NET SDK v1. [PRs welcome](https://github.com/hoangsnowy/FlowOrchestrator/pulls) to keep it current.*
 
@@ -80,7 +80,7 @@
 RecurringJob.AddOrUpdate<NightlyOrdersJob>("nightly-orders",
     job => job.RunAsync(), "0 2 * * *");
 // Inside RunAsync: call FetchOrders, then SubmitToWms, then NotifySlack.
-// Error branching, retry-per-step, run history, Gantt view — all on you.
+// Error branching, a way to repeat one step, run history, Gantt view — all on you.
 
 // After — FlowOrchestrator declarative manifest
 public sealed class NightlyOrdersFlow : IFlowDefinition
@@ -100,8 +100,12 @@ public sealed class NightlyOrdersFlow : IFlowDefinition
         }
     };
 }
-// Dashboard, per-step retry, full run history, DAG view — included.
+// Dashboard, a retry button for each step, full run history, DAG view — included.
 ```
+
+> [!IMPORTANT]
+> **Hangfire's automatic retry does not apply to a step.** A step that throws is `Failed` until somebody retries it in the dashboard or through its API, and there is no time limit for a step. Put retries and timeouts into the
+> handler, for example with the resilience handlers of `HttpClient`. See [Errors and Retries](https://hoangsnowy.github.io/FlowOrchestrator/articles/step-handlers.html#errors-and-retries).
 
 And yes — your flows are testable. See [`FlowOrchestrator.Testing`](https://github.com/hoangsnowy/FlowOrchestrator/blob/main/docs/articles/testing.md) for a one-liner test host that runs flows in-process without Hangfire or ASP.NET.
 
@@ -127,7 +131,8 @@ public class OrderWorkflow
 }
 // Requires: Temporal Server (Cassandra / MySQL / PG + Elasticsearch + server cluster)
 
-// FlowOrchestrator — same outcome, runs inside your existing ASP.NET Core app
+// FlowOrchestrator — the same two steps, inside your existing ASP.NET Core app.
+// No automatic retry and no time limit for a step: both belong into the handlers.
 public sealed class OrderFlow : IFlowDefinition
 {
     public Guid Id { get; } = new("a1b2c3d4-0000-0000-0000-000000000002");
@@ -168,7 +173,7 @@ public sealed class OrderFlow : IFlowDefinition
 | ![Graph view of a fan-in flow: three parallel API checks feeding one report step](https://raw.githubusercontent.com/hoangsnowy/FlowOrchestrator/main/docs/assets/dashboard-run-graph.jpg) | ![Overview in the dark theme](https://raw.githubusercontent.com/hoangsnowy/FlowOrchestrator/main/docs/assets/dashboard-overview-dark.jpg) |
 | **Graph** — the run's DAG with per-step status and duration; click a step for its input, output and error. | **Dark theme** — same layout, warm palette. |
 
-Protect it with Basic Auth (`FlowDashboard:BasicAuth`) or role-based access through `FlowDashboardOptions.Authorization`; with neither configured it is read-only outside `Development`. See [Securing the dashboard](https://hoangsnowy.github.io/FlowOrchestrator/articles/dashboard-security.html) and [Dashboard & REST API](https://hoangsnowy.github.io/FlowOrchestrator/articles/dashboard.html).
+Protect it with Basic Auth (`FlowDashboard:BasicAuth`) or role-based access through `FlowDashboardOptions.Authorization`; with neither configured, everybody who can reach it can **read the payloads of all runs** outside `Development`, and change nothing. Configure a login before you deploy. See [Securing the dashboard](https://hoangsnowy.github.io/FlowOrchestrator/articles/dashboard-security.html) and [Dashboard & REST API](https://hoangsnowy.github.io/FlowOrchestrator/articles/dashboard.html).
 
 ---
 
@@ -183,17 +188,18 @@ FlowOrchestrator separates **storage** (where flow definitions and run history l
 | Survives process restart | ✓ (jobs in Hangfire storage) | ✗ (in-memory queue) | ✓ (messages survive in the SB namespace) |
 | Multi-instance horizontal scale | ✓ | ✗ | ✓ (workers compete on the subscription) |
 | Extra infrastructure | Hangfire + SQL Server / PostgreSQL | None | Azure Service Bus namespace (or local emulator) |
-| Best for | Production workloads on .NET infra | Local dev, integration tests, single-node side projects | Cloud-native deployments, multi-region scale-out |
-| Measured trigger throughput | 17 req/s | 63 req/s | 2.5 req/s on the emulator, which throttles — see caveat |
+| Steps at the same time, per host | Hangfire's `WorkerCount` | One | 32 per flow (`MaxConcurrentCallsPerSubscription`) |
+| Best for | Production workloads on .NET infra | Local dev, integration tests, single-node side projects | Cloud-native deployments with several hosts |
+| Measured | Not published: measure your own workload | 63 triggers per second, one host | 1,000 runs in 127 s with three hosts on a real namespace |
 
 > [!NOTE]
-> The throughput row is one measurement of one dimension: HTTP trigger acceptance, 13 flows,
-> 32 concurrent, on one host. The Service Bus number was taken against the **emulator**, with
-> unfiltered subscriptions, and says nothing about a real namespace: the emulator throttles its
-> namespace after about 1,000 operations and the SDK then waits about 13 s, even for a bare sender with no
-> FlowOrchestrator code ([measurements](https://github.com/hoangsnowy/FlowOrchestrator/blob/main/docs/benchmarks/issue-192-servicebus-emulator-throttling-2026-12-23.md),
-> [#192](https://github.com/hoangsnowy/FlowOrchestrator/issues/192)). Benchmark your own workload on
-> your own namespace tier before committing to a runtime for a high-volume ingress.
+> The two numbers measure different things and cannot be compared: the first is how fast a host accepts HTTP triggers, the second how long
+> whole runs take ([Service Bus on a real namespace](https://github.com/hoangsnowy/FlowOrchestrator/blob/main/docs/benchmarks/service-bus-concurrency-2026-12-26.md), handlers
+> that do nothing). Do not measure with the Service Bus **emulator**: it throttles after about 1,000 operations
+> ([measurements](https://github.com/hoangsnowy/FlowOrchestrator/blob/main/docs/benchmarks/issue-192-servicebus-emulator-throttling-2026-12-23.md)). Benchmark your own
+> workload on your own database and namespace tier.
+>
+> The Service Bus runtime needs a connection string; Microsoft Entra ID is not supported yet. The inputs and trigger headers of one step have to fit into one message, which is 256 KB on the Standard tier.
 
 Storage is independent — InMemory storage works only for dev / tests, while SQL Server and PostgreSQL are production-ready under any of the three runtimes.
 
@@ -240,6 +246,15 @@ Which packages a host references, by runtime:
 
 ```csharp
 // Program.cs
+using FlowOrchestrator.Core.Configuration;   // AddStepHandler()
+using FlowOrchestrator.Dashboard;            // AddFlowDashboard(), MapFlowDashboard()
+using FlowOrchestrator.Hangfire;             // UseHangfire()
+using FlowOrchestrator.SqlServer;            // UseSqlServer()
+using Hangfire;
+
+var builder = WebApplication.CreateBuilder(args);
+var connectionString = builder.Configuration.GetConnectionString("FlowOrchestrator")!;
+
 builder.Services.AddHangfire(c => c
     .SetDataCompatibilityLevel(CompatibilityLevel.Version_170)
     .UseSimpleAssemblyNameTypeSerializer()
@@ -258,13 +273,17 @@ builder.Services.AddStepHandler<FetchOrdersStep>("FetchOrders");
 builder.Services.AddStepHandler<SubmitToWmsStep>("SubmitToWms");
 builder.Services.AddFlowDashboard(builder.Configuration); // optional
 
+var app = builder.Build();
 app.UseHangfireDashboard("/hangfire");
 app.MapFlowDashboard("/flows");
+app.Run();
 ```
 
 Define a flow:
 
 ```csharp
+using FlowOrchestrator.Core.Abstractions;
+
 public sealed class OrderFulfillmentFlow : IFlowDefinition
 {
     // Always use a fixed GUID literal — never Guid.NewGuid()
@@ -274,6 +293,7 @@ public sealed class OrderFulfillmentFlow : IFlowDefinition
     {
         Triggers = {
             ["manual"]  = new() { Type = TriggerType.Manual },
+            // Open to everybody who knows the URL: add webhookSecret or a signature before you deploy.
             ["webhook"] = new() { Type = TriggerType.Webhook,
                 Inputs = { ["webhookSlug"] = "order-fulfillment" } }
         },
@@ -286,14 +306,43 @@ public sealed class OrderFulfillmentFlow : IFlowDefinition
 }
 ```
 
-Open `http://localhost:5000/flows` — trigger the flow, watch steps execute in the DAG view, retry any failure.
+And a handler for each step type. The host logs a warning at startup for a type that has none, and such a step fails:
+
+```csharp
+using FlowOrchestrator.Core.Abstractions;
+using FlowOrchestrator.Core.Execution;
+
+public sealed class FetchOrdersStep : IStepHandler
+{
+    // What you return is stored as the output of the step. The dashboard shows it, and later steps can read it.
+    public ValueTask<object?> ExecuteAsync(IExecutionContext context, IFlowDefinition flow, IStepInstance step)
+        => new(new { orders = 3 });
+}
+
+public sealed class SubmitToWmsStep(ILogger<SubmitToWmsStep> logger) : IStepHandler
+{
+    public ValueTask<object?> ExecuteAsync(IExecutionContext context, IFlowDefinition flow, IStepInstance step)
+    {
+        logger.LogInformation("Submitting the orders of run {RunId}", context.RunId);
+        return new(new { submitted = true });
+    }
+}
+```
+
+Open `http://localhost:5000/flows` — trigger the flow, watch steps execute in the DAG view, retry any failure. (Your project may use another port: see `launchSettings.json`.)
 
 ## Quick Start — InMemory (zero infrastructure)
 
-For local development, prototypes, and single-node side projects — no Hangfire server, no database:
+For local development, prototypes, and single-node side projects — no Hangfire server, no database. The flow and the handlers are the ones from above:
 
 ```csharp
-// Program.cs — packages: FlowOrchestrator.Core + FlowOrchestrator.InMemory. No Hangfire anywhere.
+// Program.cs — packages: FlowOrchestrator.Core + .InMemory + .Dashboard. No Hangfire anywhere.
+using FlowOrchestrator.Core.Configuration;
+using FlowOrchestrator.Dashboard;
+using FlowOrchestrator.InMemory;
+
+var builder = WebApplication.CreateBuilder(args);
+
 builder.Services.AddFlowOrchestrator(options =>
 {
     options.UseInMemory();           // storage in-process
@@ -305,10 +354,12 @@ builder.Services.AddStepHandler<FetchOrdersStep>("FetchOrders");
 builder.Services.AddStepHandler<SubmitToWmsStep>("SubmitToWms");
 builder.Services.AddFlowDashboard(builder.Configuration);
 
+var app = builder.Build();
 app.MapFlowDashboard("/flows");
+app.Run();
 ```
 
-All run data is lost on restart — see [Storage Backends](https://hoangsnowy.github.io/FlowOrchestrator/articles/storage.html#in-memory) for the full picture, and [Production Checklist](https://hoangsnowy.github.io/FlowOrchestrator/articles/production-checklist.html) for why this combo is unsuitable for production.
+This runtime runs one step at a time. All run data is lost on restart — see [Storage Backends](https://hoangsnowy.github.io/FlowOrchestrator/articles/storage.html#in-memory) for the full picture, and [Production Checklist](https://hoangsnowy.github.io/FlowOrchestrator/articles/production-checklist.html) for why this combo is unsuitable for production.
 
 For PostgreSQL, see **[📖 Getting Started](https://hoangsnowy.github.io/FlowOrchestrator/articles/getting-started.html)**.
 
@@ -320,6 +371,14 @@ For cloud-native deployments where workers scale horizontally across replicas/re
 
 ```csharp
 // Program.cs — runtime is Azure Service Bus, storage stays in your existing DB.
+using FlowOrchestrator.Core.Configuration;
+using FlowOrchestrator.Dashboard;
+using FlowOrchestrator.ServiceBus;
+using FlowOrchestrator.SqlServer;
+
+var builder = WebApplication.CreateBuilder(args);
+var connectionString = builder.Configuration.GetConnectionString("FlowOrchestrator")!;
+
 builder.Services.AddFlowOrchestrator(options =>
 {
     options.UseSqlServer(connectionString);              // (or UsePostgreSql / UseInMemory)
@@ -332,12 +391,15 @@ builder.Services.AddFlowOrchestrator(options =>
 });
 
 builder.Services.AddStepHandler<FetchOrdersStep>("FetchOrders");
+builder.Services.AddStepHandler<SubmitToWmsStep>("SubmitToWms");
 builder.Services.AddFlowDashboard(builder.Configuration);
 
+var app = builder.Build();
 app.MapFlowDashboard("/flows");
+app.Run();
 ```
 
-Topology — one topic (`flow-steps`) with one subscription per registered flow (SQL filter on `FlowId`); plus one queue (`flow-cron-triggers`) for self-perpetuating cron schedules. The engine's *Dispatch many, Execute once* invariant (dispatch ledger + claim guard) handles Service Bus's at-least-once delivery model — duplicate messages cannot run a step twice.
+Topology — one topic (`flow-steps`) with one subscription per registered flow (SQL filter on `FlowId`); plus one queue (`flow-cron-triggers`) for self-perpetuating cron schedules. The engine's *Dispatch many, Execute once* invariant (dispatch ledger + claim guard) handles Service Bus's at-least-once delivery: a duplicate of a message does not run the step again. A handler can still run more than once after a crash or a database outage, see [Errors and Retries](https://hoangsnowy.github.io/FlowOrchestrator/articles/step-handlers.html#errors-and-retries).
 
 Local development uses the official Microsoft Service Bus emulator. The included [Aspire AppHost](https://github.com/hoangsnowy/FlowOrchestrator/blob/main/FlowOrchestrator.AppHost/Program.cs) wires it via `AddAzureServiceBus("servicebus").RunAsEmulator()`; run with `dotnet run --project ./FlowOrchestrator.AppHost` and the `flow-servicebus` instance comes up on port 5104.
 

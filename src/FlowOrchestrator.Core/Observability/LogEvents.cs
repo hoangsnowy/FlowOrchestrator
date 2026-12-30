@@ -19,7 +19,7 @@ public static class LogEvents
     /// <summary>A run reached a terminal status.</summary>
     public static readonly EventId RunCompleted = new(1001, nameof(RunCompleted));
 
-    /// <summary>A run failed and was not recovered.</summary>
+    /// <summary>Reserved; nothing logs it. A run that failed is <see cref="RunCompleted"/>, with its status and as a warning.</summary>
     public static readonly EventId RunFailed = new(1002, nameof(RunFailed));
 
     /// <summary>A run start could not be persisted to the run store. Engine continues; log is informational.</summary>
@@ -50,16 +50,16 @@ public static class LogEvents
     /// </summary>
     public static readonly EventId StaleReservationRunCompletionFailed = new(1014, nameof(StaleReservationRunCompletionFailed));
 
-    /// <summary>A step transitioned to <c>Running</c>.</summary>
+    /// <summary>A step transitioned to <c>Running</c>. Logged as debug.</summary>
     public static readonly EventId StepStarted = new(2000, nameof(StepStarted));
 
-    /// <summary>A step completed without error.</summary>
+    /// <summary>A step completed without error. Logged as debug.</summary>
     public static readonly EventId StepCompleted = new(2001, nameof(StepCompleted));
 
     /// <summary>A step handler threw or returned a failed result.</summary>
     public static readonly EventId StepFailed = new(2002, nameof(StepFailed));
 
-    /// <summary>A step was skipped because of a false <c>When</c> clause or unmet <c>RunAfter</c>.</summary>
+    /// <summary>A step was skipped because of a false <c>When</c> clause or unmet <c>RunAfter</c>. Logged as debug.</summary>
     public static readonly EventId StepSkipped = new(2003, nameof(StepSkipped));
 
     /// <summary>A step returned <c>Pending</c> and was rescheduled (poll loop).</summary>
@@ -77,7 +77,7 @@ public static class LogEvents
     /// <summary>A skipped-step record could not be persisted. Engine continues; log is informational.</summary>
     public static readonly EventId StepSkipTrackingFailed = new(2008, nameof(StepSkipTrackingFailed));
 
-    /// <summary>A step was enqueued onto the runtime adapter (Hangfire, channel, queue).</summary>
+    /// <summary>A step was enqueued onto the runtime adapter (Hangfire, channel, queue). Logged as debug.</summary>
     public static readonly EventId DispatchEnqueued = new(3000, nameof(DispatchEnqueued));
 
     /// <summary>A best-effort dispatch annotation failed. Engine continues; log is informational.</summary>

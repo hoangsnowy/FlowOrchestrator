@@ -56,7 +56,8 @@ public sealed class HangfireScheduledTriggerTests
         Assert.Equal(3, keys.Distinct().Count());
         Assert.All(_started, c => Assert.Equal("Cron", c.Trigger.Type));
         Assert.Equal(["7", "7", "7", "8"], _started.Select(c => c.JobId));
-        Assert.Equal(4, _started.Select(c => c.RunId).Distinct().Count());
+        // No id of its own: the engine makes a new one for each, and closes a run that fails before its first step only when it has.
+        Assert.All(_started, c => Assert.Equal(Guid.Empty, c.RunId));
     }
 
     [Theory]

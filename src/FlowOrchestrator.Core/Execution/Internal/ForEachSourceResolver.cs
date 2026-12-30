@@ -62,6 +62,11 @@ internal static class ForEachSourceResolver
             return [];
         }
 
+        if (source is HeaderItems header)
+        {
+            return header.ToList();
+        }
+
         if (source is JsonElement element)
         {
             if (element.ValueKind != JsonValueKind.Array)
@@ -99,6 +104,25 @@ internal static class ForEachSourceResolver
     }
 
     /// <summary>
+    /// Says what a source is that is not a list of items, such as a payload field that holds one object, or an expression with a typing error, which stays the text it is.
+    /// </summary>
+    /// <param name="source">The resolved iteration source.</param>
+    /// <returns>The kind of the value; <see langword="null"/> for a list, and for nothing at all, which is a loop without iterations.</returns>
+    public static string? DescribeIfNotAList(object? source) => source switch
+    {
+        HeaderItems header => header.IsList ? null : "a text",
+        null or JsonElement { ValueKind: JsonValueKind.Array or JsonValueKind.Null or JsonValueKind.Undefined } => null,
+        JsonElement { ValueKind: JsonValueKind.String } json when string.IsNullOrWhiteSpace(json.GetRawText().Trim('"')) => null,
+        JsonElement { ValueKind: JsonValueKind.String } => "a text",
+        JsonElement { ValueKind: JsonValueKind.Object } => "an object",
+        JsonElement => "a single value",
+        string text when string.IsNullOrWhiteSpace(text) => null,
+        string => "a text",
+        System.Collections.IEnumerable => null,
+        _ => "a single value",
+    };
+
+    /// <summary>
     /// Materialises the single item at <paramref name="index"/> without building the whole list.
     /// </summary>
     /// <param name="source">The resolved iteration source (a <see cref="JsonElement"/> array, a list, or any enumerable).</param>
@@ -118,6 +142,11 @@ internal static class ForEachSourceResolver
         if (source is null || index < 0)
         {
             return false;
+        }
+
+        if (source is HeaderItems header)
+        {
+            return header.TryGetItemAt(index, out item);
         }
 
         if (source is JsonElement element)
@@ -316,7 +345,7 @@ internal static class ForEachSourceResolver
 
         if (headerName is not null)
         {
-            resolved = headers is not null && headers.TryGetValue(headerName, out var value) ? value : null;
+            resolved = headers is not null && headers.TryGetValue(headerName, out var value) ? new HeaderItems(value) : null;
             return true;
         }
 

@@ -45,7 +45,9 @@ public sealed class PaymentEventFlow : IFlowDefinition
                 Type = TriggerType.Webhook,
                 Inputs = new Dictionary<string, object?>
                 {
-                    ["webhookSlug"] = "payment-event"
+                    ["webhookSlug"] = "payment-event",
+                    // The host asks every unsigned webhook for a timestamp header (UseReplayProtection in Program.cs); curl sends none.
+                    ["webhookReplayToleranceSeconds"] = 0,
                     // Uncomment to require X-Webhook-Key header from the payment gateway:
                     // ["webhookSecret"] = "payment-gateway-secret"
                 }

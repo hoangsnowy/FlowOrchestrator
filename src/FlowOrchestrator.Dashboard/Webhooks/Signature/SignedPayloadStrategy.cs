@@ -31,7 +31,7 @@ public enum SignedPayloadStrategy
 
     /// <summary>
     /// Sign <c>{messageId}.{timestamp}.{body}</c>; uses the configured delimiter (default '.'). The message id comes
-    /// from <see cref="WebhookSignatureSpec.MessageIdHeaderName"/>. Standard Webhooks (Svix).
+    /// from <see cref="WebhookSignatureSpec.MessageIdHeaderName"/>. Standard Webhooks, and Svix.
     /// </summary>
     /// <remarks>
     /// Both the timestamp and the message id are covered by the digest, so a verified delivery hands them to

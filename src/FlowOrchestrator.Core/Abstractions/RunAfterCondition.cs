@@ -22,7 +22,7 @@ public sealed class RunAfterCondition : IEnumerable<StepStatus>
 {
     /// <summary>
     /// The set of predecessor statuses that satisfy this gate. <see langword="null"/> or empty
-    /// means the gate is purely expression-based and any predecessor status is accepted.
+    /// means that the predecessor may end in any way; the step still waits until it has ended.
     /// </summary>
     public StepStatus[]? Statuses { get; set; }
 
@@ -47,9 +47,17 @@ public sealed class RunAfterCondition : IEnumerable<StepStatus>
     public static implicit operator RunAfterCondition(StepStatus[] statuses)
         => new() { Statuses = statuses };
 
-    /// <summary>Returns <see langword="true"/> when <paramref name="status"/> is allowed by <see cref="Statuses"/> (or there is no status gate).</summary>
+    /// <summary>Whether a predecessor with <paramref name="status"/> satisfies this gate.</summary>
+    /// <param name="status">The status the predecessor has now.</param>
+    /// <returns><see langword="true"/> for one of <see cref="Statuses"/>; without any, for every status in which a step has ended.</returns>
+    /// <remarks>
+    /// Without statuses, <c>Pending</c> and <c>Running</c> are no answer yet. The graph is also evaluated while the predecessor is at work, when a host starts or
+    /// another step ends; a step let through then ran too early, or its <see cref="When"/> clause read an output that was not there and skipped it for good.
+    /// </remarks>
     public bool AcceptsStatus(StepStatus status)
-        => Statuses is null || Statuses.Length == 0 || Array.IndexOf(Statuses, status) >= 0;
+        => Statuses is { Length: > 0 } statuses
+            ? Array.IndexOf(statuses, status) >= 0
+            : status is StepStatus.Succeeded or StepStatus.Failed or StepStatus.Skipped;
 
     /// <inheritdoc/>
     public IEnumerator<StepStatus> GetEnumerator()

@@ -35,6 +35,7 @@ internal sealed class LifecycleAnnouncer
     /// <param name="status">The status.</param>
     public ValueTask RunCompletedAsync(Guid runId, string status)
     {
+        EngineLog.RunCompleted(_logger, EngineLog.LevelOfEnd(status), runId, status);
         _telemetry?.RunCompletedCounter.Add(1, new KeyValuePair<string, object?>("status", status));
         return PublishAsync(new RunCompletedEvent { RunId = runId, Status = status }, CancellationToken.None);
     }
@@ -44,7 +45,10 @@ internal sealed class LifecycleAnnouncer
     /// <param name="loopKey">Runtime key of the loop.</param>
     /// <param name="status">Succeeded, or Skipped for a loop that a deploy has removed.</param>
     public ValueTask LoopCompletedAsync(Guid runId, string loopKey, StepStatus status)
-        => PublishAsync(new StepCompletedEvent { RunId = runId, StepKey = loopKey, Status = status.ToString() }, CancellationToken.None);
+    {
+        EngineLog.StepCompleted(_logger, loopKey, status);
+        return PublishAsync(new StepCompletedEvent { RunId = runId, StepKey = loopKey, Status = status.ToString() }, CancellationToken.None);
+    }
 
     /// <summary>
     /// Publishes <paramref name="evt"/> through <see cref="IFlowEventNotifier"/>, swallowing every

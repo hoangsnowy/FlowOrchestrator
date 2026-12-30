@@ -345,21 +345,21 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
     internal const string RunSearchIndexStateSql = """
         SELECT i.indisvalid FROM pg_index AS i
         JOIN pg_class AS c ON c.oid = i.indexrelid
-        WHERE c.relname = 'ix_flow_runs_run_search_trgm' AND c.relnamespace = to_regnamespace(current_schema())
+        WHERE c.relname = 'ix_flow_runs_run_search_trgm' AND c.relnamespace = to_regnamespace(quote_ident(current_schema()))
         """;
 
     /// <summary>No row when the open-step index does not exist; otherwise its <c>pg_index.indisvalid</c>.</summary>
     internal const string OpenStepIndexStateSql = """
         SELECT i.indisvalid FROM pg_index AS i
         JOIN pg_class AS c ON c.oid = i.indexrelid
-        WHERE c.relname = 'ix_flow_steps_run_id_open' AND c.relnamespace = to_regnamespace(current_schema())
+        WHERE c.relname = 'ix_flow_steps_run_id_open' AND c.relnamespace = to_regnamespace(quote_ident(current_schema()))
         """;
 
     /// <summary>No row when index <c>@index</c> does not exist; otherwise its <c>pg_index.indisvalid</c>.</summary>
     private const string IndexStateSql = """
         SELECT i.indisvalid FROM pg_index AS i
         JOIN pg_class AS c ON c.oid = i.indexrelid
-        WHERE c.relname = @index AND c.relnamespace = to_regnamespace(current_schema())
+        WHERE c.relname = @index AND c.relnamespace = to_regnamespace(quote_ident(current_schema()))
         """;
 
     /// <summary>
@@ -428,8 +428,8 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
     private partial void LogPinColumnsWaiting(string reason);
 
     // Every CREATE INDEX / ADD COLUMN below goes through EnsureIndex / EnsureColumn: see EnsureIndex for why a
-    // plain IF NOT EXISTS is not enough. CREATE TABLE IF NOT EXISTS takes no lock on an existing table.
-    internal static readonly string MigrationSql = $"""
+    // plain IF NOT EXISTS is not enough. The tables are guarded by GuardTables.
+    internal static readonly string MigrationSql = GuardTables($"""
         CREATE TABLE IF NOT EXISTS flow_definitions (
             id            UUID         NOT NULL PRIMARY KEY,
             name          VARCHAR(256) NOT NULL,
@@ -683,7 +683,7 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
             PRIMARY KEY (run_id, step_key)
         );
         {EnsureIndex("flow_step_parks", "ix_flow_step_parks_next_attempt_at", "(next_attempt_at)")}
-        """;
+        """);
 
     /// <summary>
     /// The columns 2.2 adds to tables of earlier versions. Not part of <see cref="MigrationSql"/>: adding a column needs the whole table for a moment,
@@ -748,6 +748,21 @@ public sealed partial class PostgreSqlFlowOrchestratorMigrator : IHostedService,
         {EnsureIndex("flow_steps", "ix_flow_steps_error_message_trgm", "USING gin (error_message gin_trgm_ops)")}
         {EnsureIndex("flow_steps", "ix_flow_steps_output_json_trgm", "USING gin (output_json gin_trgm_ops)")}
         """;
+
+    /// <summary>Puts each <c>CREATE TABLE</c> of a script into a <c>DO</c> block that runs it only when there is no such table.</summary>
+    /// <param name="script">The script; a table ends with a line that holds only <c>);</c>.</param>
+    /// <returns>The script with guarded tables.</returns>
+    /// <remarks>
+    /// <c>CREATE TABLE IF NOT EXISTS</c> needs the <c>CREATE</c> right on the schema also when the table is there: PostgreSQL checks the right first. An account that only
+    /// reads and writes could not start a host then, although there was nothing to create.
+    /// It asks for the table in the schema that <c>CREATE TABLE</c> writes to, the first of <c>search_path</c>. Another installation can have tables of the same name in a later one.
+    /// </remarks>
+    private static string GuardTables(string script)
+        => System.Text.RegularExpressions.Regex.Replace(
+            script,
+            @"CREATE TABLE IF NOT EXISTS (\w+) \(.*?^\s*\);",
+            static table => $"DO $$\nBEGIN\n    IF to_regclass(quote_ident(current_schema()) || '.{table.Groups[1].Value}') IS NULL THEN\n        {table.Value}\n    END IF;\nEND\n$$;",
+            System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.Multiline);
 
     /// <summary>
     /// A <c>DO</c> block that creates <paramref name="index"/> on <paramref name="table"/> only when no relation

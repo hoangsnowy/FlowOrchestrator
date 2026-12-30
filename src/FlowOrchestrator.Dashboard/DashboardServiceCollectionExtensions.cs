@@ -230,6 +230,12 @@ public static partial class DashboardServiceCollectionExtensions
     /// <param name="basePath">URL prefix for all dashboard routes; defaults to <c>/flows</c>.</param>
     public static IEndpointRouteBuilder MapFlowDashboard(this IEndpointRouteBuilder endpoints, string basePath = "/flows")
     {
+        // Asked, not resolved: a store of the host may be scoped.
+        if (endpoints.ServiceProvider.GetService<IServiceProviderIsService>()?.IsService(typeof(WebhookSecurityPipeline)) == false)
+            throw new InvalidOperationException(
+                "MapFlowDashboard() needs the services of the dashboard. Call builder.Services.AddFlowDashboard(builder.Configuration) before the application is built; "
+                + "without it webhooks would skip their gates, and Basic Auth would not be read from the configuration.");
+
         var options = endpoints.ServiceProvider
                           .GetService<IOptions<FlowDashboardOptions>>()?.Value
                       ?? new FlowDashboardOptions();
@@ -257,10 +263,15 @@ public static partial class DashboardServiceCollectionExtensions
             && Microsoft.Extensions.Hosting.HostEnvironmentEnvExtensions.IsDevelopment(environment);
         ValidateAndReportAccessConfiguration(endpoints.ServiceProvider, options, environment, isDevelopment);
         ValidateWebhookSignatureSchemes(endpoints.ServiceProvider, options.WebhookSecurity);
+        ValidateWebhookProtection(endpoints.ServiceProvider, options.WebhookSecurity);
         group.AddEndpointFilter(new Security.DashboardAccessFilter(
             options,
             basePath,
             Security.DashboardAccess.ForAnonymous(options, isDevelopment)));
+
+        // Inside the access filter: it knows the user, and what it refuses has changed nothing.
+        group.AddEndpointFilter(new Security.OperatorAuditFilter(
+            endpoints.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger("FlowOrchestrator.Dashboard.Audit")));
 
         // Who the SPA is talking to, and whether it may show state-changing actions.
         group.MapGet("/api/me", (HttpContext http) =>
@@ -420,8 +431,8 @@ public static partial class DashboardServiceCollectionExtensions
 
             var ctx = new TriggerContext
             {
-                RunId = Guid.NewGuid(),
                 Flow = flow,
+                PrincipalId = UserOf(http),
                 Trigger = new Trigger("manual", "Manual", body, headers)
             };
             // Honour the engine's outcome rather than reporting the caller-side run id
@@ -458,8 +469,7 @@ public static partial class DashboardServiceCollectionExtensions
             ingressActivity?.SetTag("flow.webhook.slug_or_id", idOrSlug);
             Core.Abstractions.IFlowDefinition? flow = null;
             string? triggerKey = null;
-            string? expectedSecret = null;
-            IDictionary<string, object?>? triggerInputs = null;
+            IDictionary<string, object?>? declaredInputs = null;
 
             if (Guid.TryParse(idOrSlug, out var flowId))
             {
@@ -471,9 +481,7 @@ public static partial class DashboardServiceCollectionExtensions
                     if (webhookTrigger.Key is not null)
                     {
                         triggerKey = webhookTrigger.Key;
-                        triggerInputs = webhookTrigger.Value?.Inputs;
-                        if (webhookTrigger.Value?.Inputs.TryGetValue("webhookSecret", out var secretObj) == true && secretObj is string s)
-                            expectedSecret = s;
+                        declaredInputs = webhookTrigger.Value?.Inputs;
                     }
                 }
             }
@@ -490,9 +498,7 @@ public static partial class DashboardServiceCollectionExtensions
                         {
                             flow = f;
                             triggerKey = key;
-                            triggerInputs = meta.Inputs;
-                            if (meta.Inputs.TryGetValue("webhookSecret", out var secretObj) && secretObj is string sec)
-                                expectedSecret = sec;
+                            declaredInputs = meta.Inputs;
                             break;
                         }
                     }
@@ -508,8 +514,10 @@ public static partial class DashboardServiceCollectionExtensions
             }
 
             var record = await store.GetByIdAsync(flow.Id);
+            var pipeline = http.RequestServices.GetService<WebhookSecurityPipeline>();
             if (record is not null && !record.IsEnabled)
             {
+                pipeline?.CountTurnedAway(flow.Id, triggerKey, "flow_disabled", WebhookLog.FlowDisabled);
                 http.Response.StatusCode = StatusCodes.Status403Forbidden;
                 await WriteJsonAsync(http.Response,new { error = "Flow is disabled." });
                 return;
@@ -524,6 +532,7 @@ public static partial class DashboardServiceCollectionExtensions
 
             if (buffered.Status == WebhookRequestBuffer.BufferStatus.TooLarge)
             {
+                pipeline?.CountTurnedAway(flow.Id, triggerKey, "payload_too_large", (log, id, key) => WebhookLog.PayloadTooLarge(log, id, key, http.Request.ContentLength ?? -1, maxBodyBytes));
                 http.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
                 await WriteJsonAsync(http.Response, new { error = $"Webhook payload exceeds the configured cap of {maxBodyBytes} bytes." });
                 return;
@@ -548,16 +557,16 @@ public static partial class DashboardServiceCollectionExtensions
             // Run the webhook security pipeline (signature verification today;
             // replay / rate-limit / IP allowlist plug into the same gate chain
             // in later phases).
-            var pipeline = http.RequestServices.GetService<WebhookSecurityPipeline>();
+            var triggerInputs = WebhookTriggerInputs.Read(flow.Id, triggerKey, declaredInputs ?? new Dictionary<string, object?>());
+            var expectedSecret = WebhookTriggerInputs.GetText(triggerInputs, "webhookSecret");
             var signatureVerified = false;
             Webhooks.Replay.WebhookReplayRegistration? replayRegistration = null;
             // The pipeline's "accepted" log row is held until the legacy key check below has run, so a delivery
             // refused there is logged as the rejection it is, never as accepted.
             var acceptance = new WebhookSecurityPipeline.DeferredAcceptance();
-            if (pipeline is not null && triggerInputs is not null)
+            if (pipeline is not null)
             {
-                var inputsRo = (IReadOnlyDictionary<string, object?>)new Dictionary<string, object?>(triggerInputs, StringComparer.OrdinalIgnoreCase);
-                var verdict = await pipeline.EvaluateDeferringAcceptanceAsync(http, flow.Id, triggerKey, inputsRo, buffered.Bytes, headers, buffered.FormFields, acceptance, http.RequestAborted);
+                var verdict = await pipeline.EvaluateDeferringAcceptanceAsync(http, flow.Id, triggerKey, triggerInputs, buffered.Bytes, headers, buffered.FormFields, acceptance, http.RequestAborted);
                 if (verdict.Decision == WebhookSecurityPipeline.Decision.Reject)
                 {
                     http.Response.StatusCode = verdict.StatusCode;
@@ -583,20 +592,26 @@ public static partial class DashboardServiceCollectionExtensions
                 // Skipped when a signature scheme verified the request: webhookSecret is then the
                 // legacy alias of the HMAC key, and the publisher (GitHub, Stripe, …) never sends it
                 // back as X-Webhook-Key, so demanding it would reject every correctly signed delivery.
-                if (!string.IsNullOrEmpty(expectedSecret) && !signatureVerified)
+                // A webhookSecret without a value refuses everybody: the trigger was meant to be protected.
+                var hostVerifiers = http.RequestServices.GetService<WebhookCustomVerifierRegistry>();
+                var checksSignatures = dashboardOpts?.WebhookSecurity.EnforcementMode != WebhookEnforcementMode.Off;
+                var secretIsMissing = WebhookTriggerInputs.HasSecretWithoutValue(triggerInputs, checksSignatures, hostVerifiers);
+                if ((expectedSecret is not null || secretIsMissing) && !signatureVerified)
                 {
                     var providedKey = http.Request.Headers["X-Webhook-Key"].FirstOrDefault()
                         ?? http.Request.Headers["Authorization"].FirstOrDefault()?.Replace("Bearer ", "", StringComparison.OrdinalIgnoreCase).Trim();
-                    if (string.IsNullOrEmpty(providedKey) || !SecureEquals(providedKey, expectedSecret))
+                    if (string.IsNullOrEmpty(providedKey) || expectedSecret is null || !SecureEquals(providedKey, expectedSecret))
                     {
                         var keyLogger = http.RequestServices.GetService<ILoggerFactory>()?.CreateLogger("FlowOrchestrator.Webhook");
-                        if (keyLogger is not null)
+                        if (secretIsMissing)
+                            pipeline?.ReportMisconfigured(flow.Id, triggerKey, WebhookTriggerInputs.DescribeUncheckedKey(triggerInputs, checksSignatures, hostVerifiers)!);
+                        else if (keyLogger is not null)
                             WebhookLog.SecretInvalid(keyLogger, flow.Id, triggerKey);
                         if (pipeline is not null)
                         {
                             // "secret_invalid" is the reason the webhook_rejected_total metric documents for this check.
                             await pipeline.RecordRejectionAfterPipelineAsync(
-                                http, flow.Id, triggerKey, "secret_invalid",
+                                http, flow.Id, triggerKey, secretIsMissing ? WebhookTriggerInputs.SecretMissingReason : "secret_invalid",
                                 StatusCodes.Status401Unauthorized, buffered.Bytes, headers, acceptance);
                         }
                         http.Response.StatusCode = StatusCodes.Status401Unauthorized;
@@ -609,7 +624,6 @@ public static partial class DashboardServiceCollectionExtensions
 
                 ctx = new TriggerContext
                 {
-                    RunId = Guid.NewGuid(),
                     Flow = flow,
                     Trigger = new Trigger(triggerKey, TriggerType.Webhook.ToString(), buffered.Parsed, headers)
                 };
@@ -782,7 +796,7 @@ public static partial class DashboardServiceCollectionExtensions
             // register them (see CLAUDE.md, "DI parameters that integration tests don't register").
             var options = http.RequestServices.GetService<IOptions<FlowDashboardOptions>>()?.Value ?? new FlowDashboardOptions();
             var clock = http.RequestServices.GetService<TimeProvider>() ?? TimeProvider.System;
-            var request = RunListRequest.Parse(http.Request.Query, options, clock.GetUtcNow());
+            var request = RunListRequest.Parse(http.Request.Query, options, clock.GetUtcNow(), mayReadStepPayloads: CanOperate(http));
 
             if (!request.IsPlainListing)
             {
@@ -961,7 +975,8 @@ public static partial class DashboardServiceCollectionExtensions
                 ? Math.Max(1, parsedTake)
                 : 200;
 
-            var timeline = FlowRunTimeline.Build(run);
+            // The timeline repeats the error of each attempt, so viewers get it from the masked run.
+            var timeline = FlowRunTimeline.Build(CanOperate(http) ? run : Security.ManifestSecretRedactor.Redacted(run));
             IReadOnlyList<FlowEventRecord> page = skip == 0 && take >= timeline.Count
                 ? timeline
                 : timeline.Skip(skip).Take(take).ToArray();
@@ -1132,6 +1147,50 @@ public static partial class DashboardServiceCollectionExtensions
             await WriteJsonAsync(http.Response,new { success = true, message = $"Step '{stepKey}' retry enqueued." });
         });
 
+        // The signals a run waits for. The name of one can be an expression, or left out, and the inputs of the step show it as it is written: only the waiter has the real one.
+        // One point read for each parked WaitForSignal step; ?stepKey= looks at one step only.
+        // A viewer gets the names that the manifest of the run has as a text, and an approver the name of each signal that they may send. The value of an expression comes from the payload or an output,
+        // where it is masked for the others.
+        group.MapGet("/api/runs/{runId:guid}/signals", async (HttpContext http, IFlowRunStore runStore, Guid runId) =>
+        {
+            var run = await runStore.GetRunDetailAsync(runId);
+            if (run is null)
+            {
+                http.Response.StatusCode = StatusCodes.Status404NotFound;
+                await WriteJsonAsync(http.Response, new { error = "Run not found." });
+                return;
+            }
+
+            string? stepKey = http.Request.Query.TryGetValue("stepKey", out var wanted) ? wanted.ToString() : null;
+            var waiting = new List<object>();
+            RunManifest? manifest = null;
+            if (http.RequestServices.GetService<IFlowSignalStore>() is { } signalStore)
+            {
+                var parked = (run.Steps ?? []).Where(step =>
+                    string.Equals(step.StepType, WaitForSignalHandler.StepTypeName, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(step.Status, nameof(StepStatus.Pending), StringComparison.OrdinalIgnoreCase)
+                    && (stepKey is null || string.Equals(step.StepKey, stepKey, StringComparison.Ordinal)));
+                foreach (var step in parked)
+                {
+                    var waiter = await signalStore.GetWaiterAsync(runId, step.StepKey, http.RequestAborted);
+                    if (waiter is not { DeliveredAt: null })
+                        continue;
+
+                    var isShown = CanOperate(http);
+                    if (!isShown)
+                    {
+                        var registry = http.RequestServices.GetService<FlowRegistry>() ?? FlowRegistry.Empty;
+                        manifest ??= await ResolveRunManifestAsync(http, registry, runId, run.FlowId);
+                        isShown = await MayReadSignalNameAsync(http, registry, run.FlowId, manifest, waiter, options.Authorization.UnregisteredFlowSignals);
+                    }
+
+                    waiting.Add(new { stepKey = step.StepKey, signalName = isShown ? waiter.SignalName : Security.ManifestSecretRedactor.Mask, waitingSince = waiter.CreatedAt, expiresAt = waiter.ExpiresAt });
+                }
+            }
+
+            await WriteJsonAsync(http.Response, waiting);
+        });
+
         // Per-signal authorization. The access filter lets every signed-in identity through to this endpoint
         // (PerSignalAuthorizationMetadata) and the endpoint decides, before any durable write:
         //   - a restricted signal (its WaitForSignal step declares allowedRoles / authorizationPolicy) needs an
@@ -1227,11 +1286,22 @@ public static partial class DashboardServiceCollectionExtensions
                 return;
             }
 
+            // Stored with the waiter and handed to the step, so it has the same cap as the payload of a trigger.
+            var maxBodyBytes = ResolveMaxBodyBytes(http);
+            if (await TryReadBodyAsync(http.Request, maxBodyBytes) is not { } content)
+            {
+                http.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+                await WriteJsonAsync(http.Response, new { error = $"Request body exceeds the configured cap of {maxBodyBytes} bytes." });
+                return;
+            }
+
             string body;
-            using (var reader = new StreamReader(http.Request.Body, Encoding.UTF8))
+            using (content)
+            using (var reader = new StreamReader(content, Encoding.UTF8))
             {
                 body = await reader.ReadToEndAsync();
             }
+
             if (string.IsNullOrWhiteSpace(body))
             {
                 body = "{}";
@@ -1329,8 +1399,8 @@ public static partial class DashboardServiceCollectionExtensions
             var triggerKey = string.IsNullOrWhiteSpace(run.TriggerKey) ? "manual" : run.TriggerKey!;
             var ctx = new TriggerContext
             {
-                RunId = Guid.NewGuid(),
                 Flow = flow,
+                PrincipalId = UserOf(http),
                 Trigger = new Trigger(triggerKey, triggerKey, data, rehydratedHeaders),
                 SourceRunId = runId  // lineage — links the new run back to the one being re-run
             };
@@ -1401,6 +1471,20 @@ public static partial class DashboardServiceCollectionExtensions
             var states = await scheduleStateStore.GetAllAsync();
             var stateLookup = states.ToDictionary(s => s.JobId, StringComparer.Ordinal);
 
+            // Up to 2.3 a row could be written under an id with an upper-case GUID. Whether it is that of the job, the store knows: SQL Server finds it under the right id, too, PostgreSQL does not.
+            var spellings = stateLookup.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var jobId in recurringJobs.Select(j => j.Id).Where(id => !stateLookup.ContainsKey(id) && spellings.Contains(id)).ToList())
+            {
+                var found = await scheduleStateStore.GetAsync(jobId);
+                if (found is not null)
+                {
+                    stateLookup[jobId] = found;
+                }
+            }
+
+            // Without PersistOverrides an override lasts until the host restarts, and its row is left over then.
+            var persistsOverrides = PersistsOverrides(http);
+
             var activeJobs = recurringJobs
                 .Where(j => j.Id.StartsWith(RecurringTriggerJobId.Prefix, StringComparison.Ordinal))
                 .Select(j =>
@@ -1408,7 +1492,11 @@ public static partial class DashboardServiceCollectionExtensions
                     RecurringTriggerJobId.TryParse(j.Id, out var flowId, out var triggerKey);
                     flowLookup.TryGetValue(flowId, out var flow);
                     stateLookup.TryGetValue(j.Id, out var state);
-                    var cron = string.IsNullOrWhiteSpace(state?.CronOverride) ? j.Cron : state!.CronOverride!;
+                    // On Service Bus a host knows the cron of a job only as far as it was told: another host may have taken the change.
+                    var cron = !persistsOverrides ? j.Cron
+                        : !string.IsNullOrWhiteSpace(state?.CronOverride) ? state.CronOverride
+                        : flow?.ManifestJson is { } json && ExtractCronExpression(json, triggerKey) is { } manifestCron ? manifestCron
+                        : j.Cron;
                     return new
                     {
                         jobId = j.Id,
@@ -1435,7 +1523,7 @@ public static partial class DashboardServiceCollectionExtensions
                 flowId = s.FlowId,
                 flowName = s.FlowName,
                 triggerKey = s.TriggerKey,
-                cron = s.CronOverride ?? "",
+                cron = s.CronOverride ?? (flowLookup.TryGetValue(s.FlowId, out var flow) && flow.ManifestJson is { } manifest ? ExtractCronExpression(manifest, s.TriggerKey) : null) ?? "",
                 nextExecution = default(DateTime?),
                 lastExecution = default(DateTime?),
                 // Casts to string? are load-bearing for NRT — keep anonymous-type member shape
@@ -1454,6 +1542,7 @@ public static partial class DashboardServiceCollectionExtensions
 
         group.MapPost("/api/schedules/{jobId}/trigger", async (HttpContext http, IRecurringTriggerDispatcher triggerDispatcher, IFlowScheduleStateStore scheduleStateStore, string jobId) =>
         {
+            TryParseJobId(ref jobId, out _, out _);
             try
             {
                 var state = await scheduleStateStore.GetAsync(jobId);
@@ -1473,9 +1562,14 @@ public static partial class DashboardServiceCollectionExtensions
             }
         });
 
+        // One change of a schedule after the other: each reads the stored state, writes it, tells the runtime, and may put it back.
+        // Many gates, picked by the id of the job, so that a runtime that hangs over one schedule hardly ever keeps an operator from pausing another one.
+        var scheduleGates = Array.ConvertAll(new SemaphoreSlim[64], static _ => new SemaphoreSlim(1, 1));
+
         group.MapPost("/api/schedules/{jobId}/pause", async (HttpContext http, IRecurringTriggerDispatcher triggerDispatcher, IFlowStore store, IFlowScheduleStateStore scheduleStateStore, string jobId) =>
         {
-            if (!RecurringTriggerJobId.TryParse(jobId, out var flowId, out var triggerKey))
+            var sentId = jobId;
+            if (!TryParseJobId(ref jobId, out var flowId, out var triggerKey))
             {
                 http.Response.StatusCode = StatusCodes.Status400BadRequest;
                 await WriteJsonAsync(http.Response,new { error = "Invalid job ID format." });
@@ -1484,10 +1578,8 @@ public static partial class DashboardServiceCollectionExtensions
 
             var flow = await store.GetByIdAsync(flowId);
             var flowName = flow?.Name ?? "Unknown";
+            using var turn = await EnterAsync(scheduleGates, jobId, http.RequestAborted);
             var existing = await scheduleStateStore.GetAsync(jobId);
-            var cron = existing?.CronOverride
-                ?? (flow?.ManifestJson is not null ? ExtractCronExpression(flow.ManifestJson, triggerKey) : null)
-                ?? "";
 
             await scheduleStateStore.SaveAsync(new FlowScheduleState
             {
@@ -1496,15 +1588,22 @@ public static partial class DashboardServiceCollectionExtensions
                 FlowName = flowName,
                 TriggerKey = triggerKey,
                 IsPaused = true,
-                CronOverride = string.IsNullOrWhiteSpace(cron) ? null : cron
+                CronOverride = OverrideOf(await CurrentCronAsync(http, jobId) ?? existing?.CronOverride, flow?.ManifestJson, triggerKey)
             });
+            // When the runtime fails here, the schedule stays stored as paused. It can have removed the job all the same, and the page shows a schedule without a job only when it is paused.
             triggerDispatcher.Remove(jobId);
+            if (!string.Equals(sentId, jobId, StringComparison.Ordinal))
+            {
+                // Up to 2.3 an id in upper case made a job of its own, which Hangfire keeps. The page still lists it, and this is how to stop it.
+                triggerDispatcher.Remove(sentId);
+            }
+
             await WriteJsonAsync(http.Response,new { success = true, message = $"Job '{jobId}' paused." });
         });
 
         group.MapPost("/api/schedules/{jobId}/resume", async (HttpContext http, IRecurringTriggerDispatcher triggerDispatcher, IFlowStore store, IFlowScheduleStateStore scheduleStateStore, string jobId) =>
         {
-            if (!RecurringTriggerJobId.TryParse(jobId, out var flowId, out var triggerKey))
+            if (!TryParseJobId(ref jobId, out var flowId, out var triggerKey))
             {
                 http.Response.StatusCode = StatusCodes.Status400BadRequest;
                 await WriteJsonAsync(http.Response,new { error = "Invalid job ID format." });
@@ -1519,12 +1618,13 @@ public static partial class DashboardServiceCollectionExtensions
                 return;
             }
 
+            using var turn = await EnterAsync(scheduleGates, jobId, http.RequestAborted);
             var existing = await scheduleStateStore.GetAsync(jobId);
 
             // An override persisted by an older version may not parse (the cron endpoint did not validate it).
             // Fall back to the manifest cron and clear the override — what startup sync does for the same row —
             // instead of failing every Resume with a 500 until someone PUTs a valid expression.
-            var cronOverride = existing?.CronOverride;
+            var cronOverride = OverrideOf(await CurrentCronAsync(http, jobId) ?? existing?.CronOverride, flow.ManifestJson, triggerKey);
             if (cronOverride is not null && !Schedules.CronExpressionValidator.IsValid(cronOverride))
             {
                 cronOverride = null;
@@ -1538,24 +1638,25 @@ public static partial class DashboardServiceCollectionExtensions
                 return;
             }
 
-            // Register first, persist second (same order as the cron endpoint): a runtime that still rejects the
-            // expression leaves the stored state untouched.
-            triggerDispatcher.RegisterOrUpdate(jobId, flowId, triggerKey, cronExpr);
-            await scheduleStateStore.SaveAsync(new FlowScheduleState
-            {
-                JobId = jobId,
-                FlowId = flowId,
-                FlowName = flow.Name,
-                TriggerKey = triggerKey,
-                IsPaused = false,
-                CronOverride = cronOverride
-            });
+            await SaveThenRegisterAsync(
+                scheduleStateStore,
+                new FlowScheduleState
+                {
+                    JobId = jobId,
+                    FlowId = flowId,
+                    FlowName = flow.Name,
+                    TriggerKey = triggerKey,
+                    IsPaused = false,
+                    CronOverride = cronOverride
+                },
+                existing,
+                () => triggerDispatcher.RegisterOrUpdate(jobId, flowId, triggerKey, cronExpr));
             await WriteJsonAsync(http.Response,new { success = true, message = $"Job '{jobId}' resumed with cron '{cronExpr}'." });
         });
 
         group.MapPut("/api/schedules/{jobId}/cron", async (HttpContext http, IRecurringTriggerDispatcher triggerDispatcher, IFlowStore store, IFlowScheduleStateStore scheduleStateStore, string jobId) =>
         {
-            if (!RecurringTriggerJobId.TryParse(jobId, out var flowId, out var triggerKey))
+            if (!TryParseJobId(ref jobId, out var flowId, out var triggerKey))
             {
                 http.Response.StatusCode = StatusCodes.Status400BadRequest;
                 await WriteJsonAsync(http.Response,new { error = "Invalid job ID format." });
@@ -1590,7 +1691,7 @@ public static partial class DashboardServiceCollectionExtensions
                 await WriteJsonAsync(http.Response,new { error = "cronExpression is required and must be a string." });
                 return;
             }
-            var newCron = cronProp.GetString()!;
+            var newCron = cronProp.GetString()!.Trim();
 
             // Reject an unparseable expression BEFORE anything is persisted or scheduled: a persisted bad
             // override is re-applied on every restart, and the in-memory runtime used to stop every cron job
@@ -1610,16 +1711,32 @@ public static partial class DashboardServiceCollectionExtensions
                 return;
             }
 
+            using var turn = await EnterAsync(scheduleGates, jobId, http.RequestAborted);
             var existing = await scheduleStateStore.GetAsync(jobId);
-            var paused = existing?.IsPaused ?? false;
+            // Without PersistOverrides the row can say paused although a restart, or enabling the flow, has started the schedule again. A job that is there is then not paused.
+            var paused = existing?.IsPaused == true && await CurrentCronAsync(http, jobId) is null;
 
-            // Schedule first, persist second: a runtime that still rejects the expression (each one validates
-            // in RegisterOrUpdate and leaves the job untouched) must not leave a persisted override behind.
-            if (!paused)
+            var changed = new FlowScheduleState
+            {
+                JobId = jobId,
+                FlowId = flowId,
+                FlowName = flow.Name,
+                TriggerKey = triggerKey,
+                IsPaused = paused,
+                CronOverride = OverrideOf(newCron, flow.ManifestJson, triggerKey)
+            };
+            if (paused)
+            {
+                // Usually there is no job. A pause that the runtime failed to make has left it, on the old cron.
+                // Before the state is stored: when the runtime fails, nothing has changed, and a job that another host makes for a resume right after it is not removed.
+                triggerDispatcher.Remove(jobId);
+                await scheduleStateStore.SaveAsync(changed);
+            }
+            else
             {
                 try
                 {
-                    triggerDispatcher.RegisterOrUpdate(jobId, flowId, triggerKey, newCron);
+                    await SaveThenRegisterAsync(scheduleStateStore, changed, existing, () => triggerDispatcher.RegisterOrUpdate(jobId, flowId, triggerKey, newCron));
                 }
                 catch (Exception ex) when (ex is ArgumentException or FormatException)
                 {
@@ -1628,16 +1745,6 @@ public static partial class DashboardServiceCollectionExtensions
                     return;
                 }
             }
-
-            await scheduleStateStore.SaveAsync(new FlowScheduleState
-            {
-                JobId = jobId,
-                FlowId = flowId,
-                FlowName = flow.Name,
-                TriggerKey = triggerKey,
-                IsPaused = paused,
-                CronOverride = newCron
-            });
 
             await WriteJsonAsync(http.Response,new { success = true, message = $"Cron updated to '{newCron}'." });
         });
@@ -1918,6 +2025,35 @@ public static partial class DashboardServiceCollectionExtensions
         http.RequestServices.GetService<IOptions<FlowDashboardOptions>>()?.Value.WebhookSecurity.MaxBodyBytes
             ?? DefaultControlPlaneMaxBodyBytes;
 
+    /// <summary>Reads a request body into memory, up to a cap.</summary>
+    /// <param name="request">The request.</param>
+    /// <param name="maxBodyBytes">The cap; it also holds for a chunked body, which declares no length.</param>
+    /// <returns>The body, at its beginning; <see langword="null"/> when it is larger.</returns>
+    private static async ValueTask<MemoryStream?> TryReadBodyAsync(HttpRequest request, long maxBodyBytes)
+    {
+        // On the declared length, before a single byte is read.
+        if (request.ContentLength > maxBodyBytes)
+        {
+            return null;
+        }
+
+        var buffered = new MemoryStream();
+        var buffer = new byte[8192];
+        int read;
+        while ((read = await request.Body.ReadAsync(buffer.AsMemory(), request.HttpContext.RequestAborted).ConfigureAwait(false)) > 0)
+        {
+            if (buffered.Length + read > maxBodyBytes)
+            {
+                return null;
+            }
+
+            buffered.Write(buffer, 0, read);
+        }
+
+        buffered.Position = 0;
+        return buffered;
+    }
+
     /// <summary>
     /// Reads and deserialises a JSON request body, enforcing <paramref name="maxBodyBytes"/>.
     /// </summary>
@@ -1929,32 +2065,12 @@ public static partial class DashboardServiceCollectionExtensions
     /// </returns>
     private static async ValueTask<(ReadBodyStatus Status, object? Body)> TryReadJsonBodyAsync(HttpRequest request, long maxBodyBytes)
     {
-        if (request.ContentLength == 0)
-        {
-            return (ReadBodyStatus.Ok, null);
-        }
-
-        // Reject early on the declared Content-Length before reading a single byte.
-        if (request.ContentLength is { } declared && declared > maxBodyBytes)
-        {
-            return (ReadBodyStatus.TooLarge, null);
-        }
-
         try
         {
-            // Buffer once with a streaming cap so chunked requests (no Content-Length) are also bounded.
-            using var buffered = new MemoryStream();
-            var rentBuffer = new byte[8192];
-            var totalRead = 0L;
-            int read;
-            while ((read = await request.Body.ReadAsync(rentBuffer.AsMemory(), request.HttpContext.RequestAborted).ConfigureAwait(false)) > 0)
+            using var buffered = await TryReadBodyAsync(request, maxBodyBytes).ConfigureAwait(false);
+            if (buffered is null)
             {
-                totalRead += read;
-                if (totalRead > maxBodyBytes)
-                {
-                    return (ReadBodyStatus.TooLarge, null);
-                }
-                buffered.Write(rentBuffer, 0, read);
+                return (ReadBodyStatus.TooLarge, null);
             }
 
             if (buffered.Length == 0)
@@ -2017,18 +2133,54 @@ public static partial class DashboardServiceCollectionExtensions
         {
             foreach (var (key, trigger) in flow.Manifest.Triggers)
             {
-                if (trigger.Type != TriggerType.Webhook
-                    || !trigger.Inputs.TryGetValue("webhookSignatureScheme", out var schemeObj)
-                    || schemeObj?.ToString() is not { } scheme
+                if (trigger.Type != TriggerType.Webhook)
+                    continue;
+
+                var inputs = WebhookTriggerInputs.Read(flow.Id, key, trigger.Inputs);
+                // As the pipeline reads it: what is no text names no scheme that can be verified.
+                if (inputs.GetValueOrDefault("webhookSignatureScheme")?.ToString() is not { } scheme
                     || customVerifiers?.Contains(scheme) == true)
                     continue;
 
-                var inputs = new Dictionary<string, object?>(trigger.Inputs, StringComparer.OrdinalIgnoreCase);
                 var spec = WebhookSignatureSpecResolver.Resolve(inputs, customSchemes);
                 if (WebhookSecurityPipeline.DescribeUnverifiableScheme(scheme, spec, webhookSecurity, checkStrategies) is { } problem)
                     throw new InvalidOperationException(
                         $"Flow '{flow.GetType().Name}' ({flow.Id}), webhook trigger '{key}', sets webhookSignatureScheme to {problem}. " +
                         $"Its deliveries could never be verified and would all be rejected. Use a built-in scheme name, or register the scheme before mapping the dashboard.");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Fails fast when a registered webhook trigger is less protected than it says: it has a key that nothing checks, or an IP
+    /// list that cannot be read. Such an endpoint used to be open to everybody, without a word in the log.
+    /// </summary>
+    /// <param name="services">The root service provider.</param>
+    /// <param name="webhookSecurity">The host's webhook security options.</param>
+    /// <exception cref="InvalidOperationException">A webhook trigger has such a key or list.</exception>
+    /// <remarks>
+    /// In <see cref="WebhookEnforcementMode.Off"/> only <c>webhookSecret</c> is looked at, as it is the only thing that is checked then.
+    /// A host that registers its <see cref="FlowRegistry"/> per scope gets the request-time rejection.
+    /// </remarks>
+    private static void ValidateWebhookProtection(IServiceProvider services, WebhookSecurityOptions webhookSecurity)
+    {
+        if (services.GetService<FlowRegistry>() is not { } registry)
+            return;
+
+        var logger = services.GetService<ILoggerFactory>()?.CreateLogger("FlowOrchestrator.Dashboard.Webhooks");
+        var hostVerifiers = services.GetService<WebhookCustomVerifierRegistry>();
+        var runsGates = webhookSecurity.EnforcementMode != WebhookEnforcementMode.Off;
+        foreach (var flow in registry.Flows)
+        {
+            foreach (var (key, trigger) in flow.Manifest.Triggers.Where(t => t.Value.Type == TriggerType.Webhook))
+            {
+                var inputs = WebhookTriggerInputs.Read(flow.Id, key, trigger.Inputs);
+                var problem = WebhookTriggerInputs.DescribeUncheckedKey(inputs, checksSignatures: runsGates, hostVerifiers)
+                    ?? (runsGates ? Webhooks.Network.WebhookIpRules.Read(inputs).Problem : null);
+                if (problem is not null)
+                    throw new InvalidOperationException($"Flow '{flow.GetType().Name}' ({flow.Id}), webhook trigger '{key}', {problem}.");
+                if (runsGates && logger is not null && WebhookTriggerInputs.IsOpenToEverybody(inputs))
+                    WebhookLog.WebhookIsOpen(logger, flow.Id, key);
             }
         }
     }
@@ -2062,9 +2214,8 @@ public static partial class DashboardServiceCollectionExtensions
         var restrictedSignals = startupRegistry is { } registry
             ? Security.SignalAuthorization.ValidateFlows(registry, services)
             : 0;
-        // Webhook inputs read as int (webhookReplayToleranceSeconds): an out-of-range value fails here
-        // rather than being misread on every delivery.
-        if (startupRegistry is not null)
+        // A limit of a webhook that cannot be read fails here rather than being ignored on every delivery. In Off there are no limits.
+        if (startupRegistry is not null && options.WebhookSecurity.EnforcementMode != WebhookEnforcementMode.Off)
             WebhookSecurityPipeline.ValidateTriggerInputs(startupRegistry);
         if (restrictedSignals > 0 && !authorization.IsEnabled && logger is not null)
             Security.DashboardAuthLog.RestrictedSignalsWithoutIdentitySignIn(logger, restrictedSignals);
@@ -2283,6 +2434,9 @@ public static partial class DashboardServiceCollectionExtensions
     private static string? ForLog(string? value)
         => value?.Replace("\r", string.Empty, StringComparison.Ordinal).Replace("\n", string.Empty, StringComparison.Ordinal);
 
+    /// <summary>The name of the caller, or <see langword="null"/> for an anonymous one.</summary>
+    private static string? UserOf(HttpContext http) => (http.Items[Security.DashboardAccess.ItemKey] as Security.DashboardAccess)?.UserName;
+
     /// <summary>Whether the caller resolved by the access filter may change state (and see secrets).</summary>
     private static bool CanOperate(HttpContext http)
         => (http.Items[Security.DashboardAccess.ItemKey] as Security.DashboardAccess ?? Security.DashboardAccess.Unprotected).CanOperate;
@@ -2318,15 +2472,135 @@ public static partial class DashboardServiceCollectionExtensions
         return copy;
     }
 
+    /// <summary>Stores a change of a schedule, and hands it to the runtime then.</summary>
+    /// <param name="store">The store.</param>
+    /// <param name="changed">The new state.</param>
+    /// <param name="previous">The state before, if there was one.</param>
+    /// <param name="register">Registers the schedule with the runtime.</param>
+    /// <remarks>
+    /// In this order, because the hosts of a Service Bus schedule follow the stored state: a tick of the new cron that comes before the state is stored is dropped as one of a replaced schedule. And when
+    /// the store fails, the caller gets an error and the schedule runs on as before. The state is put back when the runtime fails, whatever the reason: it rejects the expression, or, as Hangfire can, does not
+    /// reach its own storage. Otherwise the change that the caller was told had failed would come with the next start, and until then the page would show what is not the case.
+    /// It is not put back over another change that was made on another host in the meantime; the same change cannot be told from this one.
+    /// </remarks>
+    private static async Task SaveThenRegisterAsync(IFlowScheduleStateStore store, FlowScheduleState changed, FlowScheduleState? previous, Action register)
+    {
+        // A copy: a store may hand out the object that it keeps.
+        var before = new FlowScheduleState
+        {
+            JobId = changed.JobId,
+            FlowId = changed.FlowId,
+            FlowName = changed.FlowName,
+            TriggerKey = changed.TriggerKey,
+            IsPaused = previous?.IsPaused ?? false,
+            CronOverride = previous?.CronOverride,
+        };
+        await store.SaveAsync(changed);
+        try
+        {
+            register();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (await store.GetAsync(changed.JobId) is not { } stored || (stored.IsPaused == changed.IsPaused && string.Equals(stored.CronOverride, changed.CronOverride, StringComparison.Ordinal)))
+            {
+                await store.SaveAsync(before);
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>Reads the id of a schedule that a caller sent, and writes it as every part of the library does.</summary>
+    /// <param name="jobId">The id; unchanged when it is none.</param>
+    /// <param name="flowId">The flow.</param>
+    /// <param name="triggerKey">The cron trigger.</param>
+    /// <returns><see langword="true"/> when it is the id of a schedule.</returns>
+    /// <remarks>A GUID can come in upper case. The runtimes and some stores compare ids by character, so a change under that spelling made a second schedule beside the first.</remarks>
+    private static bool TryParseJobId(ref string jobId, out Guid flowId, out string triggerKey)
+    {
+        if (!RecurringTriggerJobId.TryParse(jobId, out flowId, out triggerKey))
+        {
+            return false;
+        }
+
+        jobId = RecurringTriggerJobId.Create(flowId, triggerKey);
+        return true;
+    }
+
+    /// <summary>Waits until nobody else on this host changes the schedule.</summary>
+    /// <param name="gates">Semaphores with one place each. Two schedules can share one.</param>
+    /// <param name="jobId">The schedule.</param>
+    /// <param name="ct">Ends the wait; nothing has been written then.</param>
+    /// <returns>Lets the next one in when it is disposed.</returns>
+    private static async ValueTask<GateTurn> EnterAsync(SemaphoreSlim[] gates, string jobId, CancellationToken ct)
+    {
+        var gate = gates[(uint)jobId.GetHashCode(StringComparison.Ordinal) % gates.Length];
+        await gate.WaitAsync(ct);
+        return new GateTurn(gate);
+    }
+
+    private readonly struct GateTurn(SemaphoreSlim gate) : IDisposable
+    {
+        public void Dispose() => gate.Release();
+    }
+
+    /// <summary>What to store as the override of a schedule: nothing, when it is the expression of the manifest anyway.</summary>
+    /// <param name="cron">The expression that was set, or <see langword="null"/>.</param>
+    /// <param name="manifestJson">The manifest of the flow.</param>
+    /// <param name="triggerKey">The cron trigger.</param>
+    /// <returns>The override, or <see langword="null"/>.</returns>
+    /// <remarks>
+    /// An override wins over the manifest for good. Pausing used to store the expression of the manifest as one, so that a later deploy with another expression had no effect.
+    /// A row from that time is corrected here as long as it has the expression of the current manifest. After a deploy with another one it looks like an override that somebody wanted;
+    /// setting the expression of the manifest removes it.
+    /// </remarks>
+    private static string? OverrideOf(string? cron, string? manifestJson, string triggerKey)
+        => string.IsNullOrWhiteSpace(cron) || (manifestJson is not null && string.Equals(cron.Trim(), ExtractCronExpression(manifestJson, triggerKey)?.Trim(), StringComparison.Ordinal)) ? null : cron;
+
+    private static bool PersistsOverrides(HttpContext http) => http.RequestServices.GetService<FlowOrchestrator.Core.Configuration.FlowSchedulerOptions>()?.PersistOverrides != false;
+
+    /// <summary>The expression that a job runs on now, on a host without <c>PersistOverrides</c>: there the stored row can be left over from before a restart, and the job is the truth.</summary>
+    /// <param name="http">The request.</param>
+    /// <param name="jobId">The job.</param>
+    /// <returns>The expression; <see langword="null"/> when the stored row counts, or there is no such job now.</returns>
+    private static async Task<string?> CurrentCronAsync(HttpContext http, string jobId)
+        => !PersistsOverrides(http) && http.RequestServices.GetService<IRecurringTriggerInspector>() is { } inspector
+            ? (await inspector.GetJobsAsync()).FirstOrDefault(job => string.Equals(job.Id, jobId, StringComparison.Ordinal))?.Cron
+            : null;
+
+    /// <summary>Whether somebody who is no operator may read the name of the signal that a step waits for.</summary>
+    /// <param name="http">The request.</param>
+    /// <param name="registry">The flows of this host.</param>
+    /// <param name="flowId">The flow of the run.</param>
+    /// <param name="manifest">What the run is executed from; it can be older than what this host has.</param>
+    /// <param name="waiter">The step that waits.</param>
+    /// <param name="unregistered">The rule for flows that this host does not have.</param>
+    /// <returns><see langword="true"/> when the manifest has that name as a text, or the caller may send the signal, which needs its name.</returns>
+    private static async ValueTask<bool> MayReadSignalNameAsync(
+        HttpContext http, FlowRegistry registry, Guid flowId, RunManifest manifest, FlowSignalWaiter waiter, UnregisteredFlowSignalMode unregistered)
+    {
+        if (manifest.Flow?.Manifest.Steps.FindStep(waiter.StepKey) is { } step
+            && Security.SignalAuthorization.TryGetStaticSignalName(step, out var written)
+            && string.Equals(written, waiter.SignalName, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var access = http.Items[Security.DashboardAccess.ItemKey] as Security.DashboardAccess ?? Security.DashboardAccess.Unprotected;
+        return (await Security.SignalAuthorization.DecideForRunAsync(http, access, registry.TryGetFlow(flowId, out var flow) ? flow : null, manifest, waiter.SignalName, unregistered)).Allowed;
+    }
+
     private static string? ExtractCronExpression(string manifestJson, string triggerKey)
     {
         try
         {
             var doc = JsonSerializer.Deserialize<JsonElement>(manifestJson);
-            if ((doc.TryGetProperty("triggers", out var triggers) || doc.TryGetProperty("Triggers", out triggers))
-                && triggers.TryGetProperty(triggerKey, out var trigger)
-                && (trigger.TryGetProperty("inputs", out var inputs) || trigger.TryGetProperty("Inputs", out inputs))
-                && inputs.TryGetProperty("cronExpression", out var cron))
+            if (doc.ValueKind == JsonValueKind.Object
+                && (doc.TryGetProperty("triggers", out var triggers) || doc.TryGetProperty("Triggers", out triggers)) && triggers.ValueKind == JsonValueKind.Object
+                && triggers.TryGetProperty(triggerKey, out var trigger) && trigger.ValueKind == JsonValueKind.Object
+                && (trigger.TryGetProperty("inputs", out var inputs) || trigger.TryGetProperty("Inputs", out inputs)) && inputs.ValueKind == JsonValueKind.Object
+                && inputs.TryGetProperty("cronExpression", out var cron) && cron.ValueKind == JsonValueKind.String)
             {
                 return cron.GetString();
             }

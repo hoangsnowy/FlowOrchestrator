@@ -372,6 +372,58 @@ public class FlowMermaidExporterTests
     }
 
     [Fact]
+    public void Condition_on_the_trigger_is_shown_on_the_arrow_from_the_trigger()
+    {
+        // Arrange - it used to add a box "_" that no step has, and no arrow from the trigger.
+        var manifest = new FlowManifest
+        {
+            Triggers = new FlowTriggerCollection { ["manual"] = new TriggerMetadata { Type = TriggerType.Manual } },
+            Steps = new StepCollection
+            {
+                ["big"] = new StepMetadata { Type = "A", RunAfter = new RunAfterCollection { [""] = new RunAfterCondition { When = "@triggerBody()?.amount > 10" } } },
+                ["any"] = new StepMetadata { Type = "A" },
+                ["both"] = new StepMetadata
+                {
+                    Type = "A",
+                    RunAfter = new RunAfterCollection { [""] = new RunAfterCondition { When = "@triggerBody()?.amount > 20" }, ["any"] = new[] { StepStatus.Succeeded } }
+                }
+            }
+        };
+
+        // Act
+        var lines = manifest.ToMermaid().ReplaceLineEndings("\n").Split('\n', StringSplitOptions.TrimEntries);
+
+        // Assert
+        var arrows = lines.Where(l => l.Contains("-->", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(4, arrows.Length);
+        Assert.Equal(2, arrows.Count(a => a.EndsWith("both", StringComparison.Ordinal)));
+        Assert.Contains(arrows, a => a.Contains("20", StringComparison.Ordinal) && a.EndsWith("both", StringComparison.Ordinal));
+        Assert.Contains("when:", Assert.Single(arrows, a => a.EndsWith("big", StringComparison.Ordinal)), StringComparison.Ordinal);
+        Assert.DoesNotContain("when:", Assert.Single(arrows, a => a.EndsWith("any", StringComparison.Ordinal)), StringComparison.Ordinal);
+        Assert.Contains(lines, l => l.StartsWith("big[", StringComparison.Ordinal) && l.EndsWith(":::entry", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Dependency_without_statuses_has_an_arrow()
+    {
+        // Arrange - it runs however "a" ended. It used to stand in the diagram without a connection.
+        var manifest = new FlowManifest
+        {
+            Steps = new StepCollection
+            {
+                ["a"] = new StepMetadata { Type = "A" },
+                ["b"] = new StepMetadata { Type = "B", RunAfter = new RunAfterCollection { ["a"] = Array.Empty<StepStatus>() } }
+            }
+        };
+
+        // Act
+        var result = manifest.ToMermaid();
+
+        // Assert
+        Assert.Contains("a --> ", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void IFlowDefinition_extension_delegates_to_manifest()
     {
         // Arrange

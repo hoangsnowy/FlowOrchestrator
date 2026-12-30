@@ -1,3 +1,4 @@
+using FlowOrchestrator.Core.Abstractions;
 using Microsoft.Extensions.Logging;
 
 namespace FlowOrchestrator.Core.Observability;
@@ -19,10 +20,34 @@ internal static partial class EngineLog
     [LoggerMessage(EventId = 1003, Level = LogLevel.Warning, Message = "Failed to record the start of a flow run. The trigger fails unless the run turns out to be there, or a second try records it.")]
     public static partial void RunStartTrackingFailed(ILogger logger, Exception ex);
 
+    [LoggerMessage(EventId = 1000, Level = LogLevel.Information, Message = "Run {RunId} of flow {FlowId} started ('{TriggerKey}').")]
+    public static partial void RunStarted(ILogger logger, Guid runId, Guid flowId, string triggerKey);
+
+    [LoggerMessage(EventId = 1001, Message = "Run {RunId} ended: {Status}.")]
+    public static partial void RunCompleted(ILogger logger, LogLevel level, Guid runId, string status);
+
+    /// <summary>The level of <see cref="RunCompleted"/>: a run that did not get to its end is worth a look.</summary>
+    public static LogLevel LevelOfEnd(string status) => status is "Failed" or "TimedOut" ? LogLevel.Warning : LogLevel.Information;
+
+    [LoggerMessage(EventId = 2000, Level = LogLevel.Debug, Message = "Step {StepKey} started.")]
+    public static partial void StepStarted(ILogger logger, string stepKey);
+
+    [LoggerMessage(EventId = 2001, Level = LogLevel.Debug, Message = "Step {StepKey} ended: {Status}.")]
+    public static partial void StepCompleted(ILogger logger, string stepKey, StepStatus status);
+
+    [LoggerMessage(EventId = 2002, Level = LogLevel.Error, Message = "Step {StepKey} failed: {Reason}")]
+    public static partial void StepReturnedFailure(ILogger logger, string stepKey, string? reason);
+
+    [LoggerMessage(EventId = 2003, Level = LogLevel.Debug, Message = "Step {StepKey} skipped: {Reason}")]
+    public static partial void StepSkipped(ILogger logger, string stepKey, string? reason);
+
+    [LoggerMessage(EventId = 3000, Level = LogLevel.Debug, Message = "Step {StepKey} handed to the runtime.")]
+    public static partial void DispatchEnqueued(ILogger logger, string stepKey);
+
     [LoggerMessage(EventId = 2002, Level = LogLevel.Error, Message = "Step execution failed for {StepKey}")]
     public static partial void StepExecutionFailed(ILogger logger, Exception ex, string stepKey);
 
-    [LoggerMessage(EventId = 2005, Level = LogLevel.Error, Message = "When-clause evaluation failed for step {StepKey}; treating as failure.")]
+    [LoggerMessage(EventId = 2005, Level = LogLevel.Error, Message = "The When clause of step {StepKey} could not be evaluated. The step is skipped.")]
     public static partial void WhenEvaluationFailed(ILogger logger, Exception ex, string stepKey);
 
     [LoggerMessage(EventId = 2006, Level = LogLevel.Warning, Message = "The storage failed before the handler of a step ran. The step is sent again.")]
@@ -116,7 +141,7 @@ internal static partial class EngineLog
     [LoggerMessage(EventId = 3032, Level = LogLevel.Warning, Message = "Could not pin the execution lease of loop step {StepKey} parked on its barrier; if this process stops before the loop settles, the loop step can be run again by another worker.")]
     public static partial void StepLeasePinFailed(ILogger logger, Exception ex, string stepKey);
 
-    [LoggerMessage(EventId = 1011, Level = LogLevel.Error, Message = "A trigger for run {RunId} failed before dispatching any step, and abandoning that run or releasing its idempotency key failed too; a retry with the same key may be answered as a duplicate of the dead run.")]
+    [LoggerMessage(EventId = 1011, Level = LogLevel.Error, Message = "A trigger for run {RunId} failed before dispatching any step, and closing that run or releasing its idempotency key failed too. If the run is still open, it can be run later, at the latest by the next host that starts; a retry with the same key may be answered as its duplicate.")]
     public static partial void IdempotencyKeyReleaseFailed(ILogger logger, Exception ex, Guid runId);
 
     [LoggerMessage(EventId = 1012, Level = LogLevel.Warning, Message = "Schedule rejected: flow {FlowId} declares no cron trigger '{TriggerKey}' (job {JobId}); no run started. Remove the orphaned recurring job.")]
@@ -131,7 +156,7 @@ internal static partial class EngineLog
     [LoggerMessage(EventId = 1010, Level = LogLevel.Warning, Message = "Trigger rejected: flow {FlowId} ('{TriggerKey}') is disabled.")]
     public static partial void TriggerRejectedDisabledFlow(ILogger logger, Guid flowId, string triggerKey);
 
-    [LoggerMessage(EventId = 1027, Level = LogLevel.Warning, Message = "Run {RunId} could not be started, and neither could be found out whether its row was written after all. If it was, startup recovery starts the run without its trigger payload.")]
+    [LoggerMessage(EventId = 1027, Level = LogLevel.Warning, Message = "The trigger of run {RunId} failed, and it could not be found out whether the run was recorded or begun by another host. If it is open, it can be run later, at the latest by the next host that starts.")]
     public static partial void UnstartedRunNotClosed(ILogger logger, Exception ex, Guid runId);
 
     [LoggerMessage(EventId = 3040, Level = LogLevel.Warning, Message = "Could not find out which manifest version run {RunId} is pinned to, or park its step {StepKey}. The step is delivered again in a few seconds.")]

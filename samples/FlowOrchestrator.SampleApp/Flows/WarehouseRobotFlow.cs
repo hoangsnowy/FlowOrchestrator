@@ -65,6 +65,8 @@ public sealed class WarehouseRobotFlow : IFlowDefinition
                 Inputs = new Dictionary<string, object?>
                 {
                     ["webhookSlug"] = "warehouse-scan",
+                    // The host asks every unsigned webhook for a timestamp header (UseReplayProtection in Program.cs); curl sends none.
+                    ["webhookReplayToleranceSeconds"] = 0,
                     // Enforced independently of the webhook-hardening pipeline's Audit mode:
                     // callers must send "X-Webhook-Key: warehouse-scan-secret" (or a Bearer
                     // token with the same value) or the endpoint returns 401. Sample-only

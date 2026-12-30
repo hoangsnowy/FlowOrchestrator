@@ -30,8 +30,14 @@ public sealed class CheckJobStatusHandler
         IFlowDefinition flow,
         IStepInstance<CheckJobStatusInput> step)
     {
-        var response = await _http.GetAsync($"/jobs/{step.Inputs.JobId}");
-        response.EnsureSuccessStatusCode();
+        using var response = await _http.GetAsync($"/jobs/{step.Inputs.JobId}");
+        if (step.Inputs.PollEnabled && (int)response.StatusCode >= 500)
+        {
+            // The other system is not available for the moment: an empty result meets no condition, so the step polls again.
+            return (JsonSerializer.SerializeToElement<object?>(null), true);
+        }
+
+        response.EnsureSuccessStatusCode();   // anything else, such as a 404, fails the step
 
         var json = await response.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(json);
@@ -40,12 +46,15 @@ public sealed class CheckJobStatusHandler
 }
 ```
 
+> [!IMPORTANT]
+> **An exception from `FetchAsync` ends the polling and fails the step,** however much of the timeout is left, and nothing retries it by itself. Catch the failures that you expect to pass, such as a timeout or a `503`, and return an empty result as in the sample.
+
 The base class manages:
 - Poll start time tracking across reschedules
 - Attempt counting
 - Condition evaluation against the response
 - Timeout enforcement
-- Returning `StepStatus.Pending` with `DelayNextStep` — the engine calls `ReleaseDispatchAsync` then `IStepDispatcher.ScheduleStepAsync(delay)` to reschedule via the active runtime adapter
+- Returning `StepStatus.Pending` with `DelayNextStep` — the engine then calls `IStepDispatcher.ScheduleStepAsync(delay)` to run the step again via the active runtime adapter
 - Guarding `pollConditionPath` against non-JSON responses — return `IsJson: false` from `FetchAsync` when the body could not be parsed as JSON. If a `pollConditionPath` is configured the step fails immediately with `Polling with 'pollConditionPath' requires a JSON response body.` instead of polling to timeout; with no condition path the raw result is used as-is.
 
 ## Input Class
@@ -87,16 +96,18 @@ public sealed class CheckJobStatusInput : IPollableInput
 ```
 
 > [!NOTE]
-> Step inputs are round-tripped through `System.Text.Json` between execution attempts (across rescheduled jobs or channel messages) using Web defaults — camelCase on write, case-insensitive matching on read — so `[JsonPropertyName]` is **optional**: `PollStartedAtUtc` survives as `pollStartedAtUtc` without it. Add the attribute only when you want an explicit wire name; the bundled `CallExternalApiStepInput` uses `__pollStartedAtUtc` / `__pollAttempt` to keep internal poll state visually distinct from user inputs.
+> Step inputs are round-tripped through `System.Text.Json` between execution attempts (across rescheduled jobs or channel messages) using Web defaults — camelCase on write, case-insensitive matching on read — so `[JsonPropertyName]` is **optional**: `PollStartedAtUtc` survives as `pollStartedAtUtc` without it. Add the attribute only when you want an explicit wire name; `CallExternalApiStepInput` of the [sample app](https://github.com/hoangsnowy/FlowOrchestrator/tree/main/samples/FlowOrchestrator.SampleApp) uses `__pollStartedAtUtc` / `__pollAttempt` to keep internal poll state visually distinct from user inputs.
 
 ## Polling Configuration (Manifest Inputs)
 
-Configure polling behaviour in `StepMetadata.Inputs`:
+Configure polling behaviour in `StepMetadata.Inputs`.
 
-| Input Key | Type | Default | Description |
+**The defaults come from your input class,** not from the library. The table shows those of the class above. A class that declares the properties without a value has `PollEnabled = false`, and its step succeeds with the first response, whatever is in it.
+
+| Input Key | Type | Default in the class above | Description |
 |---|---|---|---|
 | `pollEnabled` | `bool` | `true` | When `false`, `FetchAsync` runs once and the result is returned directly |
-| `pollIntervalSeconds` | `int` | `10` | Seconds between poll attempts |
+| `pollIntervalSeconds` | `int` | `10` | Seconds between poll attempts. On Hangfire the time is longer, see [below](#how-exact-the-interval-is) |
 | `pollTimeoutSeconds` | `int` | `120` | Total time before the step fails with `StepStatus.Failed` and reason `Polling timed out after {n} seconds.` |
 | `pollMinAttempts` | `int` | `1` | Minimum number of attempts before a positive condition is accepted |
 | `pollConditionPath` | `string?` | — | Dot-notation JSON path evaluated against the response |
@@ -119,6 +130,21 @@ Configure polling behaviour in `StepMetadata.Inputs`:
 }
 ```
 
+### How exact the interval is
+
+| Runtime | Next attempt |
+|---|---|
+| Hangfire | After the interval, **plus up to 15 seconds**. Hangfire looks for delayed jobs every `BackgroundJobServerOptions.SchedulePollingInterval`, 15 seconds by default |
+| InMemory, Azure Service Bus | After the interval, as soon as the runtime is free to take the step |
+
+With an interval of 10 seconds, a step on Hangfire polls about every 15 seconds. To get shorter intervals, lower the setting for the whole server:
+
+```csharp
+builder.Services.AddHangfireServer(o => o.SchedulePollingInterval = TimeSpan.FromSeconds(5));
+```
+
+It applies to all delayed and recurring jobs of the application, and costs a few queries per server each time.
+
 ## Condition Evaluation
 
 Given a response `{ "id": 1, "status": "accepted" }`:
@@ -140,11 +166,13 @@ FailedReason: "Polling timed out after 120 seconds."
 
 Values are clamped before use: `pollIntervalSeconds` has a floor of 1 s, `pollMinAttempts` a floor of 1, and `pollTimeoutSeconds` is raised to at least `pollIntervalSeconds` — a timeout shorter than one interval is silently promoted to one interval, and the failure message reports the clamped value.
 
+The timeout is checked after each attempt, so the step fails with the first attempt after the deadline.
+
 From the dashboard you can retry the step, which resets the poll clock and starts fresh.
 
 ## Disabling Polling
 
-Set `pollEnabled = false` to make a one-shot call:
+Set `pollEnabled = false` to make a one-shot call. (`CallExternalApi`, here and in the next example, is a step of the sample app. It is not part of the packages.)
 
 ```csharp
 ["fetch_config"] = new StepMetadata

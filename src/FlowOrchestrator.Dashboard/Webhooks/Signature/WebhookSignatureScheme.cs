@@ -63,7 +63,7 @@ public enum WebhookSignatureScheme
     Custom,
 
     /// <summary>
-    /// Standard Webhooks (<see href="https://www.standardwebhooks.com"/>; Svix, Clerk, Resend, Lemon Squeezy, …):
+    /// Standard Webhooks (<see href="https://www.standardwebhooks.com"/>; not Svix, whose headers have other names):
     /// <c>webhook-signature: v1,&lt;base64&gt;</c> (space-delimited list) over
     /// <c>{webhook-id}.{webhook-timestamp}.{body}</c>, keyed with the base64-decoded part after <c>whsec_</c>.
     /// </summary>

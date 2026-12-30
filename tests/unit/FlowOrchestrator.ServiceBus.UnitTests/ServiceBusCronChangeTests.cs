@@ -65,6 +65,14 @@ public sealed class ServiceBusCronChangeTests
 
     private string JobId => RecurringTriggerJobId.Create(_flowId, "tick");
 
+    // What the last deployed version has stored; the process under test can be an older one.
+    private string _storedCron = EveryMinute;
+
+    private static string ManifestWith(string cron) => """{"triggers":{"tick":{"type":"Cron","inputs":{"cronExpression":"CRON"}}}}""".Replace("CRON", cron, StringComparison.Ordinal);
+
+    // As the dashboard stores it: the cron of the manifest is no override.
+    private string? OverrideOf(string? cron) => cron == _storedCron ? null : cron;
+
     private sealed class SettableClock(DateTimeOffset start) : TimeProvider
     {
         public DateTimeOffset Now { get; set; } = start;
@@ -166,7 +174,7 @@ public sealed class ServiceBusCronChangeTests
     {
         var hub = new ServiceBusRecurringTriggerHub(_client, new ServiceBusRuntimeOptions(), NullLogger<ServiceBusRecurringTriggerHub>.Instance, _clock);
         var flowStore = Substitute.For<IFlowStore>();
-        flowStore.GetByIdAsync(_flowId).Returns(_ => new FlowDefinitionRecord { Id = _flowId, IsEnabled = _flowEnabled });
+        flowStore.GetByIdAsync(_flowId).Returns(_ => new FlowDefinitionRecord { Id = _flowId, IsEnabled = _flowEnabled, ManifestJson = ManifestWith(_storedCron) });
         var flows = new FlowRegistry([new CronFlow(_flowId)]);
         var services = new ServiceCollection()
             .AddSingleton<IServiceBusFlowRunner>(new RecordingRunner(() => _clock.Now, _fires))
@@ -202,7 +210,7 @@ public sealed class ServiceBusCronChangeTests
             FlowId = _flowId,
             FlowName = "StressCronFlow",
             TriggerKey = "tick",
-            CronOverride = cron,
+            CronOverride = OverrideOf(cron),
             UpdatedAtUtc = at,
         });
     }
@@ -218,7 +226,7 @@ public sealed class ServiceBusCronChangeTests
             FlowName = "StressCronFlow",
             TriggerKey = "tick",
             IsPaused = true,
-            CronOverride = cron,
+            CronOverride = OverrideOf(cron),
             UpdatedAtUtc = at,
         });
     }
@@ -235,7 +243,7 @@ public sealed class ServiceBusCronChangeTests
             FlowName = "StressCronFlow",
             TriggerKey = "tick",
             IsPaused = true,
-            CronOverride = existing?.CronOverride ?? EveryMinute,
+            CronOverride = OverrideOf(existing?.CronOverride),
             UpdatedAtUtc = at,
         });
         replica.Hub.Remove(JobId);
@@ -255,7 +263,7 @@ public sealed class ServiceBusCronChangeTests
             FlowName = "StressCronFlow",
             TriggerKey = "tick",
             IsPaused = false,
-            CronOverride = existing?.CronOverride,
+            CronOverride = OverrideOf(existing?.CronOverride),
             UpdatedAtUtc = at,
         });
     }
@@ -494,5 +502,38 @@ public sealed class ServiceBusCronChangeTests
 
         // Assert — the dashboard lists a paused job from the persisted state, never as active.
         Assert.Empty(listed);
+    }
+
+    [Fact]
+    public async Task OverrideRemovedOnOneOfThreeReplicas_OldScheduleStopsEverywhere()
+    {
+        // Arrange - every two minutes instead of every minute, known to all replicas.
+        var replicas = new[] { await StartReplicaAsync(), await StartReplicaAsync(), await StartReplicaAsync() };
+        await PutCronAsync(replicas[0], EveryTwoMinutes, At(12, 15, 40));
+        await RunUntilAsync(At(12, 21), replicas);
+
+        // Act - back to the cron of the manifest, which leaves no override behind to compare with. The other two replicas get every later tick.
+        await PutCronAsync(replicas[0], EveryMinute, At(12, 21, 10));
+        await RunUntilAsync(At(12, 27), replicas[1], replicas[2]);
+
+        // Assert - the tick of 12:22 from the old schedule does not fire a second time, nor go on.
+        Assert.Equal("12:16,12:18,12:20,12:22,12:23,12:24,12:25,12:26", FiredMinutes().Replace("12:27", "", StringComparison.Ordinal).TrimEnd(','));
+    }
+
+    [Fact]
+    public async Task ScheduleOfTheNextVersion_IsKeptAliveByAReplicaOfTheOldOne()
+    {
+        // Arrange - a rolling deploy: the new version has stored its manifest and scheduled its first tick, which this older replica gets.
+        var old = await StartReplicaAsync();
+        old.Hub.Remove(JobId);
+        _storedCron = EveryTwoMinutes;
+        var next = await StartReplicaAsync();
+        next.Hub.RegisterOrUpdate(JobId, _flowId, "tick", EveryTwoMinutes);
+
+        // Act
+        await RunUntilAsync(At(12, 21), old);
+
+        // Assert
+        Assert.Equal("12:16,12:18,12:20", FiredMinutes());
     }
 }

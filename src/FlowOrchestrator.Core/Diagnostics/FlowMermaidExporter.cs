@@ -151,10 +151,14 @@ public static class FlowMermaidExporter
         sb.Append("    ").Append(id).Append(" --> ").Append(subgraphId).AppendLine();
     }
 
+    // An empty key is a condition on the trigger: the step runs first, or not at all.
+    private static bool IsEntryStep(StepMetadata metadata) => metadata.RunAfter.Keys.All(static key => key.Length == 0);
+
     private static void EmitTriggerEdges(StringBuilder sb, FlowManifest manifest, NodeIds ids)
     {
+        // A step that waits for another one can have a condition on the trigger as well.
         var entrySteps = manifest.Steps
-            .Where(kvp => kvp.Value.RunAfter.Count == 0)
+            .Where(kvp => IsEntryStep(kvp.Value) || kvp.Value.RunAfter.ContainsKey(string.Empty))
             .Select(kvp => kvp.Key)
             .ToArray();
 
@@ -167,7 +171,7 @@ public static class FlowMermaidExporter
         {
             foreach (var entry in entrySteps)
             {
-                sb.Append("    ").Append(triggerId).Append(" --> ").Append(ids.Step(entry)).AppendLine();
+                sb.Append("    ").Append(triggerId).Append(ArrowOf(manifest.Steps[entry].RunAfter.GetValueOrDefault(string.Empty))).Append(ids.Step(entry)).AppendLine();
             }
         }
     }
@@ -178,34 +182,36 @@ public static class FlowMermaidExporter
         {
             foreach (var (predecessorKey, condition) in metadata.RunAfter)
             {
-                if (condition is null)
-                {
-                    continue;
-                }
-
-                var statuses = condition.Statuses;
-                var labelParts = new List<string>(2);
-                if (statuses is { Length: > 0 })
-                {
-                    labelParts.Add(string.Join('|', statuses.Select(s => s.ToString())));
-                }
-                if (!string.IsNullOrWhiteSpace(condition.When))
-                {
-                    labelParts.Add($"when: {EscapeLabel(condition.When!)}");
-                }
-
-                if (labelParts.Count == 0)
+                // The arrows from the triggers show a condition on the trigger.
+                if (condition is null || predecessorKey.Length == 0)
                 {
                     continue;
                 }
 
                 sb.Append("    ")
                   .Append(ids.Step(predecessorKey))
-                  .Append(" -- ").Append(string.Join(' ', labelParts)).Append(" --> ")
+                  .Append(ArrowOf(condition))
                   .Append(ids.Step(key))
                   .AppendLine();
             }
         }
+    }
+
+    // Without a label the step runs however the one before it ended.
+    private static string ArrowOf(RunAfterCondition? condition)
+    {
+        var labelParts = new List<string>(2);
+        if (condition?.Statuses is { Length: > 0 } statuses)
+        {
+            labelParts.Add(string.Join('|', statuses.Select(s => s.ToString())));
+        }
+
+        if (!string.IsNullOrWhiteSpace(condition?.When))
+        {
+            labelParts.Add($"when: {EscapeLabel(condition.When)}");
+        }
+
+        return labelParts.Count == 0 ? " --> " : $" -- {string.Join(' ', labelParts)} --> ";
     }
 
     private static string BuildTriggerLabel(string name, TriggerMetadata trigger)
@@ -247,7 +253,7 @@ public static class FlowMermaidExporter
             return "polling";
         }
 
-        if (metadata.RunAfter.Count == 0)
+        if (IsEntryStep(metadata))
         {
             return "entry";
         }

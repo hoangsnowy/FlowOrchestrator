@@ -1,6 +1,13 @@
 # Step Handlers
 
-A step handler is a class that performs the work for one step in a flow. Each handler is registered by name, and the manifest references that name in `StepMetadata.Type`.
+A step handler is a class that performs the work for one step in a flow. Each handler is registered by name, and the manifest references that name in `StepMetadata.Type`. The samples on this page use these namespaces:
+
+```csharp
+using FlowOrchestrator.Core.Abstractions;    // IFlowDefinition, StepStatus
+using FlowOrchestrator.Core.Configuration;   // AddStepHandler()
+using FlowOrchestrator.Core.Execution;       // IStepHandler<T>, IExecutionContext, StepResult<T>
+using FlowOrchestrator.Core.Storage;         // IOutputsRepository
+```
 
 ## The IStepHandler Contract
 
@@ -18,7 +25,7 @@ The method receives:
 
 | Parameter | Type | Description |
 |---|---|---|
-| `ctx` | `IExecutionContext` | Run-scoped context: `RunId`, `PrincipalId`, `TriggerData`, `TriggerHeaders`, `JobId` |
+| `ctx` | `IExecutionContext` | Run-scoped context: `RunId`, `PrincipalId`, `TriggerData`, `TriggerHeaders`, `JobId`. `PrincipalId` is the user who started the run from the dashboard, and is not always there: see [Core Concepts](core-concepts.md#iexecutioncontext) |
 | `flow` | `IFlowDefinition` | The flow definition being executed |
 | `step` | `IStepInstance<TInput>` | The deserialized step inputs and metadata |
 
@@ -33,12 +40,17 @@ public sealed class SendEmailInput
 {
     public string? To { get; set; }
     public string? Subject { get; set; }
-    public object? Body { get; set; }  // object? for @triggerBody() expressions
+    public int? Attempts { get; set; }      // null when the input is missing
+    public object? Body { get; set; }       // any JSON value; from an expression it is a JsonElement
 }
 ```
 
-> [!NOTE]
-> Properties that receive `@triggerBody()` expressions should be typed as `object?` because the resolved value is a `JsonElement`. Use `ToString()` or a helper to normalise.
+Give a property the type that you need: values from expressions are converted like literals. Use `object?` only when the type is not known in advance. A value that cannot be converted fails the step.
+
+> [!WARNING]
+> Texts with numbers are read with the invariant culture. The point is the decimal separator, and the comma is only a thousands separator: `"12.50"` becomes `12.5`, but `"12,50"` becomes `1250`. Send amounts as JSON numbers, or with a point.
+
+See [Expressions](expressions.md#receiving-expressions-in-handlers) for more about types, and for the [inputs in which expressions are evaluated](expressions.md#where-expressions-are-evaluated).
 
 ## Minimal Handler Example
 
@@ -54,7 +66,7 @@ public sealed class LogMessageHandler : IStepHandler<LogMessageInput>
         IFlowDefinition flow,
         IStepInstance<LogMessageInput> step)
     {
-        var msg = step.Inputs.Message?.ToString() ?? step.Key;
+        var msg = step.Inputs.Message ?? step.Key;
 
         _logger.LogInformation(
             "[Flow {RunId}] {Step}: {Message}",
@@ -66,13 +78,13 @@ public sealed class LogMessageHandler : IStepHandler<LogMessageInput>
 
 public sealed class LogMessageInput
 {
-    public object? Message { get; set; }
+    public string? Message { get; set; }
 }
 ```
 
 ## Registration
 
-Register handlers in `Program.cs` or a startup extension. The string name must match `StepMetadata.Type` exactly.
+Register handlers in `Program.cs` or a startup extension. The string name must be the one in `StepMetadata.Type`; upper and lower case do not matter. When two handlers have the same name, the first one is used.
 
 ```csharp
 builder.Services.AddStepHandler<LogMessageHandler>("LogMessage");
@@ -81,6 +93,13 @@ builder.Services.AddStepHandler<QueryDatabaseHandler>("QueryDatabase");
 ```
 
 Handlers are resolved from DI per-job execution, so they can receive constructor-injected services (`ILogger`, `HttpClient`, `DbConnectionFactory`, etc.).
+
+**Register the handlers on every host that runs steps.** When the type of a step has no handler:
+
+- The host logs a warning when it starts (EventId 5036) that names the flow and the missing types. It starts all the same, because a host that only shows the dashboard does not need the handlers.
+- The step **fails** with `No handler registered for type '…'` (EventId 2002, Error). After you have deployed the handler, you can retry the step from the dashboard.
+
+For flows that are [pinned](manifest-pinning.md), a missing handler stops the host at startup.
 
 ## Returning Typed Output
 
@@ -106,11 +125,39 @@ return new StepResult<OrderResult>
 };
 ```
 
+| Status | Meaning |
+|---|---|
+| `Succeeded` | The default. The steps after this one can run. |
+| `Failed` | The step failed, for the reason in `FailedReason`. |
+| `Skipped` | The handler decided that there is nothing to do. The steps after this one follow their `RunAfter`. |
+| `Pending` | Run this step again after `DelayNextStep` (10 seconds when it is not set). See [Polling Steps](polling.md). |
+
+> [!IMPORTANT]
+> Never return `StepStatus.Running`. It is reserved for `ForEach`: the step would not end, and the run would stay `Running`. Return `Pending` when the work is not finished yet.
+
+## Errors and Retries
+
+An exception in a handler fails the step, with the exception as the reason. **There is no automatic retry**, on any runtime: a failed step stays `Failed` until somebody retries it from the dashboard or its API.
+
+Handle short failures, such as a timeout of an API, inside the handler, for example with the resilience handlers of `HttpClient`. To wait for a longer time, return `Pending`.
+
+There is also no time limit for a step: a handler that hangs keeps its step `Running`, and the timeout of a run does not interrupt it. Set timeouts in the handler.
+
+> [!IMPORTANT]
+> **A step has one recorded outcome, but its handler can run more than once, and two runs of it can overlap for a while:** after a crash, when a host loses the database and cannot
+> renew its hold on the step (the first handler is not told, and goes on), or when the output cannot be saved. Give the system that you call a key that is the same each time, such as `RunId` + `step.Key`, so that it
+> recognises a repeated request.
+
 ## Reading Upstream Outputs
 
 Downstream handlers can read outputs from any previous step in the same run using `IOutputsRepository`:
 
 ```csharp
+public sealed class SaveResultInput
+{
+    public string FetchStepKey { get; set; } = "fetch_orders";
+}
+
 public sealed class SaveResultHandler : IStepHandler<SaveResultInput>
 {
     private readonly IOutputsRepository _outputs;
@@ -130,7 +177,7 @@ public sealed class SaveResultHandler : IStepHandler<SaveResultInput>
             throw new InvalidOperationException("Upstream step output not found.");
 
         // ... save logic
-        return new { Saved = orders?.Count ?? 0 };
+        return new { Saved = orders.Count };
     }
 }
 ```
@@ -154,6 +201,12 @@ public sealed class AuditLogger
         // ...
     }
 }
+```
+
+Register such a service as scoped or transient, not as a singleton: the accessor belongs to the scope of one step.
+
+```csharp
+builder.Services.AddScoped<AuditLogger>();
 ```
 
 ## Cancellation Semantics

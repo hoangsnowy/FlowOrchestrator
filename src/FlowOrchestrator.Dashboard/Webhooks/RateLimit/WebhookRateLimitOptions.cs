@@ -9,7 +9,7 @@ public sealed class WebhookRateLimitOptions
     /// <summary>Sustained throughput in permits per second.</summary>
     public double PermitsPerSecond { get; set; }
 
-    /// <summary>Maximum burst size; <see cref="PermitsPerSecond"/> if not specified.</summary>
+    /// <summary>Maximum burst size; <see cref="PermitsPerSecond"/>, rounded up, if not specified. At least 1.</summary>
     public int? BurstSize { get; set; }
 
     /// <summary>

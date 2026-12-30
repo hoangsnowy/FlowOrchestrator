@@ -1,0 +1,47 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(FlowOrchestratorTargetFrameworks)</TargetFrameworks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit.v3.mtp-off" />
+    <PackageReference Include="xunit.runner.visualstudio">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+    <PackageReference Include="coverlet.collector">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
+    <!-- Used by the samples of the documentation. A sample is compiled against everything that this project references. -->
+    <PackageReference Include="Hangfire.AspNetCore" />
+    <PackageReference Include="Hangfire.InMemory" />
+    <PackageReference Include="Hangfire.PostgreSql" />
+    <PackageReference Include="Hangfire.SqlServer" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.OpenIdConnect" />
+    <PackageReference Include="OpenTelemetry.Exporter.Console" />
+    <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" />
+    <PackageReference Include="OpenTelemetry.Extensions.Hosting" />
+    <PackageReference Include="OpenTelemetry.Instrumentation.AspNetCore" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\FlowOrchestrator.Core\FlowOrchestrator.Core.csproj" />
+    <ProjectReference Include="..\..\..\src\FlowOrchestrator.Dashboard\FlowOrchestrator.Dashboard.csproj" />
+    <ProjectReference Include="..\..\..\src\FlowOrchestrator.Hangfire\FlowOrchestrator.Hangfire.csproj" />
+    <ProjectReference Include="..\..\..\src\FlowOrchestrator.InMemory\FlowOrchestrator.InMemory.csproj" />
+    <ProjectReference Include="..\..\..\src\FlowOrchestrator.OpenTelemetry\FlowOrchestrator.OpenTelemetry.csproj" />
+    <ProjectReference Include="..\..\..\src\FlowOrchestrator.PostgreSQL\FlowOrchestrator.PostgreSQL.csproj" />
+    <ProjectReference Include="..\..\..\src\FlowOrchestrator.ServiceBus\FlowOrchestrator.ServiceBus.csproj" />
+    <ProjectReference Include="..\..\..\src\FlowOrchestrator.SqlServer\FlowOrchestrator.SqlServer.csproj" />
+    <ProjectReference Include="..\..\..\src\FlowOrchestrator.Testing\FlowOrchestrator.Testing.csproj" />
+  </ItemGroup>
+
+</Project>

@@ -36,6 +36,9 @@ between types:
 * Mismatched types (e.g. comparing a string to a number) throw `FlowExpressionException`
   and the step is recorded as `Skipped` with the error message in the trace.
 
+Values from a header, and from a webhook with a form body, are always strings. Compare them with a string:
+`@triggerHeaders()['X-Priority'] == '1'`, not `== 1`.
+
 ## Worked Examples
 
 ### 1 — Status-only (legacy syntax — still supported)
@@ -46,6 +49,9 @@ RunAfter = new RunAfterCollection
     ["validate"] = [StepStatus.Succeeded]
 }
 ```
+
+A condition without statuses, `["validate"] = []` or one with only a `When` clause, is met when the predecessor has ended in any way:
+`Succeeded`, `Failed` or `Skipped`. The step waits until then.
 
 ### 2 — When-only
 
@@ -61,8 +67,11 @@ RunAfter = new RunAfterCollection
 }
 ```
 
-The empty key `""` is a synthetic entry-trigger marker — useful when you want to
-attach a `When` clause to an entry step that has no real predecessor.
+The empty key `""` stands for the trigger. Use it to attach a `When` clause to an entry step, which has no
+predecessor. When the clause is false, the step is `Skipped`, and the steps after it follow their own `RunAfter`.
+
+It works for the steps of the flow, not for steps inside a `ForEach`: the host refuses such a flow when it
+starts. Put the clause on the loop, or on a step of the loop body that runs after another one.
 
 ### 3 — Combined status + when
 
@@ -93,7 +102,7 @@ Step runs only when `fetch_order` Succeeded **AND** the resolved amount is great
             When     = "@triggerBody().amount > 1000"
         }
     },
-    ...
+    Inputs = new Dictionary<string, object?> { ["message"] = "Needs a manager." }
 },
 
 ["auto_approve"] = new StepMetadata
@@ -107,7 +116,7 @@ Step runs only when `fetch_order` Succeeded **AND** the resolved amount is great
             When     = "@triggerBody().amount <= 1000"
         }
     },
-    ...
+    Inputs = new Dictionary<string, object?> { ["message"] = "Approved automatically." }
 },
 
 ["complete"] = new StepMetadata
@@ -118,13 +127,20 @@ Step runs only when `fetch_order` Succeeded **AND** the resolved amount is great
         ["high_value_approve"] = [StepStatus.Succeeded, StepStatus.Skipped],
         ["auto_approve"]       = [StepStatus.Succeeded, StepStatus.Skipped]
     },
-    ...
+    Inputs = new Dictionary<string, object?> { ["message"] = "Done." }
 }
 ```
 
-`complete` accepts both `Succeeded` and `Skipped` from each branch, so the run always
-finishes regardless of which branch took effect. See
-[`AmountThresholdFlow`](https://github.com/hoangsnowy/FlowOrchestrator-/blob/main/samples/FlowOrchestrator.SampleApp/Flows/AmountThresholdFlow.cs)
+`complete` accepts both `Succeeded` and `Skipped` from each branch, so it runs whichever branch was taken.
+When a payload has no `amount`, or it is not a number (`"1500"` is a text), **both** branches are skipped, `complete` still runs, and the run
+ends `Succeeded` without an approval.
+
+> [!WARNING]
+> A clause that cannot be evaluated skips its step and does not fail the run. The host warns at startup about mistakes that can be seen without a payload, such as an unknown step or expression (EventId 5037). Whether the types fit is only known with one, so test each
+> clause with real ones, set an alert on EventId 2005, and add a step for the case that no branch was taken.
+
+See
+[`AmountThresholdFlow`](https://github.com/hoangsnowy/FlowOrchestrator/blob/main/samples/FlowOrchestrator.SampleApp/Flows/AmountThresholdFlow.cs)
 for the runnable sample.
 
 ### 5 — Complex boolean
@@ -132,6 +148,7 @@ for the runnable sample.
 ```csharp
 ["escalate"] = new StepMetadata
 {
+    Type = "LogMessage",
     RunAfter = new RunAfterCollection
     {
         ["risk_check"] = new RunAfterCondition
@@ -168,7 +185,7 @@ hoping the failure cascade will cause downstream steps to be skipped. Don't do t
 * The run history shows a `Failed` status, polluting metrics and alerting.
 * The exception message is opaque — readers can't tell whether it was an intentional
   branch or an actual bug.
-* Retry logic will retry the "fake failure" repeatedly.
+* The run ends `Failed`, although nothing went wrong, and somebody has to look at it.
 
 A `When` clause cleanly expresses intent (this branch is *intentionally* not running),
 records a clean `Skipped` status, and surfaces the decision in the dashboard.

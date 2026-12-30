@@ -8,7 +8,8 @@ run **side by side**:
 | Configure | `FlowDashboard:BasicAuth` | `FlowDashboard:Authorization` + your host's `AddAuthentication` |
 | Users | one shared account | your identity provider's users |
 | Roles | none — full access | `flow-viewer` (read) / `flow-operator` (read + change) |
-| SSO, MFA, audit, logout | no | from the identity provider |
+| SSO, MFA, sign-in log, logout | no | from the identity provider |
+| Who changed what | EventId `4111` in your log, with the shared account as the user | EventId `4111` in your log, with the name of the user |
 | Good for | scripts, probes, local dev, internal tools behind a VPN | anything people sign in to |
 
 With both on, a request that carries valid Basic credentials gets full access exactly as before, and a
@@ -28,6 +29,10 @@ host environment:
 | `Development` | full operator access (read + change), secrets shown | Warning, EventId `4105` |
 | anything else (`Production`, `Staging`, …) | **read-only**: state-changing calls answer `403`, secrets masked as for a viewer | Error, EventId `4103` |
 | anything else, with `AllowAnonymousOperators: true` | full operator access, secrets shown | Error, EventId `4104` |
+
+> [!WARNING]
+> Without a login, everybody who can reach the URL can **read the payloads of all runs**: trigger bodies, inputs and outputs. Only fields whose **name** looks like a secret (`token`, `password`, …) are masked. Names, addresses
+> and amounts are not. Configure a login before you deploy.
 
 Read-only means exactly what a signed-in `flow-viewer` gets: trigger, rerun, retry, cancel, signal,
 enable / disable and schedule changes are refused with `403`, and flow manifests, run trigger bodies and
@@ -109,7 +114,8 @@ found in access tokens (useful with `AddJwtBearer` for API clients).
 | `Authorization.AdditionalAuthenticationSchemes` | `[]` | Extra schemes tried after `AuthenticationScheme`, e.g. `["Bearer"]` from `AddJwtBearer` for machine clients. Same roles and policies apply. |
 | `Authorization.UnregisteredFlowSignals` | `Deny` | Signals for runs of flows this host does not register: `Deny` refuses them for everyone; `OperatorRule` lets operators deliver them (restrictions not enforced). |
 
-A misnamed scheme fails at startup (`MapFlowDashboard` throws), not on the first request.
+A misnamed scheme fails at startup (`MapFlowDashboard` throws), not on the first request. So does a host that maps the dashboard without
+`AddFlowDashboard`: Basic Auth and the gates of the webhooks are registered there.
 
 ### API clients (bearer tokens)
 
@@ -192,6 +198,15 @@ Unchanged: set both `BasicAuth.Username` and `BasicAuth.Password`. At startup th
 warning (EventId `4100`) when Basic Auth is the only protection outside the `Development` environment, and
 `4101` when the password is a well-known default, shorter than 12 characters, or equal to the user name.
 
+Use it over HTTPS only. There is no limit on wrong passwords, and they are not logged.
+
+## Who changed what
+
+Each change through the dashboard or its API is logged with EventId `4111`, level information, in the category `FlowOrchestrator.Dashboard.Audit`: the user, the method, the path (which names the flow, run, step, signal or
+schedule) and the status code, or `failed` when the call ended with an error or `503`. The body is not logged. Nothing is stored in the database, so keep this category for as long as your rules ask for. The dashboard of Hangfire is not covered.
+
+There is no access per flow or per team: a viewer sees all flows, and an operator can change all of them. Only signals can be [restricted](wait-for-signal.md#restricted-signals) to certain people.
+
 ## Local demo
 
 `dotnet run --project FlowOrchestrator.AppHost` starts a Keycloak container on <http://localhost:8088> with
@@ -203,16 +218,21 @@ side. The demo realm is for local use only.
 ## Hardening notes
 
 - **Cross-site requests.** Every state-changing call (`POST` / `PUT`) is rejected with `403` when the
-  browser marks it cross-site (`Sec-Fetch-Site` other than `same-origin`) or sends an `Origin` for another
-  host. Keep the auth cookie `HttpOnly` and `SameSite=Lax` (or `Strict`); never `SameSite=None`.
+  browser marks it cross-site (`Sec-Fetch-Site` other than `same-origin` or `none`) or, without that header, sends an `Origin` for
+  another host. Keep the auth cookie `HttpOnly` and `SameSite=Lax` (or `Strict`); never `SameSite=None`.
 - **Secrets.** Viewers get flow manifests, run trigger bodies and headers, step / attempt inputs and
   outputs and the webhook delivery log with every value under a secret-looking name masked (`*secret*`,
   `*password*`, `*pwd*`, `*token*`, `*apikey*`, `*privatekey*`, `*subscriptionkey*`, `*functionskey*`,
   `*accesskey*`, `*authorization*`, `*cookie*`, `*signature*`, HMAC / signing keys, SAS …). Names are
   compared case-insensitively with `-`, `_`, `.` and spaces ignored, so `X-Api-Key`, `api_key` and `apiKey`
-  are the same name. Matching is deliberately broad: a harmless name such as `tokenCount` is masked too.
+  are the same name. JSON that is stored as a string is masked as well. Matching is deliberately broad: a harmless name such as `tokenCount` is masked too.
   Operators see everything as stored, so treat the operator role as privileged. Masking is by name — keep
   real secrets out of manifests where you can.
+- **Errors.** When a step throws, viewers see the type of the exception only. Its message and stack trace are for operators: they
+  repeat values that are masked elsewhere, and name hosts and paths. A reason that a handler returns itself
+  (`StepResult.FailedReason`) is shown to viewers, unless it speaks of something that looks like a secret. The values that a `When`
+  clause read are hidden when they hold a secret or an error. Viewers cannot search step payloads (`deep=true`) either.
+  What a step writes into its own output is not looked at for exceptions: one that keeps the error of another step there shows it to viewers.
 - **Reverse proxies.** Over plain HTTP browsers send no `Sec-Fetch-Site`, so the dashboard compares
   `Origin` with `Host`. If your proxy rewrites `Host` (and ForwardedHeaders middleware does not restore it),
   list the public origin in `FlowDashboard:TrustedOrigins` (e.g. `["http://flows.corp"]`) or the

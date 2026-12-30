@@ -110,6 +110,9 @@ internal sealed class FlowRunRecoveryHostedService : IHostedService
             : runControlOptions.OrphanedClaimTimeout;
     }
 
+    /// <summary>Waits between two tries; replaced in tests.</summary>
+    internal Func<TimeSpan, Task> Pause { get; init; } = Task.Delay;
+
     /// <summary>Scans active runs and re-dispatches any orphaned steps.</summary>
     public async Task StartAsync(CancellationToken cancellationToken)
     {
@@ -145,7 +148,10 @@ internal sealed class FlowRunRecoveryHostedService : IHostedService
             _announcer,
             _logger,
             _orphanedClaimTimeout,
-            _pinStore);
+            _pinStore)
+        {
+            Pause = Pause
+        };
 
         foreach (var run in activeRuns)
         {

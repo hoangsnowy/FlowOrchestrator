@@ -6,6 +6,81 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed — a step with a `RunAfter` without statuses did not wait for its predecessor
+
+`RunAfter = { ["approve"] = new RunAfterCondition { When = "…" } }`, or `["approve"] = []`, means that `approve` may end in any way. But it was also met while `approve` was still `Running` or `Pending`, whenever the graph was looked at in between:
+
+- **when a host started** (a deploy, a restart, a new replica). A `When` clause then read an output that was not there yet, and the step was skipped for good, although the approval came later;
+- when `approve` was a `ForEach`: the step ran beside the iterations;
+- when another predecessor of the same step ended first.
+
+The step now waits until its predecessor has ended. Steps with statuses are not affected. A step that has been skipped by mistake stays skipped: run the flow again. While hosts of 2.3 are still running during a deploy, they go on as before.
+
+**Check your flows for a step that a loop waits for:** if `["loop"] = []` starts a step that sends the signal the iterations of that loop wait for, the two now wait for each other. Start it from a step before the loop.
+
+### Fixed — a condition on the trigger stopped the host
+
+`RunAfter = { [""] = new RunAfterCondition { When = "@triggerBody()?.priority == 'high'" } }`, which [the documentation](docs/articles/conditional-execution.md) shows for an entry step, was refused at startup as a missing step `''`. It works now. Inside a loop it is refused with a
+message that says so, as the first steps of an iteration are started without looking at their clauses. A flow whose only entry step is inside a loop is refused too; each of its triggers failed.
+
+### Changed — work that was left out without a word is a failure now
+
+**Read this before you upgrade:** runs that ended `Succeeded` with a step or a loop left out can end `Failed`, and your alerts may tell you.
+
+- **A step whose type has no handler fails.** It was `Skipped`, most often because one `AddStepHandler` was forgotten, and the run went on. Steps that accept only `Skipped` from it no longer run. A host names such types when it starts (EventId 5036).
+  After you have deployed the handler, retry the step.
+- **A `ForEach` over something that is no list fails:** one object, a number, a text, an expression with a typing error, or `@steps(…)`, which is not supported there. It ran no iteration and succeeded. `null`, a missing field, a blank text and an empty
+  list are still loops without iterations.
+- **A `ForEach` over a request header works.** `@triggerHeaders()['X-Batch-Ids']` was documented and never ran an iteration. The header is a JSON array, or values with commas between them.
+
+### Changed — more is logged
+
+EventIds 1000 (run started), 1001 (run completed), 2000, 2001, 2003 (step started, completed, skipped) and 3000 were documented and never logged. The first two are at level information, so there are two more lines for each run; 1001 is a warning when the
+run `Failed` or `TimedOut`. The others are at level debug. EventId 2002 (error) now also comes when a handler returns `StepStatus.Failed`, with its `FailedReason`: do not put a response body or a secret in there.
+
+### Added — who changed what, and warnings at startup
+
+- **Each change through the dashboard or its API is logged with the user** (EventId 4111, information, category `FlowOrchestrator.Dashboard.Audit`): trigger, re-run, retry, cancel, signal, enable, disable, unpin and schedules, with method, path and
+  status code. The body is not logged, and nothing is stored in the database.
+- **A webhook that everybody can call** is named when the host starts (EventId 4018). If that is meant, set `webhookSignatureScheme` to `None`.
+- **A `When` clause with a mistake** that can be seen without a payload is named when the host starts (EventId 5037): the step is skipped, or runs, when it should not, and the run can succeed. The text of EventId 2005 said that such a step fails; it is skipped.
+
+### Fixed — a schedule that had been paused once ignored later deploys
+
+Pausing stored the cron of the manifest as an override, and an override wins over the manifest for good. Pause and resume store none now, and `PUT …/cron` with the expression of the manifest removes one.
+
+**A schedule that was paused with an earlier version may still have such an override.** Look for rows with a `CronOverride` in `FlowScheduleStates` (`flow_schedule_states`). If it is not meant, set the cron of the manifest with
+`PUT /flows/api/schedules/{jobId}/cron`.
+
+**Service Bus:** all hosts of a schedule now follow the cron that the database has for it: the override, or else the manifest of the version that was started last. A host that had not heard of a change could keep a replaced schedule alive, or, when
+the override was changed on one host and removed on another, the schedule could stop for good while the dashboard showed it as active. Each host compares the schedules of the database with the queue once a minute, and starts what is missing after two minutes. When the database does not answer, a run waits until it is known that the schedule is not paused.
+A queue `flow-cron-triggers` that you have created yourself should have duplicate detection, as the one that the runtime creates; see [Configuration](docs/articles/configuration.md).
+
+With `PersistOverrides = false`, the list of schedules shows the cron that a job really has, and pause and resume do not bring back an override from before the last restart.
+A new cron for a schedule that was paused before the restart, and that the restart has started again, now applies. The answer was 200, and the schedule went on with the old cron.
+
+### Fixed — smaller things that did not do what the documentation says
+
+- **A host on .NET 10 with `UseInMemoryRuntime()`** ended every clean stop with an unhandled `ObjectDisposedException` and an exit code that means failure. The container did not dispose the rest of its services then, so an exporter could lose its last
+  traces or logs. Hosts on .NET 11 stopped cleanly.
+- **"Send signal" in the dashboard** used the name as it is written in the manifest. With an expression, or without a name, nobody waited for that. The new endpoint `GET /flows/api/runs/{runId}/signals` lists the signals that a run waits for.
+  Viewers no longer see the name of a signal in the inputs of its `WaitForSignal` step and in the error of its timeout, as it can come from a field of the payload that is masked for them. A later step that reads that error still shows it.
+- **`IExecutionContext.PrincipalId`** is the user who has started or re-run a flow in the dashboard. It was always `null`. It is not stored with the run, so it is `null` again after a retry, a signal or a recovery.
+- **`AddFlowOrchestratorHealthChecks(failureStatus: …)`** was ignored.
+- **A schedule id with its GUID in upper case**, sent to `/flows/api/schedules/{jobId}/…`, means the same schedule. A new cron or a resume could make a second schedule beside the first, and both fired.
+  Such a second schedule stays in the storage of Hangfire. Pause it once in the dashboard, which removes it, and resume the schedule then. If it was paused before the upgrade, the list shows it until you delete its row in `FlowScheduleStates` (`flow_schedule_states`).
+- **The payload of a signal** had no size limit. `WebhookSecurityOptions.MaxBodyBytes` (1 MiB) applies to it now, as to the payload of a trigger; a larger one gets `413`.
+- **A storage backend of your own without `IFlowSignalStore`** did not start in Development. Only `WaitForSignal` steps fail there now.
+- **PostgreSQL: a host whose account may not create tables** did not start, although the schema was complete. The [production checklist](docs/articles/production-checklist.md#owning-ddl-changes) has the rights that it needs.
+- **SQL Server: the page of a run** could answer `503` while its steps were written, because the query was chosen as a deadlock victim. It gives way to the writes and reads again.
+- **The Mermaid diagram** had no arrow for a `RunAfter` without statuses, and a box too many for a condition on the trigger.
+- **The webhooks of the sample application** can be called with the commands in its README.
+
+### Documentation
+
+All pages have been compared with the code. A test compiles every C# sample now, and compares the lists of event ids, metrics, endpoints, options and webhook inputs with the code; the SQL for owners of their schema is run against both databases. Corrections that
+matter if you followed the old text: a step that throws is never retried on its own, not even on Hangfire; two runs of a handler can overlap; a backup of the database has to include the tables of Hangfire; without a login everybody can read all payloads; a step that you rename runs again in runs in flight; a run timeout does not interrupt a step; without a verified signature, replay protection for the whole host refuses webhooks that send no timestamp.
+
 ### Changed — Service Bus runs 32 steps of a flow at once, not 8
 
 The default of `ServiceBusRuntimeOptions.MaxConcurrentCallsPerSubscription` goes from 8 to 32. A step on this runtime mostly waits for the broker and the store, so with 8 messages waited while the host had
@@ -18,6 +93,91 @@ little to do. On a real namespace, 1,000 runs with handlers that do nothing took
 - hold large payloads in memory.
 
 Hosts that set the option already are not affected, nor are Hangfire and the in-memory runtime. See [Service Bus concurrency](docs/articles/production-checklist.md#service-bus-concurrency) for the limits of the database and the broker.
+
+## [2.3.2] - 2026-12-30
+
+Security release. **Every host with a webhook, or with users who may only view the dashboard, should upgrade.** It also fixes triggers that fail while the database is away, in 2.3.0 and 2.3.1. No API and no schema change.
+
+It fixes [GHSA-hxf6-462w-pv7c](https://github.com/hoangsnowy/FlowOrchestrator/security/advisories/GHSA-hxf6-462w-pv7c) (webhook keys that nothing checked), [GHSA-vv79-5q8p-4252](https://github.com/hoangsnowy/FlowOrchestrator/security/advisories/GHSA-vv79-5q8p-4252) (IP lists),
+[GHSA-wqjj-fmvh-3rq2](https://github.com/hoangsnowy/FlowOrchestrator/security/advisories/GHSA-wqjj-fmvh-3rq2) (the body of Twilio webhooks) and
+[GHSA-pj34-264c-vgx8](https://github.com/hoangsnowy/FlowOrchestrator/security/advisories/GHSA-pj34-264c-vgx8) (what viewers of the dashboard could read).
+
+### Security — a webhook could be open although it had a key
+
+**Read this before you upgrade: a host with one of these settings no longer starts.** The message names the flow, the trigger and what to change.
+
+- **`webhookHmacKey` without `webhookSignatureScheme`.** No signature was checked, so everybody who knew the URL could start runs. The hardening checklist in `SECURITY.md` asked for the key and did not mention the scheme. Name the scheme of the
+  sender, use `webhookSecret` if it sends a shared key, or set the scheme to `None` if its requests are not signed.
+- **`webhookSecret` or `webhookHmacKey` without a usable value,** most often because the setting that it is read from is missing, or because it is not a text (`GetSection("Key")` without `.Value`). An empty secret left the webhook open. Supply the
+  value, or leave the input out if everybody may call the webhook.
+- **An IP list that cannot be read:** an unknown preset (`githb`), an entry that is not an address in full (`203.0.113` means 203.0.0.113 to .NET), or an allow list without entries. Such entries were dropped, and an allow list with nothing left in
+  it admitted everybody.
+- **An input that is set twice in different spellings** (`webhookSecret` and `WebhookSecret`).
+- **A limit that cannot be read:** `webhookReplayToleranceSeconds = "5m"`, a `TimeSpan` or a negative number, a rate or burst that is not a number, a burst below 1 beside a rate, a `webhookRateLimitPerIp` that is neither true nor false. Such a
+  value was ignored, and the endpoint had no such protection. A blank text still counts as not set. Not checked with `EnforcementMode = Off`.
+- **`MapFlowDashboard()` without `AddFlowDashboard(...)`.** The dashboard came up, but webhooks skipped their gates and Basic Auth was not read from the configuration.
+
+On a host that has not seen the flow at startup, `Enforce`, the default, refuses the deliveries instead: `401` with `signature_scheme_missing`, `key_not_configured` or `secret_not_configured`, `403` with `ip_rules_invalid`. `Audit` records them and lets them through, except for `secret_not_configured`. For a limit that cannot be read, the
+value of the host applies. EventId 4015 says once what is wrong.
+
+**These protections now work where they did not, so requests that got through may be refused:**
+
+- IPv4 entries on a listener for both address families (`http://*:8080`, the default in containers), which reports callers as `::ffff:203.0.113.7`. A deny list blocked nobody there, and an allow list everybody. Entries in that notation
+  apply to IPv4 callers as well.
+- Callers behind a proxy that appends the port in `X-Forwarded-For`, as Azure Application Gateway does. The rules were applied to the address of the proxy.
+- A `webhookSecret` or IP list in a manifest that was read from JSON, and a `webhookSecret` in another case or given as a number. All of them were ignored.
+- A blank `webhookHmacKey` or `webhookHmacKeyPrevious` beside a scheme. A signature made with that blank text was accepted.
+- The body of a webhook with the scheme `Twilio`, or `Custom` with the strategy `UrlPlusSortedForm`, when it is no form. Twilio signs the URL then, with the hash of the body in it, and nobody compared the hash. A JSON body without `bodySHA256` in the
+  URL is refused, and so is any other body than the one of the hash.
+
+### Security — viewers could read what the dashboard masks
+
+This concerns callers with the role `flow-viewer`, and everybody on a dashboard without authentication outside Development. Operators see what they saw before.
+
+- **Search.** `GET /flows/api/runs?deep=true` told whether a masked value contains a text, and so gave it away piece by piece. `deep` is ignored for viewers now, and the page does not offer it to them.
+- **Errors.** The message and stack trace of an exception were shown in run detail, the timeline and the event stream. Viewers see its type now. A reason that your handler returns in `StepResult.FailedReason` stays visible, unless it speaks of something
+  that looks like a secret.
+- **Why a step was skipped.** The evaluation of a `When` clause showed the values that it read, such as a whole output with a token in it, or the error of another step.
+- **JSON in a string,** such as the body that a step received from an API, or the value of a header, was not masked.
+
+### Fixed — webhook settings that did not do what the documentation says
+
+- **Audit mode refused genuine deliveries** with `401` if the key is in `webhookSecret` and the IP, rate or replay gate objected to them. It records the objection and lets them through, as it always did with the key in `webhookHmacKey`.
+- **`webhookSignatureScheme = "Custom"` with a signed timestamp** read `webhookTimestampHeader` only when `webhookRequireTimestamp` was set, and refused every delivery otherwise.
+- **A verifier of your own** (`AddWebhookSignatureVerifier`) that the manifest names in another case answered `500`.
+- **IP presets refused genuine deliveries.** `github`, `stripe`, `shopify`, `atlassian` and `bitbucket` were out of date, `shopify` entirely, and have the lists that the publishers show on 2026-12-29. `twilio`, `square`, `slack`, `mailgun` and
+  `zoom` are unchanged: there is no such list, or it was not compared. Do not rely on them, and verify the signature.
+- **The rate limit did not keep the rate that was set.** A rate below one per second was rounded up to one, and a burst below the rate capped it: 10 per second with a burst of 1 let one delivery through. If you set a small burst to get a lower rate,
+  lower the rate instead.
+- **A burst or `webhookRateLimitPerIp` on a trigger without a rate** was ignored. They change the limit of the host now.
+- **With `perIp`, the limiter kept a bucket and a timer for every address** until the process ended. It has no timers now and drops the buckets of callers that are gone.
+- **`webhookRateLimitPerIp` given as a text**, as `appsettings.json` gives it, was ignored, as were a rate or tolerance of the type `decimal` or `float`.
+- **Deliveries to a disabled flow (`403`) and bodies over the limit (`413`)** left no trace. They are logged (EventId 4016 and 4004, once a minute at the most) and counted in `webhook_received_total` and `webhook_rejected_total`, with the reasons `flow_disabled` and
+  `payload_too_large`. They still get no row in the delivery log.
+- **A row of the delivery log that could not be written** for an accepted delivery was lost without a word. It is logged (EventId 4008).
+- **`webhookAcceptedVersions`** in a manifest read from JSON was ignored.
+
+The page about [webhook hardening](docs/articles/webhook-hardening.md) has been compared with the code line by line. Three corrections matter if you followed it: Svix, Clerk and Resend send `svix-*` headers, which the `StandardWebhooks` scheme does not read,
+and Lemon Squeezy uses neither; the page has the settings for them now. An address on the deny list is refused also when it is on the allow list. `webhookNonceHeader` has no effect on a signed delivery.
+
+### Fixed — a trigger that failed could start its run later, without the payload
+
+When a trigger failed after its run had been recorded, and before the first step was sent, the caller was told so, but the run stayed `Running` without a step. The next host that started then ran it, often beside
+the run of the repeated request, and with an empty payload if that had not been saved yet. With an idempotency key the run was closed, but not when the database was away for more than a moment.
+
+- **`runTimeoutSeconds` in the payload did this every time when it was not a number:** `"60"` and `null` were answered with a `500`. Seconds may be given as text now, and also in a dictionary that was read from JSON. Anything that is not a positive whole number is ignored, as the documentation always said.
+- **Such a run is closed as `Failed` now, also without an idempotency key.** The engine tries up to four times, with two seconds of waiting in all, so a trigger takes longer to fail while the database is away: by that, and by what the calls themselves take. These are up to
+  nine, where there were up to seven.
+  This includes a run whose write went through while the connection was cut: when the next read failed as well, the run stayed `Running` and no log line named it.
+- **A run that could not be closed keeps its idempotency key.** The repeated request is asked to come again, and gets a run of its own once the reservation has expired (`IdempotencyReservationTimeout`, 30 seconds); the first run is cancelled then.
+  The key was freed at once, so the repeated request did the work, and the next host that started did it again with the first run.
+- **A run that another host has begun meanwhile goes on.** A host that starts while a trigger hangs finds its run and does the work. The trigger cancelled that run when it failed after that, or freed its key although the work was done, and the repeated request did it again. Now the key stays,
+  and the repeated request is a duplicate. The steps of such a run have the payload, but not the trigger headers and no run timeout, when the trigger failed before it had saved these.
+- **A run that a host finds without its payload gets it from its own record** (EventId 5035), and is left for the next host when the storage does not answer. The record has no trigger headers: when the process ended before they were saved, they are lost.
+- **If you call `IFlowOrchestrator.TriggerAsync` yourself,** leave `TriggerContext.RunId` empty, and use the same context when you call again. A run with an id of yours is left open when the trigger fails, because the same trigger may be
+  delivered again and goes on with it. With an idempotency key it is closed as before, and its id is refused from then on.
+- `FlowRunRecord.TriggerDataJson` of a typed payload has the names that the steps read (`orderId`, not `OrderId`). A re-run took the other ones.
+- `DefaultRunTimeout = TimeSpan.MaxValue` means no timeout. It failed every trigger.
 
 ## [2.3.1] - 2026-12-26
 
@@ -1846,6 +2006,57 @@ package: packages can be mixed at different 2.x versions, so no internal is a cr
     and PostgreSQL.
   - `InMemoryFlowRunStore` run search no longer formats `run.Id.ToString()` for each candidate run. A
     search over 10k runs drops from 1,016 KB to 79 KB.
+
+## [1.34.10] - 2026-12-30
+
+Security release for the 1.34 line (.NET 8 / 9 / 10). Every host with a webhook, or with users who may only view the dashboard, should upgrade. No API change and no manual migration step.
+
+It fixes [GHSA-hxf6-462w-pv7c](https://github.com/hoangsnowy/FlowOrchestrator/security/advisories/GHSA-hxf6-462w-pv7c) (webhook keys that nothing checked), [GHSA-vv79-5q8p-4252](https://github.com/hoangsnowy/FlowOrchestrator/security/advisories/GHSA-vv79-5q8p-4252) (IP lists),
+[GHSA-wqjj-fmvh-3rq2](https://github.com/hoangsnowy/FlowOrchestrator/security/advisories/GHSA-wqjj-fmvh-3rq2) (the body of Twilio webhooks) and
+[GHSA-pj34-264c-vgx8](https://github.com/hoangsnowy/FlowOrchestrator/security/advisories/GHSA-pj34-264c-vgx8) (what viewers of the dashboard could read).
+
+### Security — a webhook could be open although it had a key
+
+**Read this before you upgrade if you use `WebhookEnforcementMode.Enforce` or `Audit`: a host with one of these settings no longer starts.** The message names the flow, the trigger and what to change.
+
+- **`webhookHmacKey` without `webhookSignatureScheme`.** No signature was checked, so everybody who knew the URL could start runs. The hardening checklist in `SECURITY.md` asked for the key and did not mention the scheme. Name the scheme of the
+  sender, use `webhookSecret` if it sends a shared key, or set the scheme to `None` if its requests are not signed.
+- **`webhookSecret` or `webhookHmacKey` without a usable value,** most often because the setting that it is read from is missing, or because it is not a text (`GetSection("Key")` without `.Value`). An empty secret left the webhook open. Supply the
+  value, or leave the input out if everybody may call the webhook. (An empty `webhookSecret` beside a scheme and its `webhookHmacKey` does not stop the host: the signature protects that webhook.)
+- **An IP list that cannot be read:** an unknown preset (`githb`), an entry that is not an address in full (`203.0.113` means 203.0.0.113 to .NET), or an allow list without entries. Such entries were dropped, and an allow list with nothing left in
+  it admitted everybody.
+- **An input that is set twice in different spellings** (`webhookSecret` and `WebhookSecret`).
+- **A scheme, an HMAC key or an IP list on a host that maps the dashboard without `AddFlowDashboard(...)`.** The gates come with that call, so nothing checked them.
+
+On a host that has not seen the flow at startup, `Enforce` refuses the deliveries instead: `401` with `signature_scheme_missing`, `key_not_configured`, `secret_not_configured` or `webhook_security_missing`, `403` with `ip_rules_invalid`. `Audit` records
+them and lets them through, except for `secret_not_configured`; for `webhook_security_missing` it records nothing. EventId 4015 says once what is wrong.
+
+**With `EnforcementMode = Off`, the default of 1.x, the host starts as before.** Signatures and IP lists are not checked in that mode, as documented, and that includes a trigger that names its scheme and key. Two things change:
+
+- **A `webhookSecret` without a value refuses every delivery** with `401`, whatever stands beside it (EventId 4015). The webhook was open.
+- **The host logs a warning with the first delivery to a trigger with a scheme, an HMAC key or an IP list** (EventId 4019): nothing checks them. Set `EnforcementMode` to `Enforce`, or first to `Audit`.
+
+A trigger with an input that is set twice in different spellings answers `500` in that mode. It did so before, except on a host without `AddFlowDashboard(...)`.
+
+**These protections now work where they did not, so requests that got through may be refused:**
+
+- IPv4 entries on a listener for both address families (`http://*:8080`, the default in containers), which reports callers as `::ffff:203.0.113.7`. A deny list blocked nobody there, and an allow list everybody. Entries in that notation
+  apply to IPv4 callers as well.
+- Callers behind a proxy that appends the port in `X-Forwarded-For`, as Azure Application Gateway does. The rules were applied to the address of the proxy.
+- A `webhookSecret` or IP list in a manifest that was read from JSON, and a `webhookSecret` in another case or given as a number. All of them were ignored.
+- A blank `webhookHmacKey` or `webhookHmacKeyPrevious` beside a scheme. A signature made with that blank text was accepted.
+- The body of a webhook with the scheme `Twilio`, or `Custom` with the strategy `UrlPlusSortedForm`. For JSON, Twilio signs the URL, with the hash of the body in it, and nobody compared the hash. A body without `bodySHA256` in the URL is refused,
+  and so is any other body than the one of the hash. (Forms, as Twilio sends them for messages and calls, are answered with `400` by 1.x, as before. The page about webhook hardening said otherwise. 2.0 and later read them.)
+
+### Security — viewers could read what the dashboard masks
+
+This concerns callers with the role `flow-viewer`, and everybody on a dashboard without authentication outside Development. Operators see what they saw before.
+
+- **Search.** `GET /flows/api/runs?deep=true` told whether a masked value contains a text, and so gave it away piece by piece. `deep` is ignored for viewers now, and the page does not offer it to them.
+- **Errors.** The message and stack trace of an exception were shown in run detail, the timeline and the event stream. Viewers see its type now. A reason that your handler returns in `StepResult.FailedReason` stays visible, unless it speaks of something
+  that looks like a secret.
+- **Why a step was skipped.** The evaluation of a `When` clause showed the values that it read, such as a whole output with a token in it, or the error of another step.
+- **JSON in a string,** such as the body that a step received from an API, or the value of a header, was not masked.
 
 ## [1.34.9] - 2026-12-19
 

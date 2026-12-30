@@ -95,7 +95,7 @@ public sealed class HelloWorldFlow : IFlowDefinition
 
 ## Write a Step Handler
 
-Step handlers contain the actual business logic. Register them by type name — the name in `StepMetadata.Type` must match exactly.
+Step handlers contain the actual business logic. Register them by type name: the name in `StepMetadata.Type` is the name you register the handler with. Upper and lower case do not matter.
 
 ```csharp
 using FlowOrchestrator.Core.Abstractions;
@@ -105,7 +105,7 @@ using Microsoft.Extensions.Logging;
 // Input class — properties map to keys in StepMetadata.Inputs
 public sealed class LogMessageInput
 {
-    public object? Message { get; set; }  // object? because expressions resolve to JsonElement
+    public string? Message { get; set; }
 }
 
 public sealed class LogMessageHandler : IStepHandler<LogMessageInput>
@@ -119,7 +119,7 @@ public sealed class LogMessageHandler : IStepHandler<LogMessageInput>
         IFlowDefinition flow,
         IStepInstance<LogMessageInput> step)
     {
-        var msg = step.Inputs.Message?.ToString() ?? step.Key;
+        var msg = step.Inputs.Message ?? step.Key;
         _logger.LogInformation("[Flow {RunId}] {Step}: {Message}", ctx.RunId, step.Key, msg);
         return ValueTask.FromResult<object?>(new { Logged = msg });
     }
@@ -128,11 +128,21 @@ public sealed class LogMessageHandler : IStepHandler<LogMessageInput>
 
 ## Register Everything
 
+The samples go into `Program.cs`, between `var builder = WebApplication.CreateBuilder(args);` and `var app = builder.Build();`, with the `using` lines at the top of the file. Take the one for your runtime and storage.
+For Azure Service Bus, see [Configuration](configuration.md).
+
+> [!IMPORTANT]
+> Every step type of a flow needs an `AddStepHandler<T>()`, on every host that runs steps. A step without a handler fails with `No handler registered for type '…'`.
+> The host logs a warning (EventId 5036) with the missing types when it starts. When you have added the handler, you can retry the step.
+
 ### SQL Server
 
 ```csharp
-using FlowOrchestrator.Hangfire;   // UseHangfire()
-using FlowOrchestrator.SqlServer;  // UseSqlServer()
+using FlowOrchestrator.Core.Configuration;   // AddStepHandler()
+using FlowOrchestrator.Dashboard;            // AddFlowDashboard()
+using FlowOrchestrator.Hangfire;             // UseHangfire()
+using FlowOrchestrator.SqlServer;            // UseSqlServer()
+using Hangfire;                              // AddHangfire(), AddHangfireServer()
 
 var connStr = builder.Configuration.GetConnectionString("FlowOrchestrator")!;
 
@@ -160,8 +170,12 @@ builder.Services.AddFlowDashboard(builder.Configuration);
 ### PostgreSQL
 
 ```csharp
-using FlowOrchestrator.Hangfire;     // UseHangfire()
-using FlowOrchestrator.PostgreSQL;   // UsePostgreSql()
+using FlowOrchestrator.Core.Configuration;   // AddStepHandler()
+using FlowOrchestrator.Dashboard;            // AddFlowDashboard()
+using FlowOrchestrator.Hangfire;             // UseHangfire()
+using FlowOrchestrator.PostgreSQL;           // UsePostgreSql()
+using Hangfire;                              // AddHangfire(), AddHangfireServer()
+using Hangfire.PostgreSql;                   // UsePostgreSqlStorage()
 
 var pgConnStr = builder.Configuration.GetConnectionString("FlowOrchestratorPg")!;
 
@@ -177,6 +191,11 @@ builder.Services.AddFlowOrchestrator(options =>
     options.UseHangfire();
     options.AddFlow<HelloWorldFlow>();
 });
+
+builder.Services.AddStepHandler<LogMessageHandler>("LogMessage");
+
+// Optional dashboard
+builder.Services.AddFlowDashboard(builder.Configuration);
 ```
 
 ### In-Memory (Dev / Testing)
@@ -184,7 +203,9 @@ builder.Services.AddFlowOrchestrator(options =>
 The in-memory runtime uses a `Channel<T>`-backed step dispatcher and a `PeriodicTimer`-driven cron scheduler. It needs only `FlowOrchestrator.Core` and `FlowOrchestrator.InMemory` — no Hangfire package, registration, server or storage.
 
 ```csharp
-using FlowOrchestrator.InMemory;   // UseInMemory() / UseInMemoryRuntime()
+using FlowOrchestrator.Core.Configuration;   // AddStepHandler()
+using FlowOrchestrator.Dashboard;            // AddFlowDashboard()
+using FlowOrchestrator.InMemory;             // UseInMemory() / UseInMemoryRuntime()
 
 builder.Services.AddFlowOrchestrator(options =>
 {
@@ -192,14 +213,22 @@ builder.Services.AddFlowOrchestrator(options =>
     options.UseInMemoryRuntime();    // Channel<T> dispatcher + PeriodicTimer cron
     options.AddFlow<HelloWorldFlow>();
 });
+
+builder.Services.AddStepHandler<LogMessageHandler>("LogMessage");
+
+// Optional dashboard
+builder.Services.AddFlowDashboard(builder.Configuration);
 ```
+
+The in-memory runtime runs **one step at a time**, for all flows of the host together. Steps that run in parallel on Hangfire or Service Bus run one after the other here, and a step that takes long
+holds up all others. A step that waits (polling, `WaitForSignal`) does not hold up anything.
 
 > [!WARNING]
 > `UseInMemory()` must be called **explicitly** — there is no silent fallback. All run data is lost when the process restarts.
 
 ## Map the Dashboard
 
-Add these two lines after `var app = builder.Build();`:
+The dashboard needs `AddFlowDashboard(...)` from the samples above. Then add these two lines after `var app = builder.Build();`:
 
 ```csharp
 app.UseHangfireDashboard("/hangfire");  // Hangfire runtime only — Hangfire's own dashboard (optional)
@@ -211,10 +240,13 @@ app.MapFlowDashboard("/flows");          // FlowOrchestrator dashboard + REST AP
 For production, expose a `/health` endpoint that probes flow-store reachability so a load balancer can drop traffic when the database is unavailable:
 
 ```csharp
+using FlowOrchestrator.Core.HealthChecks;
+
 builder.Services
     .AddHealthChecks()
     .AddFlowOrchestratorHealthChecks();   // probes IFlowStore reachability
 
+// After builder.Build():
 app.MapHealthChecks("/health");
 ```
 
@@ -226,7 +258,11 @@ The check resolves whichever `IFlowStore` you registered (SQL Server, PostgreSQL
 dotnet run
 ```
 
-Navigate to `http://localhost:5000/flows`. You will see `HelloWorldFlow` listed in the Flows tab. Click **Trigger** to fire a manual run, or wait for the cron trigger to fire.
+Navigate to `http://localhost:5000/flows` (your project may use another port, see `launchSettings.json`). You will see `HelloWorldFlow` listed in the Flows tab. Click **Trigger** to fire a manual run, or wait for the cron trigger to fire.
+
+> [!NOTE]
+> This works without a login in the `Development` environment. In any other environment a trigger answers `403` until you configure a login, but everybody who can reach the URL can read the payloads of all runs.
+> See [Securing the dashboard](dashboard-security.md).
 
 ## Trigger via REST API
 
@@ -240,7 +276,7 @@ Content-Type: application/json
 The response includes the `runId`:
 
 ```json
-{ "runId": "3fa85f64-5717-4562-b3fc-2c963f66afa6", "duplicate": false, "message": "Flow 'OrderProcessingFlow' triggered." }
+{ "runId": "3fa85f64-5717-4562-b3fc-2c963f66afa6", "duplicate": false, "message": "Flow 'HelloWorldFlow' triggered." }
 ```
 
 `duplicate` is `true` when an `Idempotency-Key` header matched an earlier trigger — the `runId` is
@@ -249,10 +285,10 @@ then the run that already exists rather than a new one.
 If the flow is disabled, the endpoint answers **`409 Conflict`** and starts nothing:
 
 ```json
-{ "runId": null, "disabled": true, "message": "Flow 'OrderProcessingFlow' is disabled; no run was started." }
+{ "runId": null, "disabled": true, "message": "Flow 'HelloWorldFlow' is disabled; no run was started." }
 ```
 
-Use that ID to poll the run status:
+Use the `runId` to poll the run status:
 
 ```http
 GET /flows/api/runs/3fa85f64-5717-4562-b3fc-2c963f66afa6
@@ -299,5 +335,5 @@ dotnet run --project ./FlowOrchestrator.AppHost
 
 Prevention — always shut down the AppHost with `Ctrl+C`, never `Stop-Process -Force`.
 The graceful path gives Postgres / SQL Server several seconds to flush WAL and unmount
-cleanly. For CI environments running Aspire on disposable runners, consider switching
-to `WithLifetime(ContainerLifetime.Session)` so volumes are wiped between runs.
+cleanly. For CI environments running Aspire on disposable runners, consider removing
+`WithDataVolume()`: every run then starts with empty databases.
