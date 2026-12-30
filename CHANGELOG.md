@@ -6,6 +6,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.34.11] - 2026-12-30
+
+Patch for the 1.34 line (.NET 8 / 9 / 10). Texts and results that nobody can use kept a run open. A payload with half an emoji could do that, whoever sent it. No API change and no manual migration step.
+
 ### Fixed — odd texts and results that kept a run open
 
 Each of these left a run that stayed `Running`.
