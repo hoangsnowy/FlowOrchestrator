@@ -76,7 +76,7 @@ through NuGet Trusted Publishing, with no long-lived API key.
 - **A package from nuget.org:** nuget.org signs each package that it takes in. This checks that the file is as nuget.org has published it:
 
   ```bash
-  dotnet nuget verify --all FlowOrchestrator.Core.2.3.1.nupkg
+  dotnet nuget verify --all FlowOrchestrator.Core.2.3.2.nupkg
   ```
 
 - **Build provenance.** The workflow signs an attestation for each `.nupkg` that it builds, with the workflow run and the commit. It is for the file as it was built. nuget.org adds its signature to the
@@ -84,7 +84,7 @@ through NuGet Trusted Publishing, with no long-lived API key.
   [workflow run](https://github.com/hoangsnowy/FlowOrchestrator/actions/workflows/publish.yml), which GitHub keeps for 30 days:
 
   ```bash
-  gh attestation verify FlowOrchestrator.Core.2.3.1.nupkg -R hoangsnowy/FlowOrchestrator
+  gh attestation verify FlowOrchestrator.Core.2.3.2.nupkg -R hoangsnowy/FlowOrchestrator
   ```
 
 - **SBOM.** Each package contains an SPDX 2.2 software bill of materials at

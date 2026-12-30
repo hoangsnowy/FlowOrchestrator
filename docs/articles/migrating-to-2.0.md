@@ -34,7 +34,7 @@ review**.
 any 1.x  ──►  latest 1.34.x  ──(run it in production for a while)──►  latest 2.x
 ```
 
-1. **Upgrade to the latest 1.34.x first** (1.34.9 at the time of writing; on .NET 8 / 9 it carries the
+1. **Upgrade to the latest 1.34.x first** (1.34.10 at the time of writing; on .NET 8 / 9 it carries the
    System.Text.Json 10.0.16 security update), on your current .NET 8 / 9 / 10
    runtime. The 1.34 line carries the security fixes 2.0 also has — from 1.34.2 on, every 1.34.x patch
    is a security or correctness release; see the
@@ -58,7 +58,7 @@ rollback are those that the rehearsal ran or observed. The schema changes in [St
 
 ## Step 0 — Before you start
 
-- [ ] **Read the release notes** of every 1.34.x after the one you run, and of every 2.x up to the one you install. 1.34.5 – 1.34.9 were
+- [ ] **Read the release notes** of every 1.34.x after the one you run, and of every 2.x up to the one you install. 1.34.5 – 1.34.10 were
       released from the `release/1.34` branch; `main`'s `CHANGELOG.md` carries their sections too, and the
       [GitHub releases](https://github.com/hoangsnowy/FlowOrchestrator/releases) page has their notes.
 - [ ] **Back up the FlowOrchestrator database** (SQL Server / Azure SQL / PostgreSQL). 2.0 only *adds* to
@@ -137,8 +137,8 @@ longer depends on `Newtonsoft.Json`. Reference only what your runtime needs:
 
 ```xml
 <!-- 1.x -->
-<PackageReference Include="FlowOrchestrator.Hangfire"  Version="1.34.9" />
-<PackageReference Include="FlowOrchestrator.SqlServer" Version="1.34.9" />
+<PackageReference Include="FlowOrchestrator.Hangfire"  Version="1.34.10" />
+<PackageReference Include="FlowOrchestrator.SqlServer" Version="1.34.10" />
 
 <!-- 2.0: keep Hangfire; referencing Core explicitly is optional (Hangfire still depends on it) but
      makes the AddFlowOrchestrator() origin visible.
@@ -152,9 +152,9 @@ longer depends on `Newtonsoft.Json`. Reference only what your runtime needs:
 
 ```xml
 <!-- 1.x: FlowOrchestrator.Hangfire was required just for AddFlowOrchestrator() -->
-<PackageReference Include="FlowOrchestrator.Hangfire"   Version="1.34.9" />
-<PackageReference Include="FlowOrchestrator.ServiceBus" Version="1.34.9" />
-<PackageReference Include="FlowOrchestrator.SqlServer"  Version="1.34.9" />
+<PackageReference Include="FlowOrchestrator.Hangfire"   Version="1.34.10" />
+<PackageReference Include="FlowOrchestrator.ServiceBus" Version="1.34.10" />
+<PackageReference Include="FlowOrchestrator.SqlServer"  Version="1.34.10" />
 
 <!-- 2.0: drop FlowOrchestrator.Hangfire entirely -->
 <PackageReference Include="FlowOrchestrator.Core"       Version="2.*" />
@@ -262,7 +262,7 @@ Two facts drive this step:
    — carry the step's resolved inputs. How they arrive on a 2.0 worker depends on the 1.x version that
    queued them:
 
-   - **1.34.8 and 1.34.9** carry those inputs as one System.Text.Json string (reserved input key
+   - **1.34.8 and later** carry those inputs as one System.Text.Json string (reserved input key
      `__hangfireJsonInputs`). A 2.0 worker decodes it, so the re-check runs with exactly the inputs and
      poll bookkeeping (attempt count, `pollTimeoutSeconds` window) it had on 1.34.
    - **1.17 – 1.34.7** stored them through Hangfire's Newtonsoft.Json serializer, which keeps only a
@@ -747,6 +747,9 @@ What a host that comes from 1.34 can notice, with the version that brought it. T
 - **A trigger whose run cannot be recorded fails** (2.3), and no step has run by then. 1.34 logged the failure, ran the steps, and
   answered with the id of a run that did not exist. The caller has to send the request again. A repeated request with the same
   idempotency key is only answered as a duplicate once the first one has started its run.
+- **A host does not start with a webhook whose key nothing checks** (2.3.2, and 1.34.10 unless `EnforcementMode` is `Off`): `webhookHmacKey` without `webhookSignatureScheme`, a key without a value, or an IP list that
+  cannot be read. A limit that cannot be read stops a host of 2.3.2 too. The message names the flow, the trigger and what to change. Some requests that got through before are refused; see the release notes.
+- **Viewers of the dashboard see less** (2.3.2 and 1.34.10): the type of an exception without its message, no values in the evaluation of a `When` clause, and no search in payloads.
 - **A step whose type has no handler fails** (2.4). It was recorded `Skipped`, and the steps that need it were skipped too. Each host names the
   step types without a handler when it starts (Warning, EventId 5036). Register the handler and retry the step.
 - **A `ForEach` over something that is no list fails** (2.4), for example an object, a number, or an expression with a typing error.
