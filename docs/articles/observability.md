@@ -422,7 +422,7 @@ SignalDeliveryDenied                   = 4108   // warning: a signal was refused
 UnregisteredFlowSignalsUseOperatorRule = 4109   // warning: UnregisteredFlowSignals is OperatorRule
 SignalRestrictionUnavailable           = 4110   // warning: a signal for a pinned run was answered 503; its restriction cannot be checked here
 OperatorAction                         = 4111   // information: who has changed what through the dashboard or its API: user, sign-in, method, path, status. Category FlowOrchestrator.Dashboard.Audit (2.4)
-StorageUnavailable                     = 4200   // warning: a request was answered 503: the storage is away for the moment, or the first request with the same key has not started its run yet
+StorageUnavailable                     = 4200   // warning: a request was answered 503: the storage is away for the moment, or refuses the login (is the password right?), or the first request with the same key has not started its run yet
 ParksNotWoken                          = 4210   // warning: a cancelled run ends a little later, its parked steps could not be made due
 NotifierFailed                         = 4300   // warning: an IFlowEventNotifier threw when it was told of a run that the dashboard ended
 

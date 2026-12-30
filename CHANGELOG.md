@@ -25,6 +25,14 @@ The step now waits until its predecessor has ended. Steps with statuses are not 
 
 **Check your flows for a step that a loop waits for:** if `["loop"] = []` starts a step that sends the signal the iterations of that loop wait for, the two now wait for each other. Start it from a step before the loop.
 
+### Fixed — a step could fail because its connection to SQL Server was cut
+
+Since 2.3 a step waits when the database is away, and runs later. But a few answers of SQL Server were not taken for that, and the step was recorded as `Failed`, with the steps after it left out, although nothing was wrong with it: its handler had not run yet, or had already done its work. **Look at that before you retry such a step.** In a test that cut all connections 61 times, this happened to one of 120 runs.
+
+- **A session that is ended while a statement runs** (`KILL`, a failover) can answer with error 3980, 4083 or 0 instead of 596.
+- **A login while the database is being taken offline or brought back** mostly hears only "Login failed" (18456). The dashboard and the webhook endpoint answer `503` with `Retry-After` for it now, and not `500`. That is also so when the password is wrong: look into the log if it lasts.
+- Some more errors with which SQL Server and Azure SQL say that they are busy or moving, and PostgreSQL when a database does not accept connections for the moment (`55000`).
+
 ### Fixed — a condition on the trigger stopped the host
 
 `RunAfter = { [""] = new RunAfterCondition { When = "@triggerBody()?.priority == 'high'" } }`, which [the documentation](docs/articles/conditional-execution.md) shows for an entry step, was refused at startup as a missing step `''`. It works now. Inside a loop it is refused with a
