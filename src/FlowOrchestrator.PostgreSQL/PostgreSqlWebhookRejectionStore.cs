@@ -45,7 +45,8 @@ internal sealed class PostgreSqlWebhookRejectionStore : IWebhookRejectionStore
                 record.Reason,
                 record.StatusCode,
                 record.BodyBytes,
-                record.BodyTruncated,
+                // Anybody can send a NUL in a form. The refusal of the request would be missing from the list.
+                BodyTruncated = PostgreSqlText.Storable(record.BodyTruncated),
                 record.HeadersJson,
                 record.Scheme,
                 record.ProcessingMs,

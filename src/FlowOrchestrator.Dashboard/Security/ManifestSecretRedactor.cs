@@ -243,8 +243,8 @@ internal static class ManifestSecretRedactor
     /// <remarks>
     /// Nobody has read the text of an exception before it is stored. It repeats values that are masked everywhere else
     /// ("The input string '…' was not in a correct format"), under no name that could give them away, and it names hosts and paths.
-    /// Two reasons that the engine writes end with such text or with stored values: that of a false <c>When</c> clause, and that of
-    /// inputs that cannot be read.
+    /// Three reasons that the engine writes end with such text or with stored values: that of a false <c>When</c> clause, that of
+    /// inputs that cannot be read, and that of a result which the storage refused.
     /// </remarks>
     internal static string? RedactError(string? error)
     {
@@ -257,6 +257,13 @@ internal static class ManifestSecretRedactor
         {
             var message = error.IndexOf("': ", StringComparison.Ordinal);
             return $"{(message < 0 ? InputsReasonStart.TrimEnd('\'') : error[..(message + 1)])} {ErrorDetailsHidden}";
+        }
+
+        if (error.StartsWith(RefusedReasonStart, StringComparison.Ordinal))
+        {
+            // What the storage said can name hosts, and quote the row.
+            var message = error.IndexOf(": ", StringComparison.Ordinal);
+            return $"{(message < 0 ? RefusedReasonStart : error[..(message + 1)])} {ErrorDetailsHidden}";
         }
 
         var text = error.AsSpan().TrimStart();
@@ -274,9 +281,10 @@ internal static class ManifestSecretRedactor
 
     private const string ErrorDetailsHidden = "(operators can read the details)";
 
-    // As WhenSkipGate and StepHandlerMetadata in Core write them.
+    // As WhenSkipGate, StepHandlerMetadata and FlowOrchestratorEngine in Core write them.
     private const string WhenReasonStart = "When clause '";
     private const string InputsReasonStart = "Failed to deserialize inputs for step '";
+    private const string RefusedReasonStart = "The storage refused the result of the step";
 
     /// <summary>Whether a text holds that of an exception, also as a part of JSON.</summary>
     private static bool IsExceptionText(string text)
@@ -287,7 +295,8 @@ internal static class ManifestSecretRedactor
 
     /// <summary>Whether a text made of stored values may hold one that is masked, or the text of an exception. In doubt it does.</summary>
     private static bool HoldsHiddenText(string text)
-        => MayContainSecretName(text) || IsExceptionText(text) || text.Contains("Failed to deserialize inputs for step ", StringComparison.Ordinal);
+        => MayContainSecretName(text) || IsExceptionText(text) || text.Contains("Failed to deserialize inputs for step ", StringComparison.Ordinal)
+            || text.Contains(RefusedReasonStart, StringComparison.Ordinal);
 
     // The name of a type as Exception.ToString() writes it, nested ones included.
     private static readonly System.Buffers.SearchValues<char> TypeNameCharacters =
