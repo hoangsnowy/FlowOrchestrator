@@ -6,6 +6,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [2.3.3] - 2026-12-30
+
+Patch for 2.3. Texts and results that nobody can use kept a run open, or made a handler run again and again. A payload with half an emoji could do that, whoever sent it. The same fixes are in 2.4.1. Two small ones come there with 2.4.2: what a viewer sees of a refused result, and refused webhooks with a NUL. No API and no schema change.
+
 ### Fixed — odd texts and results that kept a run open
 
 Each of these left a run that stayed `Running`, or a handler that ran again and again.
