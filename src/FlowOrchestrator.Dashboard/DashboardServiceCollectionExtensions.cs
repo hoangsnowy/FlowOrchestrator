@@ -1049,7 +1049,8 @@ public static partial class DashboardServiceCollectionExtensions
                     && payload.TryGetProperty("reason", out var reasonProp)
                     && reasonProp.ValueKind == JsonValueKind.String)
                 {
-                    reason = reasonProp.GetString();
+                    // The run is cancelled all the same, and the reason is kept as it was sent.
+                    reason = ReadText(reasonProp) ?? reasonProp.GetRawText().Trim('"');
                 }
             }
 
@@ -1685,13 +1686,13 @@ public static partial class DashboardServiceCollectionExtensions
             if (body is not JsonElement { ValueKind: JsonValueKind.Object } bodyObject
                 || !bodyObject.TryGetProperty("cronExpression", out var cronProp)
                 || cronProp.ValueKind != JsonValueKind.String
-                || string.IsNullOrWhiteSpace(cronProp.GetString()))
+                || ReadText(cronProp) is not { } cronText || string.IsNullOrWhiteSpace(cronText))
             {
                 http.Response.StatusCode = StatusCodes.Status400BadRequest;
                 await WriteJsonAsync(http.Response,new { error = "cronExpression is required and must be a string." });
                 return;
             }
-            var newCron = cronProp.GetString()!.Trim();
+            var newCron = cronText.Trim();
 
             // Reject an unparseable expression BEFORE anything is persisted or scheduled: a persisted bad
             // override is re-applied on every restart, and the in-memory runtime used to stop every cron job
@@ -1818,6 +1819,21 @@ public static partial class DashboardServiceCollectionExtensions
             return Results.Json(
                 new { error = StorageOutage.IsRetryLater(ex) ? "The first request with this key has not started its run yet. Retry later." : "Flow storage is temporarily unavailable. Retry later." },
                 statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+    }
+
+    /// <summary>Reads a string of a request body.</summary>
+    /// <param name="text">An element of the kind <see cref="JsonValueKind.String"/>.</param>
+    /// <returns>The text; <see langword="null"/> when it is none: JSON can escape half of a surrogate pair (<c>\ud83d</c>), which is left when a page cuts a text in the middle of an emoji.</returns>
+    private static string? ReadText(JsonElement text)
+    {
+        try
+        {
+            return text.GetString();
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
         }
     }
 

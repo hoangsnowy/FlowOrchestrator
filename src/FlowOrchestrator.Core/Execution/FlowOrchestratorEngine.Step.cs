@@ -1137,6 +1137,12 @@ internal sealed partial class FlowOrchestratorEngine
                 refusal = ex;
             }
 
+            // That write may have gone through as well, and only its answer have been lost. A failure must not replace it.
+            if (await IsRecordedTerminalAsync(runId, stepKey).ConfigureAwait(false))
+            {
+                return (result, true);
+            }
+
             EngineLog.StepCompletionTrackingFailed(_logger, refusal);
             // Whoever retries the step has to know that its work may be done.
             var reason = $"The storage refused the result of the step, which had ended as {result.Status}: ";

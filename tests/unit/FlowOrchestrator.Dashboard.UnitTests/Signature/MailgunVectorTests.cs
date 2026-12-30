@@ -31,6 +31,25 @@ public sealed class MailgunVectorTests
         Assert.True(result.IsValid);
     }
 
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("5")]
+    [InlineData("""{"signature":{"timestamp":"\ud83d","token":"t","signature":"00"}}""")]
+    [InlineData("""{"signature":{"timestamp":"1","token":"\ud83d","signature":"00"}}""")]
+    [InlineData("""{"signature":{"timestamp":"1","token":"t","signature":"\ud83d"}}""")]
+    public void Verify_rejects_a_body_that_it_cannot_read(string bodyJson)
+    {
+        // Arrange - anybody can send one. It threw, and the endpoint answered 500 instead of 401.
+        var ctx = SignatureTestHelper.Context(_spec, Encoding.UTF8.GetBytes(bodyJson), new Dictionary<string, string>(), "mg_api_key");
+        var verifier = new HmacSignatureVerifier();
+
+        // Act
+        var result = verifier.Verify(ctx);
+
+        // Assert
+        Assert.False(result.IsValid);
+    }
+
     [Fact]
     public void Verify_rejects_when_body_signature_missing_field()
     {

@@ -307,6 +307,7 @@ public sealed class PinnedRunEndpointTests
     [InlineData("{}")]
     [InlineData("""{"expectedManifestHash":""}""")]
     [InlineData("""{"expectedManifestHash":5}""")]
+    [InlineData("""{"expectedManifestHash":"\ud83d"}""")]
     [InlineData("[1]")]
     [InlineData("{not json")]
     public async Task Unpin_without_the_version_the_operator_has_seen_is_400_and_does_nothing(string text)

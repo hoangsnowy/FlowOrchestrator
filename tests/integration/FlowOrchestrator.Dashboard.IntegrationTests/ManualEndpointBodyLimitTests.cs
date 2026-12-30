@@ -133,6 +133,24 @@ public sealed class ManualEndpointBodyLimitTests : IDisposable
     }
 
     [Fact]
+    public async Task POST_cancel_with_half_an_emoji_in_the_reason_still_cancels()
+    {
+        // Arrange - what a page sends when its text field has cut the reason: JSON can escape the half, and .NET does not read it.
+        var runId = Guid.NewGuid();
+        _server.FlowRunStore.GetRunDetailAsync(runId)
+            .Returns(new FlowRunRecord { Id = runId, FlowId = Guid.NewGuid(), Status = "Running" });
+        _server.RunControlStore.RequestCancelAsync(runId, Arg.Any<string?>()).Returns(true);
+        using var content = new StringContent("""{"reason":"wrong order \ud83d"}""", Encoding.UTF8, "application/json");
+
+        // Act
+        using var response = await _client.PostAsync($"/flows/api/runs/{runId}/cancel", content);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        await _server.RunControlStore.Received(1).RequestCancelAsync(runId, """wrong order \ud83d""");
+    }
+
+    [Fact]
     public async Task POST_cancel_accepts_normal_reason_body()
     {
         // Arrange

@@ -180,6 +180,41 @@ public sealed class UnusableStepResultTests
     }
 
     [Fact]
+    public async Task ResultThatWasWrittenAtTheLastTryAlthoughItsAnswerWasLost_IsKept()
+    {
+        // Arrange - the first write and the three after a pause fail, and the fifth fails after it has gone through.
+        var writes = 0;
+        InMemoryFlowRunStore? inner = null;
+        var (rig, store, ran) = Start(
+            Chain(),
+            step => FrontierFlows.Succeeded(step.Key),
+            (method, args) =>
+            {
+                if (method.Name != nameof(IFlowRunRuntimeStore.TryRecordLeasedStepCompleteAsync) || ++writes > 5)
+                {
+                    return null;
+                }
+
+                if (writes == 5)
+                {
+                    Assert.True(((Task<bool>)method.Invoke(inner, args)!).Result);
+                }
+
+                return new InvalidOperationException("No primary.");
+            });
+        inner = store;
+
+        // Act
+        var runId = await rig.TriggerAsync();
+        await rig.DrainAsync();
+
+        // Assert
+        Assert.Equal("Succeeded", (await StepAsync(store, runId, "a")).Status);
+        Assert.Equal((5, 1), (writes, ran.Count));
+        Assert.NotEqual("Running", await rig.RunStatusAsync(runId));
+    }
+
+    [Fact]
     public async Task ResultThatCannotBeWrittenAsJson_FailsTheStep()
     {
         // Arrange - an object that contains itself, and outputs that keep it as it is, so that the row of the step is the first to notice.
