@@ -147,7 +147,24 @@ public sealed class ManualEndpointBodyLimitTests : IDisposable
 
         // Assert
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        await _server.RunControlStore.Received(1).RequestCancelAsync(runId, """wrong order \ud83d""");
+        await _server.RunControlStore.Received(1).RequestCancelAsync(runId, "wrong order \uFFFD");
+    }
+
+    [Fact]
+    public async Task POST_cancel_with_bytes_that_are_no_UTF8_is_400()
+    {
+        // Arrange
+        var runId = Guid.NewGuid();
+        _server.FlowRunStore.GetRunDetailAsync(runId)
+            .Returns(new FlowRunRecord { Id = runId, FlowId = Guid.NewGuid(), Status = "Running" });
+        using var content = new ByteArrayContent([.. """{"reason":"""u8, (byte)'"', 0xC3, 0x28, (byte)'"', (byte)'}']);
+
+        // Act
+        using var response = await _client.PostAsync($"/flows/api/runs/{runId}/cancel", content);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        await _server.RunControlStore.DidNotReceive().RequestCancelAsync(runId, Arg.Any<string?>());
     }
 
     [Fact]

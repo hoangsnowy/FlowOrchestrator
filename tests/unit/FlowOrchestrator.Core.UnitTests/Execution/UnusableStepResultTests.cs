@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Text.Json;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Execution;
 using FlowOrchestrator.Core.Storage;
@@ -108,6 +109,30 @@ public sealed class UnusableStepResultTests
         // Assert
         Assert.Equal("Succeeded", (await StepAsync(store, runId, "done")).Status);
         Assert.Equal("Succeeded", await rig.RunStatusAsync(runId));
+    }
+
+    [Theory]
+    [InlineData("@triggerBody()?.status == 'open'")]
+    [InlineData("@steps('a').output.status == 'open'")]
+    public async Task WhenClauseThatReadsHalfAnEmoji_DoesNotLeaveTheRunOpen(string when)
+    {
+        // Arrange - the payload of a trigger from .NET, and the JSON of somebody else that a handler hands on. The clause threw after the step had been recorded, each time it was looked at.
+        var odd = JsonDocument.Parse("""{"status":"\ud83d","\ud83d\ud83d\ud83d":1}""").RootElement.Clone();
+        var flow = FrontierFlows.Flow(new StepCollection
+        {
+            ["a"] = new StepMetadata { Type = "Work" },
+            ["b"] = new StepMetadata { Type = "Work", RunAfter = new RunAfterCollection { ["a"] = new RunAfterCondition { Statuses = [StepStatus.Succeeded], When = when } } }
+        });
+        var (rig, store, ran) = Start(flow, step => new StepResult { Key = step.Key, Status = StepStatus.Succeeded, Result = odd });
+
+        // Act
+        var runId = await rig.TriggerAsync(odd);
+        await rig.DrainAsync();
+
+        // Assert
+        Assert.Equal("Skipped", (await StepAsync(store, runId, "b")).Status);
+        Assert.Equal(["a"], ran);
+        Assert.NotEqual("Running", await rig.RunStatusAsync(runId));
     }
 
     [Theory]

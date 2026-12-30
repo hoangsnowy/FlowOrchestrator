@@ -123,7 +123,7 @@ public static partial class DashboardServiceCollectionExtensions
 
             var expected = status == ReadBodyStatus.Ok && body is JsonElement { ValueKind: JsonValueKind.Object } json
                 && json.TryGetProperty("expectedManifestHash", out var hash) && hash.ValueKind == JsonValueKind.String
-                    ? ReadText(hash)
+                    ? hash.GetString()
                     : null;
             if (string.IsNullOrWhiteSpace(expected))
             {

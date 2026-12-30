@@ -9,6 +9,7 @@ using FlowOrchestrator.Core.Diagnostics;
 using FlowOrchestrator.Core.Execution;
 using FlowOrchestrator.Core.Notifications;
 using FlowOrchestrator.Core.Observability;
+using FlowOrchestrator.Core.Serialization;
 using FlowOrchestrator.Core.Storage;
 using FlowOrchestrator.Dashboard.Notifications;
 using FlowOrchestrator.Dashboard.Webhooks;
@@ -1026,31 +1027,26 @@ public static partial class DashboardServiceCollectionExtensions
             if (http.Request.ContentLength is > 0)
             {
                 var maxBodyBytes = ResolveMaxBodyBytes(http);
-                if (http.Request.ContentLength > maxBodyBytes)
+                var (bodyStatus, body) = await TryReadJsonBodyAsync(http.Request, maxBodyBytes);
+                if (bodyStatus == ReadBodyStatus.TooLarge)
                 {
                     http.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
                     await WriteJsonAsync(http.Response,new { error = $"Request body exceeds the configured cap of {maxBodyBytes} bytes." });
                     return;
                 }
 
-                JsonElement payload;
-                try
-                {
-                    payload = await JsonSerializer.DeserializeAsync<JsonElement>(http.Request.Body);
-                }
-                catch (JsonException)
+                if (bodyStatus == ReadBodyStatus.InvalidJson)
                 {
                     http.Response.StatusCode = StatusCodes.Status400BadRequest;
                     await WriteJsonAsync(http.Response, new { error = "Invalid JSON payload." });
                     return;
                 }
 
-                if (payload.ValueKind == JsonValueKind.Object
+                if (body is JsonElement { ValueKind: JsonValueKind.Object } payload
                     && payload.TryGetProperty("reason", out var reasonProp)
                     && reasonProp.ValueKind == JsonValueKind.String)
                 {
-                    // The run is cancelled all the same, and the reason is kept as it was sent.
-                    reason = ReadText(reasonProp) ?? reasonProp.GetRawText().Trim('"');
+                    reason = reasonProp.GetString();
                 }
             }
 
@@ -1297,6 +1293,7 @@ public static partial class DashboardServiceCollectionExtensions
             }
 
             string body;
+            JsonHalves.Replace(content.GetBuffer().AsSpan(0, (int)content.Length));
             using (content)
             using (var reader = new StreamReader(content, Encoding.UTF8))
             {
@@ -1686,13 +1683,13 @@ public static partial class DashboardServiceCollectionExtensions
             if (body is not JsonElement { ValueKind: JsonValueKind.Object } bodyObject
                 || !bodyObject.TryGetProperty("cronExpression", out var cronProp)
                 || cronProp.ValueKind != JsonValueKind.String
-                || ReadText(cronProp) is not { } cronText || string.IsNullOrWhiteSpace(cronText))
+                || string.IsNullOrWhiteSpace(cronProp.GetString()))
             {
                 http.Response.StatusCode = StatusCodes.Status400BadRequest;
                 await WriteJsonAsync(http.Response,new { error = "cronExpression is required and must be a string." });
                 return;
             }
-            var newCron = cronText.Trim();
+            var newCron = cronProp.GetString()!.Trim();
 
             // Reject an unparseable expression BEFORE anything is persisted or scheduled: a persisted bad
             // override is re-applied on every restart, and the in-memory runtime used to stop every cron job
@@ -1819,21 +1816,6 @@ public static partial class DashboardServiceCollectionExtensions
             return Results.Json(
                 new { error = StorageOutage.IsRetryLater(ex) ? "The first request with this key has not started its run yet. Retry later." : "Flow storage is temporarily unavailable. Retry later." },
                 statusCode: StatusCodes.Status503ServiceUnavailable);
-        }
-    }
-
-    /// <summary>Reads a string of a request body.</summary>
-    /// <param name="text">An element of the kind <see cref="JsonValueKind.String"/>.</param>
-    /// <returns>The text; <see langword="null"/> when it is none: JSON can escape half of a surrogate pair (<c>\ud83d</c>), which is left when a page cuts a text in the middle of an emoji.</returns>
-    private static string? ReadText(JsonElement text)
-    {
-        try
-        {
-            return text.GetString();
-        }
-        catch (InvalidOperationException)
-        {
-            return null;
         }
     }
 
@@ -2101,6 +2083,7 @@ public static partial class DashboardServiceCollectionExtensions
                 return (ReadBodyStatus.InvalidJson, null);
             }
 
+            JsonHalves.Replace(buffered.GetBuffer().AsSpan(0, (int)buffered.Length));
             buffered.Position = 0;
             var body = await JsonSerializer.DeserializeAsync<object>(buffered).ConfigureAwait(false);
             return (ReadBodyStatus.Ok, body);

@@ -6,18 +6,24 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
-### Fixed — a step whose result cannot be used ends now
+### Fixed — odd texts and results that kept a run open
 
 Each of these left a run that stayed `Running`, or a handler that ran again and again.
 
 - **PostgreSQL: an error text with half an emoji or a NUL.** The first is left when a message is cut (`message[..500]`), the second is what messages of native libraries can end with. PostgreSQL refuses both, so the failure of the step was never recorded, and the
-  step ran again each time its lease had expired. They are replaced by U+FFFD now, in errors as well as in the reason of a cancel. A search for them (`?search=%00`) answered `500`.
-  On every storage, so did a cancel whose reason had half an emoji, and the run was not cancelled. A cron expression with a NUL is answered `400`.
-- **Mailgun:** a body that is no object was answered `500` instead of `401`.
+  step ran again each time its lease had expired. They are replaced by U+FFFD now, in errors as well as in the reason of a cancel.
+- **Half an emoji in a payload that a `When` clause reads.** JSON can escape it (`"\ud83d"`), and .NET throws when it reads such a text. The step before the clause had ended by then, and nobody went on with the run. It is replaced by U+FFFD where a payload comes in, and
+  in the outputs that an expression reads.
 - **A result that the storage refuses for another reason,** such as a store of your own with a limit for the size of a record: the write is tried again for two seconds, and then the step is recorded as `Failed`. The error says how the step had ended, because its work may be done.
 - **A handler that returns `StepStatus.Running`,** which only a `ForEach` may: the step fails and says so. It kept its claim for good, and neither a cancel nor a timeout could close the run.
 
 A step that ran again and again ends with its next run after the upgrade. A run that `StepStatus.Running` has locked stays as it is.
+
+### Fixed — requests that were answered `500`
+
+- **A cancel whose reason has half an emoji** did not cancel the run. It does now.
+- **A webhook** whose body has half an emoji in the name of a property, or that the `Mailgun` scheme cannot read. The second is `401` now.
+- **On PostgreSQL, a search for a NUL** (`?search=%00`), and a cron expression with one, which is `400` now.
 
 ## [2.4.0] - 2026-12-30
 
