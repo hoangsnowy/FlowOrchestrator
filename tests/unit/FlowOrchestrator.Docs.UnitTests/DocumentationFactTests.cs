@@ -139,7 +139,7 @@ public sealed class DocumentationFactTests
     private static bool Resolves(string page, string target)
     {
         var parts = target.Split('#', 2);
-        var file = parts[0].Length == 0 ? Path.Combine(Documentation.Root, page) : Path.Combine(Documentation.Root, Path.GetDirectoryName(page)!, Uri.UnescapeDataString(parts[0]));
+        var file = parts[0].Length == 0 ? Path.Join(Documentation.Root, page) : Path.Join(Documentation.Root, Path.GetDirectoryName(page)!, Uri.UnescapeDataString(parts[0]));
         if (!File.Exists(file) && !Directory.Exists(file))
         {
             return false;

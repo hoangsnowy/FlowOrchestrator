@@ -115,28 +115,7 @@ internal sealed class StoreOutageScenario : IScenario
 
         var back = DateTimeOffset.UtcNow;
         var sinceBack = Stopwatch.StartNew();
-        var lastProgress = Stopwatch.GetTimestamp();
-        var last = -1;
-        int running;
-        while (true)
-        {
-            running = (await runStore.GetRunsPageAsync(flow.Id, "Running", 0, 1, null).ConfigureAwait(false)).TotalCount
-                + (await runStore.GetRunsPageAsync(signalFlow.Id, "Running", 0, 1, null).ConfigureAwait(false)).TotalCount;
-            if (running != last)
-            {
-                last = running;
-                lastProgress = Stopwatch.GetTimestamp();
-                Console.WriteLine(Inv($"    outage: {running} running at {clock.Elapsed.TotalSeconds:0.0} s"));
-            }
-
-            if (running == 0 || Stopwatch.GetElapsedTime(lastProgress) > Quiet)
-            {
-                break;
-            }
-
-            await Task.Delay(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
-        }
-
+        var running = await SettleAsync(runStore, [flow.Id, signalFlow.Id], clock, ct).ConfigureAwait(false);
         var settledAfter = sinceBack.Elapsed;
 
         // The schedule: the minute that began during the second outage and the first two full minutes after the last one must
@@ -175,22 +154,7 @@ internal sealed class StoreOutageScenario : IScenario
             stuck.Add(Inv($"{run.Id}: {string.Join(" ", steps.OrderBy(s => s.Key, StringComparer.Ordinal).Select(s => $"{s.Key}={s.Value}"))}"));
         }
 
-        // A run of a trigger that failed is closed as Failed, too, or as Cancelled. It has no step that failed, and the caller has got another one.
-        var failed = new List<string>();
-        var closed = 0;
-        foreach (var run in runs.Concat(signalled).Concat(cronRuns).Where(r => r.Status is "Failed" or "Cancelled"))
-        {
-            var steps = await runtime.GetStepStatusesAsync(run.Id).ConfigureAwait(false);
-            if (steps.FirstOrDefault(s => s.Value == StepStatus.Failed).Key is not { } key)
-            {
-                closed++;
-                continue;
-            }
-
-            var reason = (await runStore.GetStepAsync(run.Id, key).ConfigureAwait(false))?.ErrorMessage;
-            failed.Add(Inv($"{run.Id}: {key}: {reason?.Split('\n')[0].Trim()}"));
-        }
-
+        var (failed, closed) = await ReadFailuresAsync(runStore, runtime, runs.Concat(signalled).Concat(cronRuns)).ConfigureAwait(false);
         var cronStuck = cronRuns.Count(r => r.Status == "Running");
         var repeated = cronRuns.Where(r => r.BackgroundJobId is not null).GroupBy(r => r.BackgroundJobId).Where(g => g.Count(r => r.Status == "Succeeded") > 1).ToList();
         var missedMinutes = Enumerable.Range(0, 2).Select(m => firstMinute.AddMinutes(m)).Concat(outageMinute is { } during ? [during] : []).Where(m => !cronRuns.Any(r => CronMinute(r) == m)).ToList();
@@ -243,6 +207,59 @@ internal sealed class StoreOutageScenario : IScenario
         result.Check("no cron run left Running", cronStuck == 0, Inv($"{cronStuck} of {cronRuns.Count}"));
         result.Check("the cron schedule fires for the minute of the outage and goes on afterwards", missedMinutes.Count == 0, Inv($"no run at {string.Join(", ", missedMinutes.Select(m => m.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture)))}"));
         result.Check("no cron tick completed two runs", repeated.Count == 0, Inv($"{repeated.Count}"));
+    }
+
+    /// <summary>Waits until no run of these flows is Running any more, or none has ended for <see cref="Quiet"/>.</summary>
+    /// <returns>How many are still Running.</returns>
+    private static async Task<int> SettleAsync(IFlowRunStore runStore, Guid[] flowIds, Stopwatch clock, CancellationToken ct)
+    {
+        var lastProgress = Stopwatch.GetTimestamp();
+        var last = -1;
+        while (true)
+        {
+            var running = 0;
+            foreach (var flowId in flowIds)
+            {
+                running += (await runStore.GetRunsPageAsync(flowId, "Running", 0, 1, null).ConfigureAwait(false)).TotalCount;
+            }
+
+            if (running != last)
+            {
+                last = running;
+                lastProgress = Stopwatch.GetTimestamp();
+                Console.WriteLine(Inv($"    outage: {running} running at {clock.Elapsed.TotalSeconds:0.0} s"));
+            }
+
+            if (running == 0 || Stopwatch.GetElapsedTime(lastProgress) > Quiet)
+            {
+                return running;
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Tells the runs with a step that failed from those that were only closed.</summary>
+    /// <remarks>A run of a trigger that failed is closed as Failed, too, or as Cancelled. It has no step that failed, and the caller has got another one.</remarks>
+    /// <returns>A line for each run with a failed step, and the number of the others.</returns>
+    private static async Task<(List<string> Failed, int Closed)> ReadFailuresAsync(IFlowRunStore runStore, IFlowRunRuntimeStore runtime, IEnumerable<FlowRunRecord> runs)
+    {
+        var failed = new List<string>();
+        var closed = 0;
+        foreach (var run in runs.Where(r => r.Status is "Failed" or "Cancelled"))
+        {
+            var steps = await runtime.GetStepStatusesAsync(run.Id).ConfigureAwait(false);
+            if (steps.FirstOrDefault(s => s.Value == StepStatus.Failed).Key is not { } key)
+            {
+                closed++;
+                continue;
+            }
+
+            var reason = (await runStore.GetStepAsync(run.Id, key).ConfigureAwait(false))?.ErrorMessage;
+            failed.Add(Inv($"{run.Id}: {key}: {reason?.Split('\n')[0].Trim()}"));
+        }
+
+        return (failed, closed);
     }
 
     /// <summary>Triggers runs and waits until they sleep, so that the signal finds them.</summary>
