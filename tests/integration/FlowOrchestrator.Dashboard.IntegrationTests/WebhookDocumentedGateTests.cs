@@ -25,7 +25,10 @@ public sealed class WebhookDocumentedGateTests
 
     private sealed class Log : ILoggerProvider, ILogger
     {
-        public List<(int Id, string Text)> Lines { get; } = [];
+        private readonly System.Collections.Concurrent.ConcurrentQueue<(int Id, string Text)> _lines = new();
+
+        // A copy: the host goes on logging, for example the end of a request, while a test reads.
+        public IReadOnlyList<(int Id, string Text)> Lines => [.. _lines];
 
         public Action<int>? OnLine { get; init; }
 
@@ -38,11 +41,7 @@ public sealed class WebhookDocumentedGateTests
 
         void ILogger.Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
-            lock (Lines)
-            {
-                Lines.Add((eventId.Id, formatter(state, exception)));
-            }
-
+            _lines.Enqueue((eventId.Id, formatter(state, exception)));
             OnLine?.Invoke(eventId.Id);
         }
 
