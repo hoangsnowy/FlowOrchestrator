@@ -12,10 +12,12 @@ namespace FlowOrchestrator.Core.Tests.Storage;
 public sealed class StorageOutageTests
 {
     /// <summary>A provider exception whose transient flag is set the way Npgsql sets it.</summary>
-    private sealed class FakeDbException(string message, bool isTransient = false, Exception? inner = null)
+    private sealed class FakeDbException(string message, bool isTransient = false, Exception? inner = null, string? state = null)
         : DbException(message, inner)
     {
         public override bool IsTransient { get; } = isTransient;
+
+        public override string? SqlState { get; } = state;
     }
 
     [Fact]
@@ -69,6 +71,23 @@ public sealed class StorageOutageTests
         Assert.True(transient);
     }
 
+    [Theory]
+    [InlineData("55000", true)]
+    [InlineData("25006", true)]
+    [InlineData("23505", false)]
+    [InlineData("42P01", false)]
+    public void What_Npgsql_does_not_call_transient_is_told_by_its_SQLSTATE(string state, bool expected)
+    {
+        // Arrange - 55000: the database does not accept connections for the moment. 25006: it is read-only after a failover.
+        var exception = new FakeDbException("Reported by the server.", state: state);
+
+        // Act
+        var transient = StorageOutage.IsTransient(exception);
+
+        // Assert
+        Assert.Equal(expected, transient);
+    }
+
     [Fact]
     public void A_non_transient_provider_exception_stays_a_fault()
     {
@@ -113,7 +132,22 @@ public sealed class StorageOutageTests
     [InlineData("1205", true)]
     [InlineData("921", true)]
     [InlineData("3906", true)]
+    // The connection was cut while a statement ran: which of these comes first depends on the moment.
+    [InlineData("596", true)]
+    [InlineData("3980", true)]
+    [InlineData("4083", true)]
+    [InlineData("0", true)]
+    // All that a login hears while its database is being taken offline or brought back.
+    [InlineData("18456", true)]
+    [InlineData("927", true)]
+    [InlineData("941", true)]
+    [InlineData("952", true)]
+    [InlineData("49802", true)]
+    [InlineData("10936", true)]
     [InlineData("2627", false)]
+    [InlineData("547", false)]
+    [InlineData("208", false)]
+    [InlineData("229", false)]
     [InlineData("8152", false)]
     [InlineData("not a number", false)]
     [InlineData(null, false)]
