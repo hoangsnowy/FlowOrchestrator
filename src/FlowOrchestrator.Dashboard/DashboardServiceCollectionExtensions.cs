@@ -9,6 +9,7 @@ using FlowOrchestrator.Core.Diagnostics;
 using FlowOrchestrator.Core.Execution;
 using FlowOrchestrator.Core.Notifications;
 using FlowOrchestrator.Core.Observability;
+using FlowOrchestrator.Core.Serialization;
 using FlowOrchestrator.Core.Storage;
 using FlowOrchestrator.Dashboard.Notifications;
 using FlowOrchestrator.Dashboard.Webhooks;
@@ -1026,26 +1027,22 @@ public static partial class DashboardServiceCollectionExtensions
             if (http.Request.ContentLength is > 0)
             {
                 var maxBodyBytes = ResolveMaxBodyBytes(http);
-                if (http.Request.ContentLength > maxBodyBytes)
+                var (bodyStatus, body) = await TryReadJsonBodyAsync(http.Request, maxBodyBytes);
+                if (bodyStatus == ReadBodyStatus.TooLarge)
                 {
                     http.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
                     await WriteJsonAsync(http.Response,new { error = $"Request body exceeds the configured cap of {maxBodyBytes} bytes." });
                     return;
                 }
 
-                JsonElement payload;
-                try
-                {
-                    payload = await JsonSerializer.DeserializeAsync<JsonElement>(http.Request.Body);
-                }
-                catch (JsonException)
+                if (bodyStatus == ReadBodyStatus.InvalidJson)
                 {
                     http.Response.StatusCode = StatusCodes.Status400BadRequest;
                     await WriteJsonAsync(http.Response, new { error = "Invalid JSON payload." });
                     return;
                 }
 
-                if (payload.ValueKind == JsonValueKind.Object
+                if (body is JsonElement { ValueKind: JsonValueKind.Object } payload
                     && payload.TryGetProperty("reason", out var reasonProp)
                     && reasonProp.ValueKind == JsonValueKind.String)
                 {
@@ -1296,6 +1293,7 @@ public static partial class DashboardServiceCollectionExtensions
             }
 
             string body;
+            JsonHalves.Replace(content.GetBuffer().AsSpan(0, (int)content.Length));
             using (content)
             using (var reader = new StreamReader(content, Encoding.UTF8))
             {
@@ -2085,6 +2083,7 @@ public static partial class DashboardServiceCollectionExtensions
                 return (ReadBodyStatus.InvalidJson, null);
             }
 
+            JsonHalves.Replace(buffered.GetBuffer().AsSpan(0, (int)buffered.Length));
             buffered.Position = 0;
             var body = await JsonSerializer.DeserializeAsync<object>(buffered).ConfigureAwait(false);
             return (ReadBodyStatus.Ok, body);

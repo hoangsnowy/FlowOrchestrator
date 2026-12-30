@@ -162,7 +162,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
             SET status = @Status, output_json = @OutputJson, error_message = @ErrorMessage, completed_at = NOW()
             WHERE run_id = @RunId AND step_key = @StepKey
             """,
-            new { RunId = runId, StepKey = stepKey, Status = status, OutputJson = outputJson, ErrorMessage = errorMessage }, tx);
+            new { RunId = runId, StepKey = stepKey, Status = status, OutputJson = outputJson, ErrorMessage = PostgreSqlText.Storable(errorMessage) }, tx);
 
         await conn.ExecuteAsync(
             """
@@ -177,7 +177,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
             ) AS latest
             WHERE fsa.run_id = @RunId AND fsa.step_key = @StepKey AND fsa.attempt_no = latest.attempt_no
             """,
-            new { RunId = runId, StepKey = stepKey, Status = status, OutputJson = outputJson, ErrorMessage = errorMessage }, tx);
+            new { RunId = runId, StepKey = stepKey, Status = status, OutputJson = outputJson, ErrorMessage = PostgreSqlText.Storable(errorMessage) }, tx);
 
         await tx.CommitAsync();
     }
@@ -213,7 +213,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
             )
             SELECT COUNT(*) FROM won
             """,
-            new { RunId = runId, StepKey = stepKey, Status = status, OutputJson = outputJson, ErrorMessage = errorMessage });
+            new { RunId = runId, StepKey = stepKey, Status = status, OutputJson = outputJson, ErrorMessage = PostgreSqlText.Storable(errorMessage) });
 
         return won > 0;
     }
@@ -326,7 +326,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
         var searchLike = (string?)null;
         if (!string.IsNullOrWhiteSpace(search))
         {
-            searchLike = $"%{EscapeLikePattern(search)}%";
+            searchLike = $"%{EscapeLikePattern(PostgreSqlText.Storable(search)!)}%";
             // Always match the cheap top-level run columns. The per-step match (incl.
             // output_json; flow_step_attempts excluded as duplicated history) is only added
             // for deep search. It is a de-correlated IN over BARE columns (no COALESCE): a
@@ -379,7 +379,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
 
         // The status filter is case-insensitive on every provider; canonicalising the parameter keeps it an
         // equality on the bare column so ix_flow_runs_flow_id_status_started_at still serves it.
-        var parameters = new { FlowId = flowId, Status = status is null ? null : RunStatusNames.Canonicalize(status), Skip = skip, Take = take, SearchLike = searchLike, StartedFrom = startedFrom?.ToUniversalTime(), StartedTo = startedTo?.ToUniversalTime() };
+        var parameters = new { FlowId = flowId, Status = status is null ? null : PostgreSqlText.Storable(RunStatusNames.Canonicalize(status)), Skip = skip, Take = take, SearchLike = searchLike, StartedFrom = startedFrom?.ToUniversalTime(), StartedTo = startedTo?.ToUniversalTime() };
         var totalCount = 0;
         var rows = (await conn.QueryAsync<FlowRunRecord, int, FlowRunRecord>(
             pageSql,
@@ -1407,7 +1407,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
             lease.Fence,
             Status = status,
             OutputJson = outputJson,
-            ErrorMessage = errorMessage,
+            ErrorMessage = PostgreSqlText.Storable(errorMessage),
             Terminal = status is not (nameof(StepStatus.Running) or nameof(StepStatus.Pending)),
         };
 
@@ -1622,7 +1622,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
                 completed_at          = NOW(),
                 evaluation_trace_json = COALESCE(EXCLUDED.evaluation_trace_json, flow_steps.evaluation_trace_json);
             """,
-            new { RunId = runId, StepKey = stepKey, StepType = stepType, Reason = reason, Trace = trace }, tx).ConfigureAwait(false);
+            new { RunId = runId, StepKey = stepKey, StepType = stepType, Reason = PostgreSqlText.Storable(reason), Trace = trace }, tx).ConfigureAwait(false);
 
         await tx.CommitAsync().ConfigureAwait(false);
     }
@@ -1645,7 +1645,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
                 skip.RunId,
                 skip.StepKey,
                 skip.StepType,
-                skip.Reason,
+                Reason = PostgreSqlText.Storable(skip.Reason),
                 Trace = string.IsNullOrEmpty(skip.EvaluationTraceJson) ? null : skip.EvaluationTraceJson,
                 PrerequisiteKey = skip.RuledOutBy?.StepKey,
                 PrerequisiteStatus = skip.RuledOutBy?.Status.ToString(),
@@ -1799,7 +1799,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
             WHERE run_id = @RunId
               AND cancel_requested = FALSE
             """,
-            new { RunId = runId, Reason = reason });
+            new { RunId = runId, Reason = PostgreSqlText.Storable(reason) });
 
         return affected > 0;
     }
@@ -1824,7 +1824,7 @@ internal sealed partial class PostgreSqlFlowRunStore :
               AND timed_out_at_utc IS NULL
               AND cancel_requested = FALSE
             """,
-            new { RunId = runId, Reason = reason });
+            new { RunId = runId, Reason = PostgreSqlText.Storable(reason) });
 
         return affected > 0;
     }

@@ -72,7 +72,7 @@ internal static class PostgreSqlRunSearchCommandBuilder
         var nonWindow = new List<string>(2);
         if (query.FlowId.HasValue) { nonWindow.Add("fr.flow_id = @FlowId"); p.Add("FlowId", query.FlowId); }
         // Canonical casing (RunStatusNames) keeps the case-insensitive filter index-friendly: see its remarks.
-        if (!string.IsNullOrWhiteSpace(query.Status)) { nonWindow.Add("fr.status = @Status"); p.Add("Status", RunStatusNames.Canonicalize(query.Status)); }
+        if (!string.IsNullOrWhiteSpace(query.Status)) { nonWindow.Add("fr.status = @Status"); p.Add("Status", PostgreSqlText.Storable(RunStatusNames.Canonicalize(query.Status))); }
         var window = new List<string>(2);
         // UTC: Npgsql rejects a non-zero offset for timestamptz.
         if (query.StartedFrom.HasValue) { window.Add("fr.started_at >= @StartedFrom"); p.Add("StartedFrom", query.StartedFrom.Value.ToUniversalTime()); }
@@ -97,7 +97,7 @@ internal static class PostgreSqlRunSearchCommandBuilder
             return new PostgreSqlRunSearchCommand(sql.ToString(), p, 1, false, query.CountsTotal);
         }
 
-        var text = query.Text!.Trim();
+        var text = PostgreSqlText.Storable(query.Text)!.Trim();
         p.Add("LowerLike", "%" + EscapeLike(text.ToLowerInvariant()) + "%");
         var textId = Guid.TryParse(text, out var parsed) ? parsed : (Guid?)null;
         var hasRange = TryRunIdRange(text, out var lo, out var hi);

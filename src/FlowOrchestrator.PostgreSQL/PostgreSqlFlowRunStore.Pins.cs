@@ -135,7 +135,7 @@ internal sealed partial class PostgreSqlFlowRunStore : IFlowManifestPinStore
             {MakeParksDueSql("EXISTS (SELECT 1 FROM found WHERE result IN (0, 1))", "p.woken_at")}
             SELECT result FROM found;
             """,
-            new { RunId = runId, ExpectedHash = expectedHash }, cancellationToken)).ConfigureAwait(false);
+            new { RunId = runId, ExpectedHash = PostgreSqlText.Storable(expectedHash) }, cancellationToken)).ConfigureAwait(false);
         _ = await results.ReadAsync<string>().ConfigureAwait(false);
         _ = await results.ReadAsync<int>().ConfigureAwait(false);
         return (UnpinRunResult)await results.ReadSingleAsync<int>().ConfigureAwait(false);
@@ -191,7 +191,7 @@ internal sealed partial class PostgreSqlFlowRunStore : IFlowManifestPinStore
                 park.PrincipalId,
                 CurrentParkId = park.ParkId,
                 Reason = (short)park.Reason,
-                park.Detail,
+                Detail = PostgreSqlText.Storable(park.Detail),
                 FirstDelaySeconds = Math.Max(0d, park.FirstDelay.TotalSeconds),
                 Marker = ParkedLedgerMarker
             },

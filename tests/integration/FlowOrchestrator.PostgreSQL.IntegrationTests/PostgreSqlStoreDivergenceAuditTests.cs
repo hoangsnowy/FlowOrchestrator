@@ -51,6 +51,31 @@ public sealed class PostgreSqlStoreDivergenceAuditTests : IClassFixture<PostgreS
     }
 
     [Fact]
+    public async Task Search_for_a_text_with_a_NUL_finds_the_error_that_was_stored_without_one()
+    {
+        // Arrange - "?search=%00" from the address bar was a 500: PostgreSQL has no NUL in a text, neither in a row nor in a parameter.
+        var (runId, flowId) = (Guid.NewGuid(), Guid.NewGuid());
+        await _runs.StartRunAsync(flowId, "Nul", runId, "manual", null, null);
+        await _runs.RecordStepStartAsync(runId, "a", "Work", null, null);
+        await _runs.RecordStepCompleteAsync(runId, "a", "Failed", null, "native\0text");
+        var rejections = new PostgreSqlWebhookRejectionStore(_connectionString);
+
+        // Act
+        var deep = await _runs.SearchRunsAsync(new RunSearchQuery { FlowId = flowId, Text = "native\0text", IncludeStepPayloads = true });
+        var byStatus = await _runs.SearchRunsAsync(new RunSearchQuery { FlowId = flowId, Status = "\0" });
+        var page = await _runs.GetRunsPageAsync(flowId, "\0", 0, 10, "\0");
+        var webhooks = await rejections.QueryAsync(new WebhookRejectionQuery { FlowId = flowId, Search = "\0", Reason = "\0" });
+        var recent = await rejections.QueryRecentAsync(flowId, "\0", true, 0, 10);
+
+        // Assert
+        Assert.Equal([runId], deep.Runs.Select(r => r.Id));
+        Assert.Empty(byStatus.Runs);
+        Assert.Empty(page.Runs);
+        Assert.Empty(webhooks.Items);
+        Assert.Empty(recent);
+    }
+
+    [Fact]
     public async Task DeliverSignal_matches_signal_name_case_insensitively_like_the_other_stores()
     {
         // Arrange — InMemoryFlowSignalStore compares with OrdinalIgnoreCase and SQL Server's default
