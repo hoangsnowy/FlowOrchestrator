@@ -134,8 +134,9 @@ function Publish-Packages {
     if ($SkipPack -and (Get-ChildItem $Feed -Filter "FlowOrchestrator.Core.$ToVersion.nupkg" -ErrorAction SilentlyContinue)) { return }
     Write-Phase "Packing this checkout as $ToVersion"
     Get-ChildItem $Feed -Filter '*.nupkg' | Remove-Item -Force
-    $suffix = $ToVersion.Substring($ToVersion.IndexOf('-') + 1)
-    Invoke-Native dotnet @('pack', (Join-Path $RepoRoot 'FlowOrchestrator.Libraries.slnx'), '-c', 'Release', '-o', $Feed, "-p:VersionSuffix=$suffix", '-v', 'q', '-nologo') | Out-Null
+    # Both parts: with the prefix of the checkout alone, the feed would not have $ToVersion, and NuGet would take 2.0.0 from nuget.org instead.
+    $prefix, $suffix = $ToVersion -split '-', 2
+    Invoke-Native dotnet @('pack', (Join-Path $RepoRoot 'FlowOrchestrator.Libraries.slnx'), '-c', 'Release', '-o', $Feed, "-p:VersionPrefix=$prefix", "-p:VersionSuffix=$suffix", '-v', 'q', '-nologo') | Out-Null
 }
 
 function Build-CustomerApp([string] $Version) {

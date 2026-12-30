@@ -12,7 +12,7 @@ namespace FlowOrchestrator.InMemory.Tests;
 public sealed class InMemoryRuntimeShutdownTests
 {
     [Fact]
-    public async Task Dispatcher_CanBeStoppedAndDisposed_InAnyOrderAndMoreThanOnce()
+    public async Task Dispatcher_OfAStoppedHost_CanBeDisposedAndStoppedAgain()
     {
         // Arrange
         var builder = Host.CreateApplicationBuilder();
@@ -33,6 +33,36 @@ public sealed class InMemoryRuntimeShutdownTests
             await dispatcher.DisposeAsync();
             dispatcher.Dispose();
             await dispatcher.StopAsync(CancellationToken.None);
+        });
+
+        // Assert
+        Assert.Null(exception);
+    }
+
+    /// <summary>A dispatcher that is disposed while the host runs does not fail the stop of the host.</summary>
+    /// <param name="start">Whether the host has been started before the dispatcher is disposed.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Dispatcher_DisposedBeforeTheHostStops_DoesNotFailTheStop(bool start)
+    {
+        // Arrange
+        var builder = Host.CreateApplicationBuilder();
+        builder.Services.AddFlowOrchestrator(options =>
+        {
+            options.UseInMemory();
+            options.UseInMemoryRuntime();
+        });
+        using var host = builder.Build();
+        if (start)
+            await host.StartAsync();
+        var dispatcher = host.Services.GetRequiredService<PeriodicTimerRecurringTriggerDispatcher>();
+
+        // Act
+        var exception = await Record.ExceptionAsync(async () =>
+        {
+            await dispatcher.DisposeAsync();
+            await host.StopAsync();
         });
 
         // Assert

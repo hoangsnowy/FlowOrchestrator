@@ -747,9 +747,12 @@ What a host that comes from 1.34 can notice, with the version that brought it. T
 - **A trigger whose run cannot be recorded fails** (2.3), and no step has run by then. 1.34 logged the failure, ran the steps, and
   answered with the id of a run that did not exist. The caller has to send the request again. A repeated request with the same
   idempotency key is only answered as a duplicate once the first one has started its run.
-- **A host does not start with a webhook whose key nothing checks** (2.3.2, and 1.34.10 unless `EnforcementMode` is `Off`): `webhookHmacKey` without `webhookSignatureScheme`, a key without a value, or an IP list that
-  cannot be read. A limit that cannot be read stops a host of 2.3.2 too. The message names the flow, the trigger and what to change. Some requests that got through before are refused; see the release notes.
-- **Viewers of the dashboard see less** (2.3.2 and 1.34.10): the type of an exception without its message, no values in the evaluation of a `When` clause, and no search in payloads.
+- **A host does not start with a webhook whose key nothing checks** (2.3.2): `webhookHmacKey` without `webhookSignatureScheme`, a key without a value, or an IP list or limit that cannot be read. The message names the flow, the
+  trigger and what to change. With `EnforcementMode = Off`, only a `webhookSecret` without a value stops it. Some requests that got through before are refused; see the release notes. 1.34.10 has the same checks for `Enforce` and
+  `Audit`, but not for limits. With `Off`, its default, it starts, and refuses each delivery to a webhook whose `webhookSecret` has no value with `401`.
+- **`MapFlowDashboard()` needs `AddFlowDashboard(...)`** (2.3.2). The call was optional in 1.34. A host without it does not start, and the message says so.
+- **Viewers of the dashboard see less** (2.3.2 and 1.34.10): the type of an exception without its message, a mask for what looks like a secret in the evaluation of a `When` clause and in JSON inside a string, and no search in
+  payloads.
 - **A step whose type has no handler fails** (2.4). It was recorded `Skipped`, and the steps that need it were skipped too. Each host names the
   step types without a handler when it starts (Warning, EventId 5036). Register the handler and retry the step.
 - **A `ForEach` over something that is no list fails** (2.4), for example an object, a number, or an expression with a typing error.

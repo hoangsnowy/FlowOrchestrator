@@ -64,7 +64,7 @@ A new cron for a schedule that was paused before the restart, and that the resta
 - **A host on .NET 10 with `UseInMemoryRuntime()`** ended every clean stop with an unhandled `ObjectDisposedException` and an exit code that means failure. The container did not dispose the rest of its services then, so an exporter could lose its last
   traces or logs. Hosts on .NET 11 stopped cleanly.
 - **"Send signal" in the dashboard** used the name as it is written in the manifest. With an expression, or without a name, nobody waited for that. The new endpoint `GET /flows/api/runs/{runId}/signals` lists the signals that a run waits for.
-  In the record of a run, viewers no longer see the name of a signal, as it can come from a field of the payload that is masked for them.
+  Viewers no longer see the name of a signal in the inputs of its `WaitForSignal` step and in the error of its timeout, as it can come from a field of the payload that is masked for them. A later step that reads that error still shows it.
 - **`IExecutionContext.PrincipalId`** is the user who has started or re-run a flow in the dashboard. It was always `null`. It is not stored with the run, so it is `null` again after a retry, a signal or a recovery.
 - **`AddFlowOrchestratorHealthChecks(failureStatus: …)`** was ignored.
 - **A schedule id with its GUID in upper case**, sent to `/flows/api/schedules/{jobId}/…`, means the same schedule. A new cron or a resume could make a second schedule beside the first, and both fired.
