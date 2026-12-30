@@ -6,6 +6,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed — refused results and refused webhooks
+
+- **A viewer of the dashboard could read what the storage said** when it refused the result of a step (since 2.4.1). Such an answer can name hosts and quote the row. The error that a viewer sees leaves it out now.
+- **PostgreSQL: a refused webhook was missing from the list of rejections** when its form had a NUL.
+
 ## [2.4.1] - 2026-12-30
 
 Texts and results that nobody can use kept a run open, or made a handler run again and again. A payload with half an emoji could do that, whoever sent it. No API and no schema change.
