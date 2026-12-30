@@ -765,6 +765,8 @@ What a host that comes from 1.34 can notice, with the version that brought it. T
   [Service Bus concurrency](production-checklist.md#service-bus-concurrency).
 - **The start and the end of each run are logged** (2.4) as Information, EventIds 1000 and 1001; the end of a failed or timed-out run
   is a Warning.
+- **Each step that fails is logged as an Error** (2.4), EventId 2002, also when its handler returns `Failed` instead of throwing, and when a `WaitForSignal` step reaches its timeout. Before, only an exception was logged. Look at alerts that
+  count error-level events.
 
 ---
 
@@ -1114,7 +1116,7 @@ maintenance window. Dropping it is safe while 2.0 is running.
       (PostgreSQL: the same over `hangfire.state` / `hangfire.job`, `s.data::text`, `now() - interval '1 hour'`.)
       Also check that no 1.x instance is still consuming the queue.
 - [ ] Non-Hangfire hosts: `dotnet list package --include-transitive` shows no Hangfire.
-- [ ] Logs: no new error-level events (in particular 4103 / 4104 if you rely on the dashboard), and no
+- [ ] Logs: no new error-level events (in particular 4103 / 4104 if you rely on the dashboard) except EventId 2002 for steps that are meant to fail, such as an approval that nobody gives in time, and no
       EventId **2006** ("Failed to track step start") warnings. Warning 4100 (Basic Auth in a non-Development
       environment) is logged by 1.34 as well and is not new.
 
