@@ -23,6 +23,19 @@ public sealed class PostgreSqlWebhookStoresTests : IClassFixture<PostgreSqlFixtu
     }
 
     [Fact]
+    public async Task Dlq_keeps_a_refused_request_with_a_NUL_in_its_body()
+    {
+        // Arrange - anybody can send one in a form. The row was not written, and the refusal was missing from the list.
+        var flowId = Guid.NewGuid();
+
+        // Act
+        await _dlq.WriteAsync(new WebhookRejectionRecord { FlowId = flowId, TriggerKey = "webhook", ReceivedAt = DateTimeOffset.UtcNow, Reason = "DigestMismatch", StatusCode = 401, BodyTruncated = "Body=a\0" });
+
+        // Assert
+        Assert.Equal("Body=a\uFFFD", Assert.Single(await _dlq.QueryRecentAsync(flowId, null, false, 0, 10)).BodyTruncated);
+    }
+
+    [Fact]
     public async Task Replay_first_register_returns_true_and_dup_returns_false()
     {
         // Arrange

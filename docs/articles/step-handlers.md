@@ -106,6 +106,9 @@ return new StepResult<OrderResult>
 };
 ```
 
+> [!IMPORTANT]
+> Never return `StepStatus.Running`. It is reserved for `ForEach`, and the step is recorded as `Failed` (since 2.3.3; before, the step did not end, and the run stayed `Running`). Return `Pending` with `DelayNextStep` when the work is not finished yet: see [Polling Steps](polling.md).
+
 ## Reading Upstream Outputs
 
 Downstream handlers can read outputs from any previous step in the same run using `IOutputsRepository`:

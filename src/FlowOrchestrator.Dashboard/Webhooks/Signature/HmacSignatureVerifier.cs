@@ -183,7 +183,8 @@ internal sealed class HmacSignatureVerifier : IWebhookSignatureVerifier
             var verified = matchedCurrent ? WebhookSignatureResult.Success : WebhookSignatureResult.SuccessWithRotation;
             return verified with { AuthenticatedTimestamp = timestamp, AuthenticatedNonce = token };
         }
-        catch (JsonException)
+        // The second: a body that is no object, or a string that is no text (half of a surrogate pair).
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
         {
             return WebhookSignatureResult.Failure(WebhookSignatureFailureReason.MalformedHeader);
         }

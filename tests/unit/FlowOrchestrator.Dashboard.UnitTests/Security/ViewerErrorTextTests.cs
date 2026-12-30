@@ -51,6 +51,23 @@ public sealed class ViewerErrorTextTests
     }
 
     [Theory]
+    [InlineData("Violation of CHECK constraint, value (ann@shop.example), host db-7.internal")]
+    [InlineData("see the log for its answer.")]
+    public void RefusalOfTheStorage_IsShownWithoutWhatItSaid(string answer)
+    {
+        // Arrange - as FlowOrchestratorEngine writes it.
+        const string start = "The storage refused the result of the step, which had ended as Succeeded:";
+
+        // Act
+        var shown = ManifestSecretRedactor.RedactError($"{start} {answer}");
+        var inAClause = ManifestSecretRedactor.RedactError($"When clause '@steps('a').error == 'x'' evaluated to false ('{start} {answer}' == 'x').");
+
+        // Assert
+        Assert.Equal($"{start} {Hidden}", shown);
+        Assert.Equal($"When clause evaluated to false {Hidden}", inAClause);
+    }
+
+    [Theory]
     [InlineData(null)]
     [InlineData("")]
     [InlineData("Card declined by the bank.")]

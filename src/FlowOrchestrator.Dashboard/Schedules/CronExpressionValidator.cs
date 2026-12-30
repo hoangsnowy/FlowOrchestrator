@@ -19,7 +19,8 @@ internal static class CronExpressionValidator
     /// <returns><see langword="true"/> when the expression parses; otherwise <see langword="false"/>.</returns>
     public static bool IsValid(string? cronExpression)
     {
-        if (string.IsNullOrWhiteSpace(cronExpression))
+        // Cronos takes a NUL for the end of the expression, and a database may refuse it.
+        if (string.IsNullOrWhiteSpace(cronExpression) || cronExpression.Contains('\0'))
         {
             return false;
         }

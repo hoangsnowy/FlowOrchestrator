@@ -45,7 +45,8 @@ internal sealed class PostgreSqlWebhookRejectionStore : IWebhookRejectionStore
                 record.Reason,
                 record.StatusCode,
                 record.BodyBytes,
-                record.BodyTruncated,
+                // Anybody can send a NUL in a form. The refusal of the request would be missing from the list.
+                BodyTruncated = PostgreSqlText.Storable(record.BodyTruncated),
                 record.HeadersJson,
                 record.Scheme,
                 record.ProcessingMs,
@@ -81,7 +82,7 @@ internal sealed class PostgreSqlWebhookRejectionStore : IWebhookRejectionStore
         await using var conn = new NpgsqlConnection(_connectionString);
         var rows = await conn.QueryAsync<WebhookRejectionRecord>(new CommandDefinition(
             sb.ToString(),
-            new { FlowId = flowId, Reason = reason, Skip = skip, Take = take },
+            new { FlowId = flowId, Reason = PostgreSqlText.Storable(reason), Skip = skip, Take = take },
             cancellationToken: ct));
         return rows.ToArray();
     }
@@ -94,7 +95,7 @@ internal sealed class PostgreSqlWebhookRejectionStore : IWebhookRejectionStore
         var take = query.Take <= 0 ? 50 : (query.Take > 500 ? 500 : query.Take);
         var hasSearch = !string.IsNullOrEmpty(query.Search);
         // Backslash is ILIKE's escape character, so it is escaped first, then % and _.
-        var searchLike = hasSearch ? "%" + query.Search!.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%" : null;
+        var searchLike = hasSearch ? "%" + PostgreSqlText.Storable(query.Search)!.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%" : null;
 
         var where = new StringBuilder("WHERE 1=1");
         if (query.FlowId is not null) where.Append(" AND flow_id = @FlowId");
@@ -118,7 +119,7 @@ internal sealed class PostgreSqlWebhookRejectionStore : IWebhookRejectionStore
         var args = new
         {
             FlowId = query.FlowId,
-            Reason = query.Reason,
+            Reason = PostgreSqlText.Storable(query.Reason),
             Search = searchLike,
             ReceivedFrom = query.ReceivedFrom?.ToUniversalTime(),   // Npgsql rejects a non-zero offset for timestamptz
             Skip = skip,

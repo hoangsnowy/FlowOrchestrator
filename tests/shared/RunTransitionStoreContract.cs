@@ -72,6 +72,50 @@ public abstract partial class RunTransitionStoreContract
     private static async Task<string?> StatusAsync(FrontierStores stores, Guid runId, string key)
         => (await stores.Runtime.GetStepStatusesAsync(runId, [key])).TryGetValue(key, out var status) ? status.ToString() : null;
 
+    /// <summary>
+    /// Texts of errors that a database can refuse: a NUL, as native code puts it at the end of a message, and half of an emoji, where somebody has cut a text. By name: xunit does not hand
+    /// on such a text as it is.
+    /// </summary>
+    private static readonly Dictionary<string, (string Text, string Kept)> TextsOfErrors = new()
+    {
+        ["NUL"] = ("native\0", "native"),
+        ["cut at the end"] = ("cut \ud83d", "cut "),
+        ["cut at the start"] = ("\udc00 begins with a half", " begins with a half"),
+        ["whole"] = ("plain \ud83d\ude80 text", "plain \ud83d\ude80 text")
+    };
+
+    [Theory]
+    [InlineData("NUL")]
+    [InlineData("cut at the end")]
+    [InlineData("cut at the start")]
+    [InlineData("whole")]
+    public async Task ErrorOfAStep_IsRecordedWhateverItsTextIs(string text)
+    {
+        // Arrange
+        var (error, kept) = TextsOfErrors[text];
+        var stores = CreateStores();
+        var runId = await StartWithFailedStepAsync(stores);
+        await stores.Run.RecordStepStartAsync(runId, "b", "Work", null, null);
+        var lease = await stores.Runtime.TryAcquireStepLeaseAsync(runId, "c", "worker", TimeSpan.FromMinutes(5));
+        await stores.Run.TryRecordLeasedStepStartAsync(lease!, "Work", null, null, null);
+        await stores.Run.RecordStepStartAsync(runId, "d", "Work", null, null);
+
+        // Act
+        await stores.Run.RecordStepCompleteAsync(runId, "b", "Failed", null, error);
+        var isLeasedRecorded = await stores.Runtime.TryRecordLeasedStepCompleteAsync(lease!, "Failed", null, error);
+        var isRunningRecorded = await stores.Run.TryCompleteRunningStepAsync(runId, "d", "Failed", null, error);
+        await stores.Runtime.RecordSkippedStepAsync(runId, "e", "Work", error);
+        await stores.Control.ConfigureRunAsync(runId, Guid.NewGuid(), "manual", null, null);
+        var isCancelled = await stores.Control.RequestCancelAsync(runId, error);
+
+        // Assert
+        Assert.True(isLeasedRecorded && isRunningRecorded && isCancelled);
+        var steps = (await stores.Run.GetRunDetailAsync(runId))!.Steps!.ToDictionary(s => s.StepKey);
+        Assert.All(["b", "c", "d"], key => Assert.Equal("Failed", steps[key].Status));
+        Assert.All(["b", "c", "d", "e"], key => Assert.Contains(kept, steps[key].ErrorMessage, StringComparison.Ordinal));
+        Assert.Contains(kept, (await stores.Control.GetRunControlAsync(runId))!.CancelReason, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task Start_ByTheHolderOfTheLease_WritesTheRowAndTheAttempt()
     {

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Observability;
+using FlowOrchestrator.Core.Serialization;
 using FlowOrchestrator.Core.Storage;
 using Microsoft.Extensions.Logging;
 
@@ -61,7 +62,7 @@ internal static class LoopBarrier
     {
         object? version = loopOutput switch
         {
-            JsonElement { ValueKind: JsonValueKind.Object } element when element.TryGetProperty(BodyVersionProperty, out var property) => property,
+            JsonElement { ValueKind: JsonValueKind.Object } element when JsonHalves.Clean(element).TryGetProperty(BodyVersionProperty, out var property) => property,
             IDictionary<string, object?> dictionary when dictionary.TryGetValue(BodyVersionProperty, out var value) => value,
             _ => null
         };
@@ -420,7 +421,8 @@ internal static class LoopBarrier
             return false;
         }
 
-        foreach (var property in element.EnumerateObject())
+        // Asked for steps that are no loop as well, whose output can be the JSON of somebody else.
+        foreach (var property in JsonHalves.Clean(element).EnumerateObject())
         {
             if (!string.Equals(property.Name, IterationCountProperty, StringComparison.OrdinalIgnoreCase))
             {

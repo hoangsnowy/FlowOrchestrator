@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using FlowOrchestrator.Core.Serialization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.WebUtilities;
 
@@ -97,7 +98,7 @@ internal static class WebhookRequestBuffer
 
         try
         {
-            var parsed = JsonSerializer.Deserialize<object>(bytes);
+            var parsed = JsonSerializer.Deserialize<object>(JsonHalves.Clean(bytes));
             return new BufferedBody(BufferStatus.Ok, bytes, parsed);
         }
         catch (JsonException)

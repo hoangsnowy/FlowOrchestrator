@@ -7,6 +7,7 @@ using FlowOrchestrator.Core.Abstractions;
 using FlowOrchestrator.Core.Execution.Internal;
 using FlowOrchestrator.Core.Notifications;
 using FlowOrchestrator.Core.Observability;
+using FlowOrchestrator.Core.Serialization;
 using FlowOrchestrator.Core.Storage;
 
 namespace FlowOrchestrator.Core.Execution;
@@ -909,7 +910,7 @@ internal sealed partial class FlowOrchestratorEngine
     {
         var value = triggerData switch
         {
-            JsonElement { ValueKind: JsonValueKind.Object } json when json.TryGetProperty("runTimeoutSeconds", out var property) => property,
+            JsonElement { ValueKind: JsonValueKind.Object } json when JsonHalves.Clean(json).TryGetProperty("runTimeoutSeconds", out var property) => property,
             IDictionary<string, object?> map when map.TryGetValue("runTimeoutSeconds", out var entry) => entry,
             _ => null,
         };

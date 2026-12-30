@@ -48,6 +48,26 @@ public class LoopBarrierTests
         JsonSerializer.SerializeToElement(new { iterations = count }, _webOptions);
 
     [Fact]
+    public void Output_WithHalfAnEmojiInAName_IsReadLikeAnyOther()
+    {
+        // Arrange - the JSON of somebody else, handed on by a step that is no loop. Reading its names threw, and a host that started did not send the steps that were ready.
+        var foreign = System.Text.Json.JsonDocument.Parse("""{"\ud83d":1}""").RootElement;
+        var withCount = System.Text.Json.JsonDocument.Parse("""{"\ud83d":1,"iterations":3,"bodyVersion":"v"}""").RootElement;
+
+        // Act
+        var isLoop = LoopBarrier.TryReadIterationCount(foreign, out _);
+        var isCounted = LoopBarrier.TryReadIterationCount(withCount, out var iterations);
+        var versions = (LoopBarrier.ReadBodyVersion(foreign), LoopBarrier.ReadBodyVersion(withCount));
+
+        // Assert
+        Assert.False(isLoop);
+        Assert.True(isCounted);
+        Assert.Equal(3, iterations);
+        Assert.Null(versions.Item1);
+        Assert.Equal("v", versions.Item2);
+    }
+
+    [Fact]
     public void EnclosingLoopKeys_TopLevelStep_ReturnsEmpty()
     {
         // Arrange

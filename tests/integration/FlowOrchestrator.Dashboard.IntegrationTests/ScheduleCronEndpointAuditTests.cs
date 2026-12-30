@@ -85,6 +85,7 @@ public sealed class ScheduleCronEndpointAuditTests
     [Theory]
     [InlineData("[]")]
     [InlineData("{\"cronExpression\":5}")]
+    [InlineData("{\"cronExpression\":\"0 6 * * * \\ud83d\"}")]
     [InlineData("{not json")]
     public async Task Cron_update_with_malformed_body_returns_400(string json)
     {
