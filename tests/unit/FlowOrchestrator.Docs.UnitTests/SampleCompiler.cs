@@ -108,9 +108,8 @@ internal static class SampleCompiler
 
         List<Diagnostic>? best = null;
         var bestIsSyntax = true;
-        foreach (var shape in shapes)
+        foreach (var tree in shapes.Select(Parse))
         {
-            var tree = Parse(shape);
             var errors = tree.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).ToList();
             var isSyntax = errors.Count > 0;
             if (!isSyntax)

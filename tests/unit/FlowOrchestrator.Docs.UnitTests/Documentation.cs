@@ -11,8 +11,8 @@ internal static class Documentation
     /// <summary>Every document for readers of the library: path from the root with <c>/</c>, and the text with <c>\n</c>.</summary>
     /// <remarks>Without the changelog and the benchmark reports, which describe one day and are not corrected afterwards.</remarks>
     public static IReadOnlyDictionary<string, string> Pages { get; } =
-        Directory.GetFiles(Path.Combine(Root, "docs", "articles"), "*.md")
-            .Concat(new[] { "README.md", "SECURITY.md", "CONTRIBUTING.md", "docs/index.md", "samples/README.md", "tests/README.md" }.Select(p => Path.Combine(Root, p)))
+        Directory.GetFiles(Path.Join(Root, "docs", "articles"), "*.md")
+            .Concat(new[] { "README.md", "SECURITY.md", "CONTRIBUTING.md", "docs/index.md", "samples/README.md", "tests/README.md" }.Select(p => Path.Join(Root, p)))
             .ToDictionary(p => Path.GetRelativePath(Root, p).Replace('\\', '/'), Read, StringComparer.Ordinal);
 
     /// <summary>All pages in one text, for "is it named anywhere".</summary>
@@ -20,7 +20,7 @@ internal static class Documentation
 
     /// <summary>The C# source of the packages: path from the root, and the text.</summary>
     public static IReadOnlyDictionary<string, string> Source { get; } =
-        Directory.GetFiles(Path.Combine(Root, "src"), "*.cs", SearchOption.AllDirectories)
+        Directory.GetFiles(Path.Join(Root, "src"), "*.cs", SearchOption.AllDirectories)
             .Select(p => (Full: p, Path: Path.GetRelativePath(Root, p).Replace('\\', '/')))
             .Where(p => !p.Path.Contains("/obj/", StringComparison.Ordinal) && !p.Path.Contains("/bin/", StringComparison.Ordinal))
             .ToDictionary(p => p.Path, p => Read(p.Full), StringComparer.Ordinal);
@@ -47,7 +47,7 @@ internal static class Documentation
     {
         for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
         {
-            if (File.Exists(Path.Combine(directory.FullName, "FlowOrchestrator.slnx")))
+            if (File.Exists(Path.Join(directory.FullName, "FlowOrchestrator.slnx")))
             {
                 return directory.FullName;
             }

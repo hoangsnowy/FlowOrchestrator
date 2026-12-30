@@ -651,11 +651,11 @@ public static partial class DashboardServiceCollectionExtensions
             }
             finally
             {
-                if (!triggerReturned && replayRegistration is { } registration && pipeline is not null
-                    && ctx?.EntryStepsStarted != true)
+                if (!triggerReturned && replayRegistration is { } registration && ctx?.EntryStepsStarted != true)
                 {
+                    // Only the pipeline makes a registration, so it is there.
                     // CancellationToken.None inside: this may be running because the caller went away.
-                    await pipeline.ReleaseReplayRegistrationAsync(flow.Id, triggerKey, registration);
+                    await pipeline!.ReleaseReplayRegistrationAsync(flow.Id, triggerKey, registration);
                 }
             }
         }).AddEndpointFilter(ClientDisconnectFilter).AddEndpointFilter(StorageOutageFilter);
