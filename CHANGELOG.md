@@ -6,6 +6,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-30
+
+The library, compared with its documentation page by page. Where the two differed, one of them has been corrected: steps and loops that were left out without a word, schedules that ignored a deploy, conditions that were looked at too early. No API is removed and the schema does not change.
+
+**Read three sections before you upgrade:** [work that was left out is a failure now](#changed--work-that-was-left-out-without-a-word-is-a-failure-now), [more is logged](#changed--more-is-logged), and, on Service Bus, [32 steps at once](#changed--service-bus-runs-32-steps-of-a-flow-at-once-not-8).
+If you come from 2.3.1 or earlier, read [2.3.2](#232---2026-12-30) as well: it is a security release, and hosts with an unchecked webhook key no longer start.
+
 ### Fixed — a step with a `RunAfter` without statuses did not wait for its predecessor
 
 `RunAfter = { ["approve"] = new RunAfterCondition { When = "…" } }`, or `["approve"] = []`, means that `approve` may end in any way. But it was also met while `approve` was still `Running` or `Pending`, whenever the graph was looked at in between:
