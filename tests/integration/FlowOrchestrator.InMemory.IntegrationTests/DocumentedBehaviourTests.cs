@@ -37,7 +37,10 @@ public sealed class DocumentedBehaviourTests
 
     private sealed class Log : ILoggerProvider, ILogger
     {
-        public List<(LogLevel Level, int Id, string Text)> Lines { get; } = [];
+        private readonly System.Collections.Concurrent.ConcurrentQueue<(LogLevel Level, int Id, string Text)> _lines = new();
+
+        // A copy: the host goes on logging, for example the end of a request, while a test reads.
+        public IReadOnlyList<(LogLevel Level, int Id, string Text)> Lines => [.. _lines];
 
         public ILogger CreateLogger(string categoryName) => this;
 
@@ -47,12 +50,7 @@ public sealed class DocumentedBehaviourTests
         public bool IsEnabled(LogLevel logLevel) => true;
 
         void ILogger.Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
-        {
-            lock (Lines)
-            {
-                Lines.Add((logLevel, eventId.Id, formatter(state, exception)));
-            }
-        }
+            => _lines.Enqueue((logLevel, eventId.Id, formatter(state, exception)));
 
         public void Dispose()
         {
